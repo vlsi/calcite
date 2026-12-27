@@ -118,7 +118,7 @@ jobs:
           job-id: avatica-jdk${{ matrix.java_version }}
           remote-build-cache-proxy-enabled: false
           build-root-directory: ../calcite-avatica
-          arguments: :core:publishToMavenLocal :server:publishToMavenLocal
+          arguments: :core:publishToMavenLocal :metrics:publishToMavenLocal :server:publishToMavenLocal
           properties: |
             calcite.avatica.version=1.0.0-dev-main
             skipJavadoc=
@@ -129,6 +129,7 @@ jobs:
         run: |
           echo "Matrix row: $MATRIX_JSON"
           echo "JAVA_HOME: $JAVA_HOME"
+          echo "CPUs: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo $NUMBER_OF_PROCESSORS)"
           echo "Properties the test JVM sees with testExtraJvmArgs:"
           # testExtraJvmArgs is unquoted on purpose: each argument is a separate word
           "$JAVA_HOME/bin/java" $ORG_GRADLE_PROJECT_testExtraJvmArgs -XshowSettings:properties -version 2>&1 \

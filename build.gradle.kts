@@ -160,6 +160,15 @@ fun DependencyHandler.registerJSpecifyJava8Transform() {
 
 fun reportsForHumans() = !(System.getenv()["CI"]?.toBoolean() ?: false)
 
+abstract class TestExecutionSlotService :
+    org.gradle.api.services.BuildService<org.gradle.api.services.BuildServiceParameters.None>
+
+val maxParallelTestTasks = props.int("maxParallelTestTasks", default = 1)
+val testExecutionSlotService =
+    gradle.sharedServices.registerIfAbsent("testExecutionSlot", TestExecutionSlotService::class.java) {
+        maxParallelUsages.set(maxParallelTestTasks)
+    }
+
 val lastEditYear by extra(lastEditYear())
 
 // Do not enable spotbugs by default. Execute it only when -Pspotbugs is present
@@ -1106,6 +1115,7 @@ allprojects {
                 excludeIntellijGenerated()
             }
             configureEach<Test> {
+                usesService(testExecutionSlotService)
                 outputs.cacheIf("test results depend on the database configuration, so we shouldn't cache it") {
                     false
                 }
@@ -1134,7 +1144,7 @@ allprojects {
                 passProperty("user.country", "tr")
                 passProperty("user.timezone", "UTC")
                 passProperty("calcite.avatica.version", props.string("calcite.avatica.version"))
-                passProperty("calcite.bindable.cache.maxSize", "2048")
+                passProperty("calcite.bindable.cache.maxSize", "512")
                 passProperty("calcite.bindable.cache.concurrencyLevel", "8")
                 passProperty("gradle.rootDir", rootDir.toString())
                 systemProperty("calcite.model.classes.allowed", "org.,java.lang.")
