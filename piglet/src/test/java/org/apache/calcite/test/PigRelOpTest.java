@@ -155,14 +155,13 @@ class PigRelOpTest extends PigRelTestBase {
     return new Fluent(script);
   }
 
-  @Test void testLoadFromFile() {
-    final String datadir = "/tmp/pigdata";
+  @Test void testLoadFromFile(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
     final String schema = "{\"fields\":["
         + "{\"name\":\"x\",\"type\":55,\"schema\":null},"
         + "{\"name\":\"y\",\"type\":10,\"schema\":null},"
         + "{\"name\":\"z\",\"type\":25,\"schema\":null}],"
         + "\"version\":0,\"sortKeys\":[],\"sortKeyOrders\":[]}";
-    final File inputDir = new File(datadir, "testTable");
+    final File inputDir = tempDir.resolve("testTable").toFile();
     inputDir.mkdirs();
     final File inputSchemaFile = new File(inputDir, ".pig_schema");
     writeToFile(inputSchemaFile, new String[]{schema});
@@ -176,7 +175,7 @@ class PigRelOpTest extends PigRelTestBase {
         + "  LogicalAggregate(group=[{0}], B=[COLLECT($1)])\n"
         + "    LogicalProject(x=[$0], $f1=[ROW($0, $1, $2)])\n"
         + "      LogicalFilter(condition=[>($2, 5.5E0)])\n"
-        + "        LogicalTableScan(table=[[/tmp/pigdata/testTable]])\n";
+        + "        LogicalTableScan(table=[[" + inputDir.getAbsolutePath() + "]])\n";
     pig(script).assertRel(hasTree(plan));
   }
 

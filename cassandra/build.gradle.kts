@@ -55,6 +55,12 @@ dependencies {
     testRuntimeOnly("org.apache.logging.log4j:log4j-slf4j-impl")
 }
 
+tasks.withType<Test>().configureEach {
+    // Embedded single-node Cassandra does not need the default 30s ring delay.
+    systemProperty("cassandra.ring_delay_ms", "100")
+    systemProperty("cassandra.skip_wait_for_gossip_to_settle", "0")
+}
+
 fun JavaCompile.configureAnnotationSet(sourceSet: SourceSet) {
     source = sourceSet.java
     classpath = sourceSet.compileClasspath

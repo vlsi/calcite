@@ -831,9 +831,12 @@ class TpchTest {
         .returnsCount(150000);
   }
 
+  private static final CalciteAssert.AssertThat TPCH_ASSERT =
+      CalciteAssert.model(TPCH_MODEL).pooled().enable(ENABLE);
+
   private CalciteAssert.AssertThat with() {
     // Only run on JDK 1.7 or higher. The io.airlift.tpch library requires it.
-    return CalciteAssert.model(TPCH_MODEL).enable(ENABLE);
+    return TPCH_ASSERT;
   }
 
   /** Tests the customer table with scale factor 5. */
@@ -852,12 +855,26 @@ class TpchTest {
     checkQuery(2);
   }
 
-  @Test void testQuery02Conversion() {
-    query(2)
-        .convertMatches(relNode -> {
-          String s = RelOptUtil.toString(relNode);
-          assertThat(s, not(containsString("Correlator")));
-        });
+  @Test void testQuery02Conversion()
+      throws SqlParseException, ValidationException, RelConversionException {
+    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
+    rootSchema.add("TPCH_01", new TpchSchema(0.01, 0, 1, false));
+    final FrameworkConfig config = Frameworks.newConfigBuilder()
+        .defaultSchema(rootSchema)
+        .build();
+    final Planner planner = Frameworks.getPlanner(config);
+    final SqlNode parsed = planner.parse(QUERIES.get(1).replace("tpch.", "tpch_01."));
+    final SqlNode validated = planner.validate(parsed);
+    final RelRoot root = planner.rel(validated);
+    final RelNode relNode =
+        Programs.sequence(
+            Programs.subQuery(org.apache.calcite.rel.metadata.DefaultRelMetadataProvider.INSTANCE),
+            Programs.decorrelate(),
+            Programs.trim())
+            .run(root.rel.getCluster().getPlanner(), root.rel, root.rel.getTraitSet(),
+                ImmutableList.of(), ImmutableList.of());
+    final String s = RelOptUtil.toString(relNode);
+    assertThat(s, not(containsString("Correlator")));
   }
 
   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7319">[CALCITE-7319]

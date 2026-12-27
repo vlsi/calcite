@@ -19,48 +19,15 @@ package org.apache.calcite.adapter.redis;
 import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.test.CalciteAssert;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import org.junit.jupiter.api.Test;
 
-import redis.clients.jedis.Protocol;
-
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-
 /**
- * Tests for the {@code org.apache.calcite.adapter.redis} package.
+ * Tests validation of invalid Redis adapter table configurations.
  */
-public class RedisAdapterConfigCaseBase extends RedisAdapterCaseBase {
+public class RedisAdapterConfigCaseBase {
 
-  private String model;
-
-  /** Test case of
-   * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
-   * Redis Adapter operand config should not support empty string</a>. */
-  protected void readModelFromJsonString(String jsonString) {
-    String strResult = null;
-    try {
-      ObjectMapper objMapper = new ObjectMapper();
-      objMapper.configure(JsonParser.Feature.ALLOW_UNQUOTED_FIELD_NAMES, true)
-          .configure(JsonParser.Feature.ALLOW_SINGLE_QUOTES, true)
-          .configure(JsonParser.Feature.ALLOW_COMMENTS, true);
-      JsonNode rootNode = objMapper.readTree(jsonString);
-      strResult =
-          rootNode.toString().replace(Integer.toString(Protocol.DEFAULT_PORT),
-              Integer.toString(getRedisServerPort()));
-    } catch (Exception e) {
-      throw new RuntimeException("Failed to read model from json string", e);
-    }
-    model = strResult;
-  }
-
-  /** Test case of
-   * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
-   * Redis Adapter operand config should not support empty string</a>. */
-  @Test void testDataFormatEmptyException() {
-    String jsonString = "{"
+  private static String modelJson(String dataFormat, String fieldsJson) {
+    return "{"
         + "  \"version\": \"1.0\","
         + "  \"defaultSchema\": \"redis\","
         + "  \"schemas\": ["
@@ -70,7 +37,7 @@ public class RedisAdapterConfigCaseBase extends RedisAdapterCaseBase {
         + "      \"factory\": \"org.apache.calcite.adapter.redis.RedisSchemaFactory\","
         + "      \"operand\": {"
         + "        \"host\": \"localhost\","
-        + "        \"port\": 6379 ,"
+        + "        \"port\": 6379,"
         + "        \"database\": 0,"
         + "        \"password\": \"\""
         + "      },"
@@ -80,120 +47,45 @@ public class RedisAdapterConfigCaseBase extends RedisAdapterCaseBase {
         + "          \"type\": \"custom\","
         + "          \"factory\": \"org.apache.calcite.adapter.redis.RedisTableFactory\","
         + "          \"operand\": {"
-        + "            \"dataFormat\": \"\","
+        + "            \"dataFormat\": \"" + dataFormat + "\","
         + "            \"keyDelimiter\": \":\","
-        + "            \"fields\": [\n"
-        + "              {\n"
-        + "                \"name\": \"DEPTNO\",\n"
-        + "                \"type\": \"varchar\",\n"
-        + "                \"mapping\": 0\n"
-        + "              },\n"
-        + "              {\n"
-        + "                \"name\": \"NAME\",\n"
-        + "                \"type\": \"varchar\",\n"
-        + "                \"mapping\": 1\n"
-        + "              }\n"
-        + "            ]\n"
+        + "            \"fields\": " + fieldsJson
         + "          }"
         + "        }"
         + "      ]"
         + "    }"
         + "  ]"
         + "}";
-    readModelFromJsonString(jsonString);
-    assertNotNull(model, "model cannot be null!");
-    CalciteAssert.model(model)
+  }
+
+  private static final String DEFAULT_FIELDS = "["
+      + "{\"name\": \"DEPTNO\", \"type\": \"varchar\", \"mapping\": 0},"
+      + "{\"name\": \"NAME\", \"type\": \"varchar\", \"mapping\": 1}"
+      + "]";
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
+   * Redis Adapter operand config should not support empty string</a>. */
+  @Test void testDataFormatEmptyException() {
+    CalciteAssert.model(modelJson("", DEFAULT_FIELDS))
         .enable(CalciteSystemProperty.TEST_REDIS.value())
         .connectThrows("dataFormat is invalid, it must be raw, csv or json");
   }
 
-  /** Test case of
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
    * Redis Adapter operand config should not support empty string</a>. */
   @Test void testDataFieldsEmptyException() {
-    String jsonString = "{"
-        + "  \"version\": \"1.0\","
-        + "  \"defaultSchema\": \"redis\","
-        + "  \"schemas\": ["
-        + "    {"
-        + "      \"type\": \"custom\","
-        + "      \"name\": \"foodmart\","
-        + "      \"factory\": \"org.apache.calcite.adapter.redis.RedisSchemaFactory\","
-        + "      \"operand\": {"
-        + "        \"host\": \"localhost\","
-        + "        \"port\": 6379 ,"
-        + "        \"database\": 0,"
-        + "        \"password\": \"\""
-        + "      },"
-        + "      \"tables\": ["
-        + "        {"
-        + "          \"name\": \"csv_05\","
-        + "          \"type\": \"custom\","
-        + "          \"factory\": \"org.apache.calcite.adapter.redis.RedisTableFactory\","
-        + "          \"operand\": {"
-        + "            \"dataFormat\": \"csv\","
-        + "            \"keyDelimiter\": \":\","
-        + "            \"fields\": []\n"
-        + "          }"
-        + "        }"
-        + "      ]"
-        + "    }"
-        + "  ]"
-        + "}";
-    readModelFromJsonString(jsonString);
-    assertNotNull(model, "model cannot be null!");
-    CalciteAssert.model(model)
+    CalciteAssert.model(modelJson("csv", "[]"))
         .enable(CalciteSystemProperty.TEST_REDIS.value())
         .connectThrows("fields is null");
   }
 
-  /** Test case of
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
    * Redis Adapter operand config should not support empty string</a>. */
   @Test void testDataFormatInvalidException() {
-    String jsonString = "{"
-        + "  \"version\": \"1.0\","
-        + "  \"defaultSchema\": \"redis\","
-        + "  \"schemas\": ["
-        + "    {"
-        + "      \"type\": \"custom\","
-        + "      \"name\": \"foodmart\","
-        + "      \"factory\": \"org.apache.calcite.adapter.redis.RedisSchemaFactory\","
-        + "      \"operand\": {"
-        + "        \"host\": \"localhost\","
-        + "        \"port\": 6379 ,"
-        + "        \"database\": 0,"
-        + "        \"password\": \"\""
-        + "      },"
-        + "      \"tables\": ["
-        + "        {"
-        + "          \"name\": \"csv_05\","
-        + "          \"type\": \"custom\","
-        + "          \"factory\": \"org.apache.calcite.adapter.redis.RedisTableFactory\","
-        + "          \"operand\": {"
-        + "            \"dataFormat\": \"CSV\","
-        + "            \"keyDelimiter\": \":\","
-        + "            \"fields\": [\n"
-        + "              {\n"
-        + "                \"name\": \"DEPTNO\",\n"
-        + "                \"type\": \"varchar\",\n"
-        + "                \"mapping\": 0\n"
-        + "              },\n"
-        + "              {\n"
-        + "                \"name\": \"NAME\",\n"
-        + "                \"type\": \"varchar\",\n"
-        + "                \"mapping\": 1\n"
-        + "              }\n"
-        + "            ]\n"
-        + "          }"
-        + "        }"
-        + "      ]"
-        + "    }"
-        + "  ]"
-        + "}";
-    readModelFromJsonString(jsonString);
-    assertNotNull(model, "model cannot be null!");
-    CalciteAssert.model(model)
+    CalciteAssert.model(modelJson("CSV", DEFAULT_FIELDS))
         .enable(CalciteSystemProperty.TEST_REDIS.value())
         .connectThrows("dataFormat is invalid, it must be raw, csv or json");
   }

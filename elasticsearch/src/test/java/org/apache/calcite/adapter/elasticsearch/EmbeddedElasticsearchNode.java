@@ -96,6 +96,7 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
         .put("path.home", home.getAbsolutePath())
         .put("path.data", data.getAbsolutePath())
         .put("http.type", "netty4")
+        .put("discovery.type", "single-node")
         // allow multiple instances to run in parallel
         .put("transport.tcp.port", 0)
         .put("http.port", 0)

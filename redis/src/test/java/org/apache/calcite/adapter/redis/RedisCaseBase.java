@@ -20,9 +20,7 @@ import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.util.Util;
 
 import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.testcontainers.DockerClientFactory;
@@ -61,17 +59,12 @@ public abstract class RedisCaseBase {
   private static RedisServer redisServer;
 
   @BeforeAll
-  public static void startRedisContainer() {
+  public static void startRedisServer() throws IOException {
     // Check if docker is running, and start container if possible
     if (CalciteSystemProperty.TEST_WITH_DOCKER_CONTAINER.value()
         && DockerClientFactory.instance().isDockerAvailable()) {
       REDIS_CONTAINER.start();
-    }
-  }
-
-  @BeforeEach
-  public void createRedisServer() throws IOException {
-    if (!REDIS_CONTAINER.isRunning()) {
+    } else {
       if (Util.isWindows()) {
         redisServer = RedisServer.builder().port(PORT).setting(MAX_HEAP).build();
       } else {
@@ -82,9 +75,11 @@ public abstract class RedisCaseBase {
     }
   }
 
-  @AfterEach
-  public void stopRedisServer() {
-    if (!REDIS_CONTAINER.isRunning()) {
+  @AfterAll
+  public static void stopRedisServer() {
+    if (REDIS_CONTAINER.isRunning()) {
+      REDIS_CONTAINER.stop();
+    } else if (redisServer != null) {
       redisServer.stop();
     }
   }
@@ -106,13 +101,6 @@ public abstract class RedisCaseBase {
     }
 
     throw new RuntimeException("Could not find an available port on the host.");
-  }
-
-  @AfterAll
-  public static void stopRedisContainer() {
-    if (REDIS_CONTAINER.isRunning()) {
-      REDIS_CONTAINER.stop();
-    }
   }
 
   static int getRedisServerPort() {

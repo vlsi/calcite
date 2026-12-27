@@ -33,8 +33,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.File;
 import java.io.IOException;
@@ -57,7 +55,6 @@ import static java.util.Objects.requireNonNull;
 /**
  * Tests for the Apache Arrow adapter.
  */
-@Execution(ExecutionMode.SAME_THREAD)
 @ExtendWith(ArrowExtension.class)
 class ArrowAdapterTest {
   private static Map<String, String> arrow;

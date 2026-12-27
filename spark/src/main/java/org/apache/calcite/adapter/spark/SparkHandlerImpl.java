@@ -51,7 +51,9 @@ public class SparkHandlerImpl implements CalcitePrepare.SparkHandler {
   private final HttpServer classServer;
   private final AtomicInteger classId;
   private final SparkConf sparkConf =
-      new SparkConf().set("spark.driver.bindAddress", "localhost");
+      new SparkConf()
+          .set("spark.driver.bindAddress", "localhost")
+          .set("spark.ui.enabled", "false");
   private final JavaSparkContext sparkContext =
       new JavaSparkContext("local[1]", "calcite", sparkConf);
 

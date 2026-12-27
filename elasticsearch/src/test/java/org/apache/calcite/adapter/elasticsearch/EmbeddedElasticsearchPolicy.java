@@ -117,6 +117,8 @@ class EmbeddedElasticsearchPolicy {
     requireNonNull(mapping, "mapping");
 
     ObjectNode mappings = mapper().createObjectNode();
+    mappings.withObject("/settings")
+        .put("number_of_replicas", 0);
 
     ObjectNode properties = mappings.withObject("/mappings")
         .withObject("/properties");
