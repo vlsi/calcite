@@ -1,0 +1,2715 @@
+# sub-query4.iq - Queries involving IN and EXISTS sub-queries (continued)
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to you under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+!use scott
+!set outputformat mysql
+# [CALCITE-7379] LHS correlated variables are shadowed by nullable RHS outputs in LEFT JOIN
+# Correlated scalar subquery with LEFT JOIN.
+# The correlation variable (d.deptno) is used in the RHS of the join.
+SELECT
+    d.dname,
+    (
+        SELECT COUNT(sub.empno)
+        FROM emp e
+        LEFT JOIN (
+            SELECT * FROM emp e2 WHERE e2.deptno = d.deptno
+        ) sub
+        ON e.mgr = sub.mgr
+    ) as matched_subordinate_count
+FROM dept d;
++------------+---------------------------+
+| DNAME      | MATCHED_SUBORDINATE_COUNT |
++------------+---------------------------+
+| ACCOUNTING |                         4 |
+| OPERATIONS |                         0 |
+| RESEARCH   |                         9 |
+| SALES      |                        28 |
++------------+---------------------------+
+(4 rows)
+
+!ok
+
+# Correlated scalar subquery with RIGHT JOIN.
+# The correlation variable (d.deptno) is used in the LHS of the join.
+SELECT
+    d.dname,
+    (
+        SELECT COUNT(sub.empno)
+        FROM (
+            SELECT * FROM emp e2 WHERE e2.deptno = d.deptno
+        ) sub
+        RIGHT JOIN emp e
+        ON sub.mgr = e.mgr
+    ) as matched_subordinate_count
+FROM dept d;
++------------+---------------------------+
+| DNAME      | MATCHED_SUBORDINATE_COUNT |
++------------+---------------------------+
+| ACCOUNTING |                         4 |
+| OPERATIONS |                         0 |
+| RESEARCH   |                         9 |
+| SALES      |                        28 |
++------------+---------------------------+
+(4 rows)
+
+!ok
+
+# Correlated scalar subquery with FULL JOIN.
+# The correlation variable (d.deptno) is used in the LHS of the join.
+SELECT
+    d.dname,
+    (
+        SELECT COUNT(sub.empno)
+        FROM (
+            SELECT * FROM emp e2 WHERE e2.deptno = d.deptno
+        ) sub
+        FULL JOIN emp e
+        ON sub.mgr = e.mgr
+    ) as matched_subordinate_count
+FROM dept d
+order by d.dname;
++------------+---------------------------+
+| DNAME      | MATCHED_SUBORDINATE_COUNT |
++------------+---------------------------+
+| ACCOUNTING |                         5 |
+| OPERATIONS |                         0 |
+| RESEARCH   |                         9 |
+| SALES      |                        28 |
++------------+---------------------------+
+(4 rows)
+
+!ok
+
+# Correlated NOT EXISTS subquery with LEFT JOIN.
+# The correlation variable (d.deptno) is used in the RHS of the join.
+SELECT * FROM dept d
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM emp e
+    LEFT JOIN (
+        SELECT * FROM emp e3 WHERE e3.deptno = d.deptno
+    ) foo
+    ON e.empno = foo.mgr
+);
++--------+-------+-----+
+| DEPTNO | DNAME | LOC |
++--------+-------+-----+
++--------+-------+-----+
+(0 rows)
+
+!ok
+
+# Correlated NOT EXISTS subquery with RIGHT JOIN.
+# The correlation variable (d.deptno) is used in the LHS of the join.
+SELECT * FROM dept d
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT * FROM emp e3 WHERE e3.deptno = d.deptno
+    ) foo
+    RIGHT JOIN emp e
+    ON foo.mgr = e.empno
+);
++--------+-------+-----+
+| DEPTNO | DNAME | LOC |
++--------+-------+-----+
++--------+-------+-----+
+(0 rows)
+
+!ok
+
+# Correlated NOT EXISTS subquery with FULL JOIN.
+# The correlation variable (d.deptno) is used in the LHS of the join.
+SELECT * FROM dept d
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT * FROM emp e3 WHERE e3.deptno = d.deptno
+    ) foo
+    FULL JOIN emp e
+    ON foo.mgr = e.empno
+);
++--------+-------+-----+
+| DEPTNO | DNAME | LOC |
++--------+-------+-----+
++--------+-------+-----+
+(0 rows)
+
+!ok
+
+# Correlated EXISTS subquery with LEFT JOIN involving 'bonus' table.
+# The correlation variable (e.ename) is used in the RHS of the join.
+SELECT e.ename, e.job, e.sal
+FROM emp e
+WHERE EXISTS (
+    SELECT 1
+    FROM dept d
+    LEFT JOIN (
+        SELECT * FROM bonus b WHERE b.ename = e.ename
+    ) foo
+    ON d.loc = foo.job
+);
++--------+-----------+---------+
+| ENAME  | JOB       | SAL     |
++--------+-----------+---------+
+| ADAMS  | CLERK     | 1100.00 |
+| ALLEN  | SALESMAN  | 1600.00 |
+| BLAKE  | MANAGER   | 2850.00 |
+| CLARK  | MANAGER   | 2450.00 |
+| FORD   | ANALYST   | 3000.00 |
+| JAMES  | CLERK     |  950.00 |
+| JONES  | MANAGER   | 2975.00 |
+| KING   | PRESIDENT | 5000.00 |
+| MARTIN | SALESMAN  | 1250.00 |
+| MILLER | CLERK     | 1300.00 |
+| SCOTT  | ANALYST   | 3000.00 |
+| SMITH  | CLERK     |  800.00 |
+| TURNER | SALESMAN  | 1500.00 |
+| WARD   | SALESMAN  | 1250.00 |
++--------+-----------+---------+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS subquery with RIGHT JOIN involving 'bonus' table.
+# The correlation variable (e.ename) is used in the LHS of the join.
+SELECT e.ename, e.job, e.sal
+FROM emp e
+WHERE EXISTS (
+    SELECT 1
+    FROM (
+        SELECT * FROM bonus b WHERE b.ename = e.ename
+    ) foo
+    RIGHT JOIN dept d
+    ON foo.job = d.loc
+);
++--------+-----------+---------+
+| ENAME  | JOB       | SAL     |
++--------+-----------+---------+
+| ADAMS  | CLERK     | 1100.00 |
+| ALLEN  | SALESMAN  | 1600.00 |
+| BLAKE  | MANAGER   | 2850.00 |
+| CLARK  | MANAGER   | 2450.00 |
+| FORD   | ANALYST   | 3000.00 |
+| JAMES  | CLERK     |  950.00 |
+| JONES  | MANAGER   | 2975.00 |
+| KING   | PRESIDENT | 5000.00 |
+| MARTIN | SALESMAN  | 1250.00 |
+| MILLER | CLERK     | 1300.00 |
+| SCOTT  | ANALYST   | 3000.00 |
+| SMITH  | CLERK     |  800.00 |
+| TURNER | SALESMAN  | 1500.00 |
+| WARD   | SALESMAN  | 1250.00 |
++--------+-----------+---------+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS subquery with FULL JOIN involving 'bonus' table.
+# The correlation variable (e.ename) is used in the LHS of the join.
+SELECT e.ename, e.job, e.sal
+FROM emp e
+WHERE EXISTS (
+    SELECT 1
+    FROM (
+        SELECT * FROM bonus b WHERE b.ename = e.ename
+    ) foo
+    FULL JOIN dept d
+    ON foo.job = d.loc
+);
++--------+-----------+---------+
+| ENAME  | JOB       | SAL     |
++--------+-----------+---------+
+| ADAMS  | CLERK     | 1100.00 |
+| ALLEN  | SALESMAN  | 1600.00 |
+| BLAKE  | MANAGER   | 2850.00 |
+| CLARK  | MANAGER   | 2450.00 |
+| FORD   | ANALYST   | 3000.00 |
+| JAMES  | CLERK     |  950.00 |
+| JONES  | MANAGER   | 2975.00 |
+| KING   | PRESIDENT | 5000.00 |
+| MARTIN | SALESMAN  | 1250.00 |
+| MILLER | CLERK     | 1300.00 |
+| SCOTT  | ANALYST   | 3000.00 |
+| SMITH  | CLERK     |  800.00 |
+| TURNER | SALESMAN  | 1500.00 |
+| WARD   | SALESMAN  | 1250.00 |
++--------+-----------+---------+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS subquery with LEFT JOIN and complex correlation condition.
+# The correlation variable (e1.sal, e1.comm) is used in the RHS of the join.
+SELECT empno FROM emp e1
+WHERE EXISTS (
+    SELECT 1
+    FROM dept d
+    LEFT JOIN (
+        SELECT * FROM emp e2
+        WHERE e2.sal > (e1.sal + COALESCE(e1.comm, 0))
+    ) foo
+    ON d.deptno = foo.deptno
+);
++-------+
+| EMPNO |
++-------+
+|  7369 |
+|  7499 |
+|  7521 |
+|  7566 |
+|  7654 |
+|  7698 |
+|  7782 |
+|  7788 |
+|  7839 |
+|  7844 |
+|  7876 |
+|  7900 |
+|  7902 |
+|  7934 |
++-------+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS subquery with RIGHT JOIN and complex correlation condition.
+# The correlation variable (e1.sal, e1.comm) is used in the LHS of the join.
+SELECT empno FROM emp e1
+WHERE EXISTS (
+    SELECT 1
+    FROM (
+        SELECT * FROM emp e2
+        WHERE e2.sal > (e1.sal + COALESCE(e1.comm, 0))
+    ) foo
+    RIGHT JOIN dept d
+    ON foo.deptno = d.deptno
+);
++-------+
+| EMPNO |
++-------+
+|  7369 |
+|  7499 |
+|  7521 |
+|  7566 |
+|  7654 |
+|  7698 |
+|  7782 |
+|  7788 |
+|  7839 |
+|  7844 |
+|  7876 |
+|  7900 |
+|  7902 |
+|  7934 |
++-------+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS subquery with FULL JOIN and complex correlation condition.
+# The correlation variable (e1.sal, e1.comm) is used in the LHS of the join.
+SELECT empno FROM emp e1
+WHERE EXISTS (
+    SELECT 1
+    FROM (
+        SELECT * FROM emp e2
+        WHERE e2.sal > (e1.sal + COALESCE(e1.comm, 0))
+    ) foo
+    FULL JOIN dept d
+    ON foo.deptno = d.deptno
+);
++-------+
+| EMPNO |
++-------+
+|  7369 |
+|  7499 |
+|  7521 |
+|  7566 |
+|  7654 |
+|  7698 |
+|  7782 |
+|  7788 |
+|  7839 |
+|  7844 |
+|  7876 |
+|  7900 |
+|  7902 |
+|  7934 |
++-------+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS subquery with LEFT JOIN on TRUE condition.
+# The correlation variable (d.deptno) is used in the RHS of the join.
+SELECT d.deptno
+FROM dept d
+WHERE EXISTS (
+    SELECT 1
+    FROM emp e
+    LEFT JOIN (
+        SELECT deptno FROM emp WHERE deptno = d.deptno
+    ) foo
+    ON TRUE
+    WHERE foo.deptno IS NOT DISTINCT FROM d.deptno
+);
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+# Correlated EXISTS subquery with RIGHT JOIN on TRUE condition.
+# The correlation variable (d.deptno) is used in the LHS of the join.
+SELECT d.deptno
+FROM dept d
+WHERE EXISTS (
+    SELECT 1
+    FROM (
+        SELECT deptno FROM emp WHERE deptno = d.deptno
+    ) foo
+    RIGHT JOIN emp e
+    ON TRUE
+    WHERE foo.deptno IS NOT DISTINCT FROM d.deptno
+);
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+# Correlated EXISTS subquery with FULL JOIN on TRUE condition.
+# The correlation variable (d.deptno) is used in the LHS of the join.
+SELECT d.deptno
+FROM dept d
+WHERE EXISTS (
+    SELECT 1
+    FROM (
+        SELECT deptno FROM emp WHERE deptno = d.deptno
+    ) foo
+    FULL JOIN emp e
+    ON TRUE
+    WHERE foo.deptno IS NOT DISTINCT FROM d.deptno
+);
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+# Correlated EXISTS subquery with LEFT JOIN.
+# The correlation variable (dept.deptno) is used in the RHS of the join.
+SELECT * FROM dept
+WHERE EXISTS (
+    SELECT * FROM emp
+    LEFT JOIN (
+        SELECT * FROM emp e_sub
+        WHERE e_sub.deptno = dept.deptno
+    ) foo
+    ON emp.deptno = foo.deptno
+);
++--------+------------+----------+
+| DEPTNO | DNAME      | LOC      |
++--------+------------+----------+
+|     10 | ACCOUNTING | NEW YORK |
+|     20 | RESEARCH   | DALLAS   |
+|     30 | SALES      | CHICAGO  |
+|     40 | OPERATIONS | BOSTON   |
++--------+------------+----------+
+(4 rows)
+
+!ok
+
+# Correlated EXISTS subquery with RIGHT JOIN.
+# The correlation variable (dept.deptno) is used in the LHS of the join.
+SELECT * FROM dept
+WHERE EXISTS (
+    SELECT * FROM (
+        SELECT * FROM emp e_sub
+        WHERE e_sub.deptno = dept.deptno
+    ) foo
+    RIGHT JOIN emp
+    ON foo.deptno = emp.deptno
+);
++--------+------------+----------+
+| DEPTNO | DNAME      | LOC      |
++--------+------------+----------+
+|     10 | ACCOUNTING | NEW YORK |
+|     20 | RESEARCH   | DALLAS   |
+|     30 | SALES      | CHICAGO  |
+|     40 | OPERATIONS | BOSTON   |
++--------+------------+----------+
+(4 rows)
+
+!ok
+
+# Correlated EXISTS subquery with FULL JOIN.
+# The correlation variable (dept.deptno) is used in the LHS of the join.
+SELECT * FROM dept
+WHERE EXISTS (
+    SELECT * FROM (
+        SELECT * FROM emp e_sub
+        WHERE e_sub.deptno = dept.deptno
+    ) foo
+    FULL JOIN emp
+    ON foo.deptno = emp.deptno
+);
++--------+------------+----------+
+| DEPTNO | DNAME      | LOC      |
++--------+------------+----------+
+|     10 | ACCOUNTING | NEW YORK |
+|     20 | RESEARCH   | DALLAS   |
+|     30 | SALES      | CHICAGO  |
+|     40 | OPERATIONS | BOSTON   |
++--------+------------+----------+
+(4 rows)
+
+!ok
+
+# Correlated EXISTS subquery with LEFT JOIN using VALUES clause.
+# The correlation variable (t1.a) is used in the RHS of the join.
+WITH
+  t1(a, b, c) AS (VALUES (2, 2, 2), (3, 3, 3), (4, 4, 4)),
+  t2(a, b, c) AS (VALUES (1, 1, 1), (3, 3, 3), (4, 4, 4)),
+  t3(a, b, c) AS (VALUES (1, 1, 1), (2, 2, 2), (4, 4, 4))
+SELECT * FROM t1 WHERE EXISTS (
+SELECT * FROM t2
+LEFT JOIN
+(SELECT * FROM t3 WHERE t3.a = t1.a) foo
+ON t2.a = foo.a
+);
++---+---+---+
+| A | B | C |
++---+---+---+
+| 2 | 2 | 2 |
+| 3 | 3 | 3 |
+| 4 | 4 | 4 |
++---+---+---+
+(3 rows)
+
+!ok
+
+# Correlated EXISTS subquery with LEFT JOIN using VALUES clause.
+# The correlation variable (t1.a) is used in the LHS of the join.
+WITH
+  t1(a, b, c) AS (VALUES (2, 2, 2), (3, 3, 3), (4, 4, 4)),
+  t2(a, b, c) AS (VALUES (1, 1, 1), (3, 3, 3), (4, 4, 4)),
+  t3(a, b, c) AS (VALUES (1, 1, 1), (2, 2, 2), (4, 4, 4))
+SELECT * FROM t1 WHERE EXISTS (
+SELECT * FROM (SELECT * FROM t3 WHERE t3.a = t1.a) foo
+LEFT JOIN t2
+ON foo.a = t2.a
+);
++---+---+---+
+| A | B | C |
++---+---+---+
+| 2 | 2 | 2 |
+| 4 | 4 | 4 |
++---+---+---+
+(2 rows)
+
+!ok
+
+# Correlated EXISTS subquery with RIGHT JOIN using VALUES clause.
+# The correlation variable (t1.a) is used in the LHS of the join.
+WITH
+  t1(a, b, c) AS (VALUES (2, 2, 2), (3, 3, 3), (4, 4, 4)),
+  t2(a, b, c) AS (VALUES (1, 1, 1), (3, 3, 3), (4, 4, 4)),
+  t3(a, b, c) AS (VALUES (1, 1, 1), (2, 2, 2), (4, 4, 4))
+SELECT * FROM t1 WHERE EXISTS (
+SELECT * FROM (SELECT * FROM t3 WHERE t3.a = t1.a) foo
+RIGHT JOIN t2
+ON foo.a = t2.a
+);
++---+---+---+
+| A | B | C |
++---+---+---+
+| 2 | 2 | 2 |
+| 3 | 3 | 3 |
+| 4 | 4 | 4 |
++---+---+---+
+(3 rows)
+
+!ok
+
+# Correlated EXISTS subquery with FULL JOIN using VALUES clause.
+# The correlation variable (t1.a) is used in the LHS of the join.
+WITH
+  t1(a, b, c) AS (VALUES (2, 2, 2), (3, 3, 3), (4, 4, 4)),
+  t2(a, b, c) AS (VALUES (1, 1, 1), (3, 3, 3), (4, 4, 4)),
+  t3(a, b, c) AS (VALUES (1, 1, 1), (2, 2, 2), (4, 4, 4))
+SELECT * FROM t1 WHERE EXISTS (
+SELECT * FROM (SELECT * FROM t3 WHERE t3.a = t1.a) foo
+FULL JOIN t2
+ON foo.a = t2.a
+);
++---+---+---+
+| A | B | C |
++---+---+---+
+| 2 | 2 | 2 |
+| 3 | 3 | 3 |
+| 4 | 4 | 4 |
++---+---+---+
+(3 rows)
+
+!ok
+
+# Correlated EXISTS subquery with INNER JOIN using VALUES clause.
+# The correlation variable (t1.a) is used in the RHS of the join.
+WITH
+  t1(a, b, c) AS (VALUES (2, 2, 2), (3, 3, 3), (4, 4, 4)),
+  t2(a, b, c) AS (VALUES (1, 1, 1), (3, 3, 3), (4, 4, 4)),
+  t3(a, b, c) AS (VALUES (1, 1, 1), (2, 2, 2), (4, 4, 4))
+SELECT * FROM t1 WHERE EXISTS (
+SELECT * FROM t2
+INNER JOIN
+(SELECT * FROM t3 WHERE t3.a = t1.a) foo
+ON t2.a = foo.a
+);
++---+---+---+
+| A | B | C |
++---+---+---+
+| 4 | 4 | 4 |
++---+---+---+
+(1 row)
+
+!ok
+
+# [CALCITE-7661] RelDecorrelator loses shared correlation constraint across inner join inputs
+# Both join inputs reference d.deptno; decorrelation must keep their correlation carriers equal.
+SELECT d.deptno
+FROM dept d
+WHERE EXISTS (
+  SELECT *
+  FROM (
+    SELECT *
+    FROM emp e
+    WHERE e.deptno = d.deptno
+  ) l
+  JOIN (
+    SELECT *
+    FROM dept d2
+    WHERE d2.deptno = d.deptno
+  ) r
+  ON TRUE
+)
+ORDER BY d.deptno;
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+# [CALCITE-7320] AggregateProjectMergeRule throws AssertionError when Project maps multiple grouping keys to the same field
+SELECT deptno,
+       (SELECT SUM(cnt)
+        FROM (
+          SELECT COUNT(*) AS cnt
+          FROM emp
+          WHERE emp.deptno = dept.deptno
+          GROUP BY GROUPING SETS ((deptno), ())
+        ))
+FROM dept;
++--------+--------+
+| DEPTNO | EXPR$1 |
++--------+--------+
+|     10 |      6 |
+|     20 |     10 |
+|     30 |     12 |
+|     40 |      0 |
++--------+--------+
+(4 rows)
+
+!ok
+
+# [CALCITE-7409] MERGE JOIN condition cannot contain IS NOT DISTINCT FROM
+select e.ename,
+  (select count(*)
+    from emp as f
+    where f.comm is not distinct from e.comm) as c
+from emp as e;
++--------+----+
+| ENAME  | C  |
++--------+----+
+| ALLEN  |  1 |
+| WARD   |  1 |
+| MARTIN |  1 |
+| TURNER |  1 |
+| SMITH  | 10 |
+| JONES  | 10 |
+| BLAKE  | 10 |
+| CLARK  | 10 |
+| SCOTT  | 10 |
+| KING   | 10 |
+| ADAMS  | 10 |
+| JAMES  | 10 |
+| FORD   | 10 |
+| MILLER | 10 |
++--------+----+
+(14 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableCalc(expr#0..6=[{inputs}], expr#7=[IS NULL($t6)], expr#8=[0:BIGINT], expr#9=[CASE($t7, $t8, $t6)], ENAME=[$t1], C=[$t9])
+  EnumerableHashJoin(condition=[AND(IS NOT DISTINCT FROM($2, $4), =($3, $5))], joinType=[left])
+    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NULL($t6)], proj#0..1=[{exprs}], COMM=[$t6], $f3=[$t8])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[IS NOT NULL($t4)], expr#6=[0], expr#7=[CASE($t5, $t4, $t6)], proj#0..1=[{exprs}], EXPR$0=[$t7])
+      EnumerableHashJoin(condition=[AND(IS NOT DISTINCT FROM($0, $2), IS NOT DISTINCT FROM($1, $3))], joinType=[left])
+        EnumerableAggregate(group=[{0, 1}])
+          EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NULL($t6)], COMM=[$t6], $f3=[$t8])
+            EnumerableTableScan(table=[[scott, EMP]])
+        EnumerableAggregate(group=[{0, 1}], EXPR$0=[COUNT()])
+          EnumerableNestedLoopJoin(condition=[OR(AND(IS NULL($3), $1), =($3, $0))], joinType=[inner])
+            EnumerableAggregate(group=[{0, 1}])
+              EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NULL($t6)], COMM=[$t6], $f3=[$t8])
+                EnumerableTableScan(table=[[scott, EMP]])
+            EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], COMM=[$t6])
+              EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# Test case for [CALCITE-6452] Scalar sub-query that uses IS NOT DISTINCT FROM returns incorrect result
+select e.ename,
+  (select count(*)
+    from emp as f
+    where f.comm is not distinct from e.comm) as c
+from emp as e
+where e.deptno = 10;
++--------+----+
+| ENAME  | C  |
++--------+----+
+| CLARK  | 10 |
+| KING   | 10 |
+| MILLER | 10 |
++--------+----+
+(3 rows)
+
+!ok
+
+# [CALCITE-5390] RelDecorrelator throws NullPointerException
+# Verified against PostgreSQL.
+select deptno,
+  (select min(1) from emp where empno > d.deptno) as i0,
+  (select min(0) from emp where deptno = d.deptno and ename = 'SMITH' and d.deptno > 0) as i1
+from dept as d;
++--------+----+----+
+| DEPTNO | I0 | I1 |
++--------+----+----+
+|     10 |  1 |    |
+|     20 |  1 |  0 |
+|     30 |  1 |    |
+|     40 |  1 |    |
++--------+----+----+
+(4 rows)
+
+!ok
+
+# [CALCITE-5390] RelDecorrelator throws NullPointerException
+# Verified against PostgreSQL.
+SELECT
+  (SELECT 1 FROM emp d WHERE d.job = a.job LIMIT 1) AS t1,
+  (SELECT a.job = 'PRESIDENT' FROM emp s LIMIT 1) as t2
+FROM emp a;
++----+-------+
+| T1 | T2    |
++----+-------+
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | false |
+|  1 | true  |
++----+-------+
+(14 rows)
+
+!ok
+
+# [CALCITE-5390] RelDecorrelator throws NullPointerException
+# Verified against PostgreSQL.
+SELECT *
+FROM emp e
+WHERE e.ename NOT IN (
+    SELECT d.dname
+    FROM dept d
+    WHERE e.deptno = d.deptno OR e.sal > 2000.0);
++-------+--------+-----------+------+------------+---------+---------+--------+
+| EMPNO | ENAME  | JOB       | MGR  | HIREDATE   | SAL     | COMM    | DEPTNO |
++-------+--------+-----------+------+------------+---------+---------+--------+
+|  7369 | SMITH  | CLERK     | 7902 | 1980-12-17 |  800.00 |         |     20 |
+|  7499 | ALLEN  | SALESMAN  | 7698 | 1981-02-20 | 1600.00 |  300.00 |     30 |
+|  7521 | WARD   | SALESMAN  | 7698 | 1981-02-22 | 1250.00 |  500.00 |     30 |
+|  7566 | JONES  | MANAGER   | 7839 | 1981-02-04 | 2975.00 |         |     20 |
+|  7654 | MARTIN | SALESMAN  | 7698 | 1981-09-28 | 1250.00 | 1400.00 |     30 |
+|  7698 | BLAKE  | MANAGER   | 7839 | 1981-01-05 | 2850.00 |         |     30 |
+|  7782 | CLARK  | MANAGER   | 7839 | 1981-06-09 | 2450.00 |         |     10 |
+|  7788 | SCOTT  | ANALYST   | 7566 | 1987-04-19 | 3000.00 |         |     20 |
+|  7839 | KING   | PRESIDENT |      | 1981-11-17 | 5000.00 |         |     10 |
+|  7844 | TURNER | SALESMAN  | 7698 | 1981-09-08 | 1500.00 |    0.00 |     30 |
+|  7876 | ADAMS  | CLERK     | 7788 | 1987-05-23 | 1100.00 |         |     20 |
+|  7900 | JAMES  | CLERK     | 7698 | 1981-12-03 |  950.00 |         |     30 |
+|  7902 | FORD   | ANALYST   | 7566 | 1981-12-03 | 3000.00 |         |     20 |
+|  7934 | MILLER | CLERK     | 7782 | 1982-01-23 | 1300.00 |         |     10 |
++-------+--------+-----------+------+------------+---------+---------+--------+
+(14 rows)
+
+!ok
+
+select empno
+from emp e
+where exists (
+  select 1
+  from (
+    select deptno from dept
+    union all
+    select deptno from dept
+  ) u
+  where u.deptno = e.deptno
+);
++-------+
+| EMPNO |
++-------+
+|  7369 |
+|  7499 |
+|  7521 |
+|  7566 |
+|  7654 |
+|  7698 |
+|  7782 |
+|  7788 |
+|  7839 |
+|  7844 |
+|  7876 |
+|  7900 |
+|  7902 |
+|  7934 |
++-------+
+(14 rows)
+
+!ok
+
+# [CALCITE-7318] Execution fails when the JOIN ON condition contains references to columns from both the left and right sides
+!use scott
+select Header.Name from ( VALUES (1, 'A'), (2, 'B')) as Header(Id, Name)
+join (values (11, 1), (12, 1), (21, 2)) as Version(Id, Parent)
+on not exists (select 1 from (values (11, 1), (12, 1), (21, 2)) as Version2(Id, Parent)
+where Version2.Parent = Header.Id and Version2.Id > Version.Id);
++------+
+| NAME |
++------+
+| A    |
+| A    |
+| B    |
++------+
+(3 rows)
+
+!ok
+
+# [CALCITE-5132] Scalar IN subquery returns UNKNOWN instead of FALSE when key is partially NULL.
+# Case 1: Default insubquerythreshold=20
+!if (use_old_decorr) {
+select empno, deptno, (empno, deptno) in ((7521, null)) from "scott".emp;
++-------+--------+--------+
+| EMPNO | DEPTNO | EXPR$2 |
++-------+--------+--------+
+|  7369 |     20 | false  |
+|  7499 |     30 | false  |
+|  7521 |     30 |        |
+|  7566 |     20 | false  |
+|  7654 |     30 | false  |
+|  7698 |     30 | false  |
+|  7782 |     10 | false  |
+|  7788 |     20 | false  |
+|  7839 |     10 | false  |
+|  7844 |     30 | false  |
+|  7876 |     20 | false  |
+|  7900 |     30 | false  |
+|  7902 |     20 | false  |
+|  7934 |     10 | false  |
++-------+--------+--------+
+(14 rows)
+
+!ok
+
+select v,
+  row(v, 0) in (values (1, 0), (2, cast(null as integer))) as r
+from (values (1), (2), (3)) as t(v);
++---+-------+
+| V | R     |
++---+-------+
+| 1 | true  |
+| 2 |       |
+| 3 | false |
++---+-------+
+(3 rows)
+
+!ok
+
+# [CALCITE-5132] Scalar IN subquery returns UNKNOWN instead of FALSE when key is partially NULL.
+# Case 2: insubquerythreshold=0
+!set insubquerythreshold 0
+select empno, deptno, (empno, deptno) in ((7521, null)) from "scott".emp;
++-------+--------+--------+
+| EMPNO | DEPTNO | EXPR$2 |
++-------+--------+--------+
+|  7369 |     20 | false  |
+|  7499 |     30 | false  |
+|  7521 |     30 |        |
+|  7566 |     20 | false  |
+|  7654 |     30 | false  |
+|  7698 |     30 | false  |
+|  7782 |     10 | false  |
+|  7788 |     20 | false  |
+|  7839 |     10 | false  |
+|  7844 |     30 | false  |
+|  7876 |     20 | false  |
+|  7900 |     30 | false  |
+|  7902 |     20 | false  |
+|  7934 |     10 | false  |
++-------+--------+--------+
+(14 rows)
+
+!ok
+
+select v,
+  row(v, 0) in (values (1, 0), (2, cast(null as integer))) as r
+from (values (1), (2), (3)) as t(v);
++---+-------+
+| V | R     |
++---+-------+
+| 1 | true  |
+| 2 |       |
+| 3 | false |
++---+-------+
+(3 rows)
+
+!ok
+!set insubquerythreshold 20
+!}
+
+# Test case for [CALCITE-3366] RelDecorrelator supports Union
+SELECT deptno FROM dept where exists
+(SELECT 1 FROM emp where sal < 100 and emp.deptno=dept.deptno
+union all
+SELECT 1 FROM emp where sal > 200 and emp.deptno=dept.deptno);
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+WITH t1(id, sal) as (VALUES (1, 10), (2, 20), (3, 30)),
+t2(id, sal) as (VALUES (2, 20), (2, 200), (3, 30)),
+t3(id, sal) as (VALUES (3, 30), (4, 40)),
+t4(id, sal) as (VALUES (2, 200), (5, 50))
+select * from
+t1,
+lateral(
+  select t2.id, t2.sal from t2 join t3 on exists(
+    select t4.id from t4 where t4.id=t1.id and t4.sal=t2.sal
+  )
+);
++----+-----+-----+------+
+| ID | SAL | ID0 | SAL0 |
++----+-----+-----+------+
+|  2 |  20 |   2 |  200 |
+|  2 |  20 |   2 |  200 |
++----+-----+-----+------+
+(2 rows)
+
+!ok
+
+# Test case for [CALCITE-7437] SOME/ANY subquery throws RuntimeException
+SELECT deptno, deptno > SOME(SELECT sal FROM emp) AS b FROM dept;
++--------+-------+
+| DEPTNO | B     |
++--------+-------+
+|     10 | false |
+|     20 | false |
+|     30 | false |
+|     40 | false |
++--------+-------+
+(4 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableCalc(expr#0..3=[{inputs}], expr#4=[CAST($t3):DECIMAL(7, 2) NOT NULL], expr#5=[>($t4, $t0)], expr#6=[IS TRUE($t5)], expr#7=[0], expr#8=[<>($t1, $t7)], expr#9=[AND($t6, $t8)], expr#10=[>($t1, $t2)], expr#11=[null:BOOLEAN], expr#12=[IS NOT TRUE($t5)], expr#13=[AND($t10, $t11, $t8, $t12)], expr#14=[<=($t1, $t2)], expr#15=[AND($t5, $t8, $t12, $t14)], expr#16=[OR($t9, $t13, $t15)], DEPTNO=[$t3], B=[$t16])
+  EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+    EnumerableAggregate(group=[{}], m=[MIN($5)], c=[COUNT()], d=[COUNT($5)])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+      EnumerableTableScan(table=[[scott, DEPT]])
+!plan
+!}
+
+# Case 2: incompatible types (VARCHAR vs SMALLINT).
+# Before fix: java.lang.RuntimeException: while resolving method
+#             'gt[class java.lang.String, short]' in class SqlFunctions
+# After fix: incompatibleValueType validation error java.lang.NumberFormatException: For input string: "ACCOUNTING"
+SELECT deptno, dname > SOME(SELECT empno FROM emp) AS b FROM dept;
+For input string: "ACCOUNTING"
+!error
+
+# [CALCITE-7574] RelDecorrelator.isFieldNotNullRecursive throws
+# IndexOutOfBoundsException when decorrelating correlated scalar subquery
+# with Aggregate
+# Before fix: java.lang.IndexOutOfBoundsException: index out of range: 0
+SELECT t.deptno,
+  (SELECT COUNT(*) FROM emp e
+   WHERE e.deptno = t.deptno AND e.sal > t.s)
+FROM (SELECT deptno, SUM(sal) AS s FROM emp GROUP BY deptno) t;
++--------+--------+
+| DEPTNO | EXPR$1 |
++--------+--------+
+|     10 |      0 |
+|     20 |      0 |
+|     30 |      0 |
++--------+--------+
+(3 rows)
+
+!ok
+
+# [CALCITE-7540] Correlated outer reference in HAVING of grouped subquery is incorrectly reported as not grouped
+SELECT *
+FROM dept d
+INNER JOIN emp e
+  ON e.sal < (
+    SELECT MAX(e2.sal)
+    FROM emp e2
+    WHERE e2.job = e.job
+    GROUP BY e2.job
+    HAVING MIN(e2.deptno) = d.deptno
+  );
++--------+------------+----------+-------+--------+----------+------+------------+---------+---------+---------+
+| DEPTNO | DNAME      | LOC      | EMPNO | ENAME  | JOB      | MGR  | HIREDATE   | SAL     | COMM    | DEPTNO0 |
++--------+------------+----------+-------+--------+----------+------+------------+---------+---------+---------+
+|     10 | ACCOUNTING | NEW YORK |  7369 | SMITH  | CLERK    | 7902 | 1980-12-17 |  800.00 |         |      20 |
+|     10 | ACCOUNTING | NEW YORK |  7698 | BLAKE  | MANAGER  | 7839 | 1981-01-05 | 2850.00 |         |      30 |
+|     10 | ACCOUNTING | NEW YORK |  7782 | CLARK  | MANAGER  | 7839 | 1981-06-09 | 2450.00 |         |      10 |
+|     10 | ACCOUNTING | NEW YORK |  7876 | ADAMS  | CLERK    | 7788 | 1987-05-23 | 1100.00 |         |      20 |
+|     10 | ACCOUNTING | NEW YORK |  7900 | JAMES  | CLERK    | 7698 | 1981-12-03 |  950.00 |         |      30 |
+|     30 | SALES      | CHICAGO  |  7521 | WARD   | SALESMAN | 7698 | 1981-02-22 | 1250.00 |  500.00 |      30 |
+|     30 | SALES      | CHICAGO  |  7654 | MARTIN | SALESMAN | 7698 | 1981-09-28 | 1250.00 | 1400.00 |      30 |
+|     30 | SALES      | CHICAGO  |  7844 | TURNER | SALESMAN | 7698 | 1981-09-08 | 1500.00 |    0.00 |      30 |
++--------+------------+----------+-------+--------+----------+------+------------+---------+---------+---------+
+(8 rows)
+
+!ok
+
+# [CALCITE-709] LIMIT inside scalar sub-query
+SELECT E1.DEPTNO
+FROM EMP E1
+WHERE E1.SAL > (SELECT B1.COMM FROM BONUS B1 WHERE E1.ENAME = B1.ENAME LIMIT 2);
++--------+
+| DEPTNO |
++--------+
++--------+
+(0 rows)
+
+!ok
+
+# [CALCITE-4792] SqlToRel should populate corralateId for join with corralated query in ON condition.
+SELECT emp.ename, dept.dname
+FROM emp INNER JOIN dept
+ON emp.deptno = dept.deptno
+AND EXISTS (SELECT 1 FROM emp e2 WHERE e2.deptno = dept.deptno AND e2.sal > 2900)
+ORDER BY emp.ename;
++--------+------------+
+| ENAME  | DNAME      |
++--------+------------+
+| ADAMS  | RESEARCH   |
+| CLARK  | ACCOUNTING |
+| FORD   | RESEARCH   |
+| JONES  | RESEARCH   |
+| KING   | ACCOUNTING |
+| MILLER | ACCOUNTING |
+| SCOTT  | RESEARCH   |
+| SMITH  | RESEARCH   |
++--------+------------+
+(8 rows)
+
+!ok
+
+!use scott
+
+# Test case for [CALCITE-7334] Compiling the generated Java code throws an exception when
+# a scalar sub-query is used in the SELECT list.
+# Result validated against PostgreSQL 14.
+select
+        (SELECT
+          COUNT(*)
+        FROM
+           "scott".emp
+        WHERE
+           v.empno >= 2), 3
+from "scott".emp as v;
++--------+--------+
+| EXPR$0 | EXPR$1 |
++--------+--------+
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
+|     14 |      3 |
++--------+--------+
+(14 rows)
+
+!ok
+# End sub-query.iq
+
+# [CALCITE-7719] Field access on an element of a ROW array built by a
+# sub-query raises IllegalArgumentException.
+select t.a[1]."EXPR$0"."EXPR$1" as v
+from (select array(select ROW(ROW(1, 2), 3) from (values (0))) as a) as t;
++---+
+| V |
++---+
+| 2 |
++---+
+(1 row)
+
+!ok
+
+!set trimfields false
+
+# [CALCITE-7793] RelMdDistinctRowCount passes an Aggregate predicate to the
+# Aggregate's input without translating column references.
+# PostgreSQL 14.13 returns the same empty result for this query.
+with t(n, r) as (
+  values (1, cast(row(10) as row(d integer))),
+         (2, cast(row(20) as row(d integer)))
+)
+select e.n
+from t e
+where e.n > (
+  select avg(e2.n)
+  from t e2
+  where (e2.r).d = (e.r).d
+  and exists (
+     select 1
+     from (values (1, cast(row(10) as row(d integer)))) as b(k, br)
+     where b.k = e2.n
+     and (b.br).d = (e.r).d
+  )
+);
++---+
+| N |
++---+
++---+
+(0 rows)
+
+!ok
+!set trimfields true
+
+# [CALCITE-7821] Correlated query crashes SqlToRelConverter
+# The results of the following four queries were validated using Postgres.
+!set expand true
+with
+t(k, a) as (select * from (values (1, 10), (2, cast(null as int)), (3, 30), (4, 40), (5, cast(null as int)))),
+s(k, b) as (select * from (values (1, 10), (3, cast(null as int)), (4, 41), (5, 50)))
+select * from t where t.a not in (select s.b from s where s.k = t.k);
++---+----+
+| K | A  |
++---+----+
+| 2 |    |
+| 4 | 40 |
++---+----+
+(2 rows)
+
+!ok
+
+with
+t(k, a) as (select * from (values (1, 10), (2, cast(null as int)), (3, 30), (4, 40), (5, cast(null as int)))),
+s(k, b) as (select * from (values (1, 10), (3, cast(null as int)), (4, 41), (5, 50)))
+select k, a in (select s.b from s where s.k = t.k) as i from t;
++---+-------+
+| K | I     |
++---+-------+
+| 1 | true  |
+| 2 | false |
+| 3 |       |
+| 4 | false |
+| 5 |       |
++---+-------+
+(5 rows)
+
+!ok
+
+with
+t(k, a) as (select * from (values (1, 10), (2, cast(null as int)), (3, 30), (4, 40), (5, cast(null as int)))),
+s(k, b) as (select * from (values (1, 10), (3, cast(null as int)), (4, 41), (5, 50)))
+select k, a not in (select s.b from s where s.k = t.k) as ni from t;
++---+-------+
+| K | NI    |
++---+-------+
+| 1 | false |
+| 2 | true  |
+| 3 |       |
+| 4 | true  |
+| 5 |       |
++---+-------+
+(5 rows)
+
+!ok
+
+with
+t(a, k) as (select * from (values (10, 1), (cast(null as int), 2), (30, 3), (40, 4), (cast(null as int), 5))),
+s(k, b) as (select * from (values (1, 10), (3, cast(null as int)), (4, 41), (5, 50)))
+select k from t group by k having max(a) not in (select s.b from s where s.k = t.k);
++---+
+| K |
++---+
+| 2 |
+| 4 |
++---+
+(2 rows)
+
+!ok
+!set expand false
+
+# [CALCITE-7873] Correlated subqueries in ON JOIN conditions crash the
+# compiler with expand=true
+# The results of the following queries were validated using Postgres.
+!set expand true
+
+# Scalar and EXISTS sub-queries
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal = (select max(s.sal) from emp as s)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| KING  | ACCOUNTING |
++-------+------------+
+(1 row)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.mgr = (select max(s.mgr) from emp as s)
+order by d.dname;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| SMITH | ACCOUNTING |
+| SMITH | OPERATIONS |
+| SMITH | RESEARCH   |
+| SMITH | SALES      |
++-------+------------+
+(4 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.job = 'NOBODY')
+order by e.ename;
++-------+-------+
+| ENAME | DNAME |
++-------+-------+
++-------+-------+
+(0 rows)
+
+!ok
+
+# IN, key from the left input
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.empno in (select s.empno from emp as s where s.ename = 'SCOTT')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| SCOTT | RESEARCH |
++-------+----------+
+(1 row)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.empno in (select s.empno from emp as s where s.job = 'ANALYST')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| FORD  | RESEARCH |
+| SCOTT | RESEARCH |
++-------+----------+
+(2 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.mgr in (select s.mgr from emp as s where s.job = 'ANALYST')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| FORD  | RESEARCH |
+| SCOTT | RESEARCH |
++-------+----------+
+(2 rows)
+
+!ok
+
+# IN, key from the right input
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and d.deptno in (select s.deptno from emp as s where s.job = 'ANALYST')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| ADAMS | RESEARCH |
+| FORD  | RESEARCH |
+| JONES | RESEARCH |
+| SCOTT | RESEARCH |
+| SMITH | RESEARCH |
++-------+----------+
+(5 rows)
+
+!ok
+
+# Correlated sub-queries
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal = (select max(s.sal) from emp as s where s.deptno = d.deptno)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| FORD  | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(4 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal = (select max(s.sal) from emp as s where s.deptno = e.deptno)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| FORD  | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(4 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.job = 'ANALYST' and s.deptno = d.deptno)
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| ADAMS | RESEARCH |
+| FORD  | RESEARCH |
+| JONES | RESEARCH |
+| SCOTT | RESEARCH |
+| SMITH | RESEARCH |
++-------+----------+
+(5 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(6 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.empno not in (select s.mgr from emp as s where s.deptno = d.deptno)
+order by e.ename;
++--------+----------+
+| ENAME  | DNAME    |
++--------+----------+
+| ADAMS  | RESEARCH |
+| ALLEN  | SALES    |
+| JAMES  | SALES    |
+| MARTIN | SALES    |
+| SMITH  | RESEARCH |
+| TURNER | SALES    |
+| WARD   | SALES    |
++--------+----------+
+(7 rows)
+
+!ok
+
+# Nested joins, two sub-queries, join inside a sub-query
+select e.ename, d.dname, x.loc
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal = (select max(s.sal) from emp as s)
+join dept as x on x.deptno = d.deptno
+order by e.ename;
++-------+------------+----------+
+| ENAME | DNAME      | LOC      |
++-------+------------+----------+
+| KING  | ACCOUNTING | NEW YORK |
++-------+------------+----------+
+(1 row)
+
+!ok
+
+select e.ename, m.ename as mname
+from emp as e join dept as d
+on e.deptno = d.deptno
+join emp as m
+on m.empno = e.mgr
+  and m.sal = (select max(s.sal) from emp as s where s.deptno = d.deptno)
+order by e.ename;
++--------+-------+
+| ENAME  | MNAME |
++--------+-------+
+| ADAMS  | SCOTT |
+| ALLEN  | BLAKE |
+| CLARK  | KING  |
+| JAMES  | BLAKE |
+| MARTIN | BLAKE |
+| SMITH  | FORD  |
+| TURNER | BLAKE |
+| WARD   | BLAKE |
++--------+-------+
+(8 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.mgr in (select s.empno from emp as s where s.job = 'MANAGER')
+  and d.deptno in (select s.deptno from emp as s where s.job = 'ANALYST')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| FORD  | RESEARCH |
+| SCOTT | RESEARCH |
++-------+----------+
+(2 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.mgr = e.empno and s.deptno = d.deptno)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(6 rows)
+
+!ok
+
+select d.dname
+from dept as d
+where exists (
+  select 1 from emp as e join emp as m
+  on m.empno = e.mgr and m.sal = (select max(s.sal) from emp as s)
+  where e.deptno = d.deptno)
+order by d.dname;
++------------+
+| DNAME      |
++------------+
+| ACCOUNTING |
+| RESEARCH   |
+| SALES      |
++------------+
+(3 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.mgr not in (select s.mgr from emp as s where s.job = 'CLERK')
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| SCOTT | RESEARCH   |
++-------+------------+
+(5 rows)
+
+!ok
+
+# Several sub-queries in one ON, OR, NOT EXISTS, GROUP BY, IN lists,
+# LATERAL, a sub-query in FROM, composite keys, and correlation with
+# an outer query
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal < (select max(s.sal) from emp as s)
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+  and e.mgr not in (select s.mgr from emp as s where s.job = 'CLERK')
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| SCOTT | RESEARCH   |
++-------+------------+
+(5 rows)
+
+!ok
+
+select e.ename, d.dname, m.ename as mname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and d.deptno in (select s.deptno from emp as s where s.job = 'ANALYST')
+join emp as m
+on m.empno = e.mgr
+  and m.sal > (select avg(s.sal) from emp as s)
+order by e.ename;
++-------+----------+-------+
+| ENAME | DNAME    | MNAME |
++-------+----------+-------+
+| ADAMS | RESEARCH | SCOTT |
+| FORD  | RESEARCH | JONES |
+| JONES | RESEARCH | KING  |
+| SCOTT | RESEARCH | JONES |
+| SMITH | RESEARCH | FORD  |
++-------+----------+-------+
+(5 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and (e.comm > 0 or e.empno in (select s.mgr from emp as s))
+order by e.ename;
++--------+------------+
+| ENAME  | DNAME      |
++--------+------------+
+| ALLEN  | SALES      |
+| BLAKE  | SALES      |
+| CLARK  | ACCOUNTING |
+| FORD   | RESEARCH   |
+| JONES  | RESEARCH   |
+| KING   | ACCOUNTING |
+| MARTIN | SALES      |
+| SCOTT  | RESEARCH   |
+| WARD   | SALES      |
++--------+------------+
+(9 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and not exists (select 1 from emp as s where s.mgr = e.empno)
+order by e.ename;
++--------+------------+
+| ENAME  | DNAME      |
++--------+------------+
+| ADAMS  | RESEARCH   |
+| ALLEN  | SALES      |
+| JAMES  | SALES      |
+| MARTIN | SALES      |
+| MILLER | ACCOUNTING |
+| SMITH  | RESEARCH   |
+| TURNER | SALES      |
+| WARD   | SALES      |
++--------+------------+
+(8 rows)
+
+!ok
+
+select d.dname, count(*) as c
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal > (select avg(s.sal) from emp as s)
+group by d.dname
+order by d.dname;
++------------+---+
+| DNAME      | C |
++------------+---+
+| ACCOUNTING | 2 |
+| RESEARCH   | 3 |
+| SALES      | 1 |
++------------+---+
+(3 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.empno in (7369, 7499, 7521, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    13, 14, 15, 16, 17, 18)
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| ALLEN | SALES    |
+| SMITH | RESEARCH |
+| WARD  | SALES    |
++-------+----------+
+(3 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.empno in (7369, 7499)
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| ALLEN | SALES    |
+| SMITH | RESEARCH |
++-------+----------+
+(2 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e
+join lateral (select * from dept as x where x.deptno = e.deptno) as d
+on d.loc in (select x.loc from dept as x where x.dname <> 'SALES')
+  and e.sal > (select avg(s.sal) from emp as s)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(5 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join (select deptno, dname from dept where deptno < 40) as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.mgr = e.empno and s.job = 'CLERK')
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| SCOTT | RESEARCH   |
++-------+------------+
+(4 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and (e.deptno, e.job) in (select s.deptno, s.job from emp as s where s.sal > 2900)
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(4 rows)
+
+!ok
+
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and (e.deptno, e.job) not in (select s.deptno, s.job from emp as s where s.sal > 2900)
+order by e.ename;
++--------+------------+
+| ENAME  | DNAME      |
++--------+------------+
+| ADAMS  | RESEARCH   |
+| ALLEN  | SALES      |
+| BLAKE  | SALES      |
+| CLARK  | ACCOUNTING |
+| JAMES  | SALES      |
+| MARTIN | SALES      |
+| MILLER | ACCOUNTING |
+| SMITH  | RESEARCH   |
+| TURNER | SALES      |
+| WARD   | SALES      |
++--------+------------+
+(10 rows)
+
+!ok
+
+select count(*) as c
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and d.deptno in (select s.deptno from emp as s);
++----+
+| C  |
++----+
+| 14 |
++----+
+(1 row)
+
+!ok
+
+select d.dname
+from dept as d
+where exists (
+  select 1 from emp as e join emp as m
+  on m.empno = e.mgr
+    and m.job in (select s.job from emp as s
+      where s.deptno = d.deptno and s.job = 'PRESIDENT')
+  where e.deptno = d.deptno)
+order by d.dname;
++------------+
+| DNAME      |
++------------+
+| ACCOUNTING |
++------------+
+(1 row)
+
+!ok
+
+# Sub-queries in the ON clause and in WHERE, SELECT or HAVING
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal > (select avg(s.sal) from emp as s)
+where exists (select 1 from emp as s where s.deptno = d.deptno and s.job = 'ANALYST')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| FORD  | RESEARCH |
+| JONES | RESEARCH |
+| SCOTT | RESEARCH |
++-------+----------+
+(3 rows)
+
+!ok
+
+select e.ename, (select count(*) from emp as s where s.deptno = d.deptno) as c
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal = (select max(s.sal) from emp as s where s.job = 'ANALYST')
+order by e.ename;
++-------+---+
+| ENAME | C |
++-------+---+
+| FORD  | 5 |
+| SCOTT | 5 |
++-------+---+
+(2 rows)
+
+!ok
+
+select d.dname, count(*) as c
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.mgr in (select s.empno from emp as s where s.job = 'MANAGER')
+group by d.dname
+having count(*) > (select count(*) from dept as y where y.loc = 'BOSTON')
+order by d.dname;
++----------+---+
+| DNAME    | C |
++----------+---+
+| RESEARCH | 2 |
+| SALES    | 5 |
++----------+---+
+(2 rows)
+
+!ok
+
+select e.ename, x.loc
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal > (select avg(s.sal) from emp as s)
+join dept as x on x.deptno = d.deptno
+where exists (select 1 from emp as s where s.deptno = x.deptno and s.job = 'PRESIDENT')
+order by e.ename;
++-------+----------+
+| ENAME | LOC      |
++-------+----------+
+| CLARK | NEW YORK |
+| KING  | NEW YORK |
++-------+----------+
+(2 rows)
+
+!ok
+
+# A scalar sub-query and a correlated EXISTS, in both orders
+select e.ename
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal < (select max(s.sal) from emp as s)
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+order by e.ename;
++-------+
+| ENAME |
++-------+
+| BLAKE |
+| CLARK |
+| FORD  |
+| JONES |
+| SCOTT |
++-------+
+(5 rows)
+
+!ok
+
+select e.ename
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+  and e.sal < (select max(s.sal) from emp as s)
+order by e.ename;
++-------+
+| ENAME |
++-------+
+| BLAKE |
+| CLARK |
+| FORD  |
+| JONES |
+| SCOTT |
++-------+
+(5 rows)
+
+!ok
+
+# A query equivalent to SqlToRelConverterTest.testJoinExpandAndDecorrelation
+select emp.deptno, emp.sal
+from dept
+join emp on emp.deptno = dept.deptno and emp.sal < (
+  select avg(emp.sal)
+  from emp
+  where emp.deptno = dept.deptno)
+order by emp.deptno, emp.sal;
++--------+---------+
+| DEPTNO | SAL     |
++--------+---------+
+|     10 | 1300.00 |
+|     10 | 2450.00 |
+|     20 |  800.00 |
+|     20 | 1100.00 |
+|     30 |  950.00 |
+|     30 | 1250.00 |
+|     30 | 1250.00 |
+|     30 | 1500.00 |
++--------+---------+
+(8 rows)
+
+!ok
+!set expand false
+
+# [CALCITE-7885] RelDecorrelator merges distinct correlation fields and produces extra rows
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, 1), (2, 1)),
+     s(z) as (values (1))
+select t.x, t.y,
+  (select count(*) from s where s.z = t.x and s.z = t.y) as c
+from t;
++---+---+---+
+| X | Y | C |
++---+---+---+
+| 1 | 1 | 1 |
+| 2 | 1 | 0 |
++---+---+---+
+(2 rows)
+
+!ok
+
+# [CALCITE-7887] SubQueryRemoveRule fails for a sub-query inside a window function
+# IN sub-query inside the argument of a windowed aggregate.
+# The result of this query was validated using Postgres.
+SELECT empno,
+  SUM(CASE WHEN deptno IN (SELECT deptno FROM dept WHERE deptno < 30) THEN 1 ELSE 0 END)
+    OVER (ORDER BY empno) AS s
+FROM emp
+WHERE empno < 7600;
++-------+---+
+| EMPNO | S |
++-------+---+
+|  7369 | 1 |
+|  7499 | 1 |
+|  7521 | 1 |
+|  7566 | 2 |
++-------+---+
+(4 rows)
+
+!ok
+
+# Correlated EXISTS sub-query inside the argument of a windowed aggregate that has a PARTITION BY.
+SELECT empno, deptno,
+  COUNT(CASE WHEN EXISTS (SELECT 1 FROM emp AS e2 WHERE e2.mgr = e.empno) THEN 1 END)
+    OVER (PARTITION BY deptno) AS c
+FROM emp AS e
+ORDER BY empno;
++-------+--------+---+
+| EMPNO | DEPTNO | C |
++-------+--------+---+
+|  7369 |     20 | 3 |
+|  7499 |     30 | 1 |
+|  7521 |     30 | 1 |
+|  7566 |     20 | 3 |
+|  7654 |     30 | 1 |
+|  7698 |     30 | 1 |
+|  7782 |     10 | 2 |
+|  7788 |     20 | 3 |
+|  7839 |     10 | 2 |
+|  7844 |     30 | 1 |
+|  7876 |     20 | 3 |
+|  7900 |     30 | 1 |
+|  7902 |     20 | 3 |
+|  7934 |     10 | 2 |
++-------+--------+---+
+(14 rows)
+
+!ok
+
+# Correlated scalar sub-query as the argument of a windowed aggregate.
+SELECT empno,
+  SUM((SELECT COUNT(*) FROM emp AS e2 WHERE e2.mgr = e.empno))
+    OVER (ORDER BY empno) AS s
+FROM emp AS e
+WHERE deptno = 20
+ORDER BY empno;
++-------+---+
+| EMPNO | S |
++-------+---+
+|  7369 | 0 |
+|  7566 | 2 |
+|  7788 | 3 |
+|  7876 | 3 |
+|  7902 | 4 |
++-------+---+
+(5 rows)
+
+!ok
+
+# IN sub-query in the PARTITION BY clause of a window.
+SELECT empno, deptno,
+  COUNT(*) OVER (PARTITION BY deptno IN (SELECT deptno FROM dept WHERE dname = 'SALES')) AS c
+FROM emp
+ORDER BY empno;
++-------+--------+---+
+| EMPNO | DEPTNO | C |
++-------+--------+---+
+|  7369 |     20 | 8 |
+|  7499 |     30 | 6 |
+|  7521 |     30 | 6 |
+|  7566 |     20 | 8 |
+|  7654 |     30 | 6 |
+|  7698 |     30 | 6 |
+|  7782 |     10 | 8 |
+|  7788 |     20 | 8 |
+|  7839 |     10 | 8 |
+|  7844 |     30 | 6 |
+|  7876 |     20 | 8 |
+|  7900 |     30 | 6 |
+|  7902 |     20 | 8 |
+|  7934 |     10 | 8 |
++-------+--------+---+
+(14 rows)
+
+!ok
+
+# Correlated EXISTS sub-query in the ORDER BY clause of a window.
+SELECT empno,
+  ROW_NUMBER() OVER (ORDER BY EXISTS (SELECT 1 FROM emp AS e2 WHERE e2.mgr = e.empno) DESC,
+    empno) AS rn
+FROM emp AS e
+WHERE deptno = 20
+ORDER BY empno;
++-------+----+
+| EMPNO | RN |
++-------+----+
+|  7369 |  4 |
+|  7566 |  1 |
+|  7788 |  2 |
+|  7876 |  5 |
+|  7902 |  3 |
++-------+----+
+(5 rows)
+
+!ok
+
+# NOT IN sub-query whose result is UNKNOWN (the sub-query
+# returns a NULL) inside a windowed COUNT. COUNT ignores UNKNOWN values,
+# so the sub-query must be expanded using three-valued logic.
+SELECT empno,
+  COUNT(deptno NOT IN (SELECT mgr FROM emp)) OVER () AS c1,
+  COUNT(*) OVER () AS c2
+FROM emp
+WHERE deptno = 10
+ORDER BY empno;
++-------+----+----+
+| EMPNO | C1 | C2 |
++-------+----+----+
+|  7782 |  0 |  3 |
+|  7839 |  0 |  3 |
+|  7934 |  0 |  3 |
++-------+----+----+
+(3 rows)
+
+!ok
+
+# Two sub-queries in the same window: one in the argument of
+# the aggregate, one in the PARTITION BY clause.
+SELECT empno,
+  SUM(CASE WHEN EXISTS (SELECT 1 FROM emp AS e2 WHERE e2.mgr = e.empno) THEN 1 ELSE 0 END)
+    OVER (PARTITION BY deptno IN (SELECT deptno FROM dept WHERE loc = 'DALLAS')
+          ORDER BY empno) AS s
+FROM emp AS e
+ORDER BY empno;
++-------+---+
+| EMPNO | S |
++-------+---+
+|  7369 | 0 |
+|  7499 | 0 |
+|  7521 | 0 |
+|  7566 | 1 |
+|  7654 | 0 |
+|  7698 | 1 |
+|  7782 | 2 |
+|  7788 | 2 |
+|  7839 | 3 |
+|  7844 | 3 |
+|  7876 | 2 |
+|  7900 | 3 |
+|  7902 | 3 |
+|  7934 | 3 |
++-------+---+
+(14 rows)
+
+!ok
+
+# [CALCITE-7887] SubQueryRemoveRule fails for a sub-query inside a window function
+# SELECT list with a sub-query correlated to the current scope followed by
+# one correlated to an outer scope. SubQueryRemoveRule used to rewrite one
+# sub-query of a Project per call, so the second one was bound to the inner
+# input instead of DEPT ("Correlation variable $cor1 should be defined").
+select d.dname,
+  (select max((select count(*) from emp as s where s.mgr = e.empno)
+       + (select count(*) from emp as s where s.deptno = d.deptno))
+   from emp as e) as c
+from dept as d
+order by d.dname;
++------------+----+
+| DNAME      | C  |
++------------+----+
+| ACCOUNTING |  8 |
+| OPERATIONS |  5 |
+| RESEARCH   | 10 |
+| SALES      | 11 |
++------------+----+
+(4 rows)
+
+!ok
+
+# The same sub-queries in the other order
+select d.dname,
+  (select max((select count(*) from emp as s where s.deptno = d.deptno)
+       + (select count(*) from emp as s where s.mgr = e.empno))
+   from emp as e) as c
+from dept as d
+order by d.dname;
++------------+----+
+| DNAME      | C  |
++------------+----+
+| ACCOUNTING |  8 |
+| OPERATIONS |  5 |
+| RESEARCH   | 10 |
+| SALES      | 11 |
++------------+----+
+(4 rows)
+
+!ok
+
+# Several sub-queries of different kinds in one SELECT list, each adding
+# auxiliary fields to the input
+select e.ename,
+  (select count(*) from emp as s where s.mgr = e.empno) as c1,
+  e.sal < (select max(s.sal) from emp as s) as c2,
+  exists (select 1 from emp as s where s.mgr = e.empno) as c3,
+  e.deptno in (select d.deptno from dept as d where d.loc = 'DALLAS') as c4,
+  e.mgr not in (select s.mgr from emp as s where s.job = 'CLERK') as c5
+from emp as e
+order by e.ename;
++--------+----+-------+-------+-------+-------+
+| ENAME  | C1 | C2    | C3    | C4    | C5    |
++--------+----+-------+-------+-------+-------+
+| ADAMS  |  0 | true  | false | true  | false |
+| ALLEN  |  0 | true  | false | false | false |
+| BLAKE  |  5 | true  | true  | false | true  |
+| CLARK  |  1 | true  | true  | false | true  |
+| FORD   |  1 | true  | true  | true  | true  |
+| JAMES  |  0 | true  | false | false | false |
+| JONES  |  2 | true  | true  | true  | true  |
+| KING   |  3 | false | true  | false |       |
+| MARTIN |  0 | true  | false | false | false |
+| MILLER |  0 | true  | false | false | false |
+| SCOTT  |  1 | true  | true  | true  | true  |
+| SMITH  |  0 | true  | false | true  | false |
+| TURNER |  0 | true  | false | false | false |
+| WARD   |  0 | true  | false | false | false |
++--------+----+-------+-------+-------+-------+
+(14 rows)
+
+!ok
+
+# [CALCITE-2136] SubQueryRemoveRule.Project generated error plan
+# This sql program was validated in PostgreSQL
+select t1.ename as name,
+  (select count(1) from emp t2 where t2.ename = t1.ename) as c
+from emp t1
+order by t1.ename;
++--------+---+
+| NAME   | C |
++--------+---+
+| ADAMS  | 1 |
+| ALLEN  | 1 |
+| BLAKE  | 1 |
+| CLARK  | 1 |
+| FORD   | 1 |
+| JAMES  | 1 |
+| JONES  | 1 |
+| KING   | 1 |
+| MARTIN | 1 |
+| MILLER | 1 |
+| SCOTT  | 1 |
+| SMITH  | 1 |
+| TURNER | 1 |
+| WARD   | 1 |
++--------+---+
+(14 rows)
+
+!ok
+
+# [CALCITE-7930] Correlated sub-query with ROLLUP or GROUPING SETS loses the
+# () group when the sub-query input is empty
+# The next 4 queries belong to CALCITE-7930: 2 queries, each run with
+# expand false and with expand true, because the top-down decorrelator
+# fails in both modes.
+# G is the number of groups for each department. DEPT 40 has no employees,
+# so only the () group remains, and G is 1.
+!set expand false
+
+# Query 1 of 4: ROLLUP(job), expand false.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by rollup(job)) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 4 |
+|     20 | 4 |
+|     30 | 4 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+# Query 2 of 4: GROUPING SETS ((job), (mgr), ()), expand false.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by grouping sets ((job), (mgr), ())) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 7 |
+|     20 | 8 |
+|     30 | 6 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+!set expand true
+
+# Query 3 of 4: ROLLUP(job), expand true.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by rollup(job)) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 4 |
+|     20 | 4 |
+|     30 | 4 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+# Query 4 of 4: GROUPING SETS ((job), (mgr), ()), expand true.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by grouping sets ((job), (mgr), ())) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 7 |
+|     20 | 8 |
+|     30 | 6 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+!set expand false
+
+# [CALCITE-7929] RelDecorrelator replaces an uncorrelated EXISTS with TRUE
+# when the query also has a correlated sub-query.
+# The expected output of each of the next 5 queries was validated in two
+# ways: PostgreSQL 14 with the same EMP and DEPT rows gives the same
+# result, and so does Calcite with the top-down decorrelator.
+
+# No employee earns more than 10000, so E is FALSE in each row
+select deptno,
+  exists (select 1 from emp where sal > 10000) as e,
+  exists (select 1 from emp where emp.deptno = dept.deptno) as ec
+from dept;
++--------+-------+-------+
+| DEPTNO | E     | EC    |
++--------+-------+-------+
+|     10 | false | true  |
+|     20 | false | true  |
+|     30 | false | true  |
+|     40 | false | false |
++--------+-------+-------+
+(4 rows)
+
+!ok
+
+# Same sub-queries in WHERE: the uncorrelated EXISTS is FALSE, so no rows
+select deptno
+from dept
+where exists (select 1 from emp where sal > 10000)
+  and exists (select 1 from emp where emp.deptno = dept.deptno);
++--------+
+| DEPTNO |
++--------+
++--------+
+(0 rows)
+
+!ok
+
+# GROUP BY a constant over an empty input gives no group, so C is NULL.
+# PostgreSQL rejects GROUP BY 'a', so it ran with GROUP BY 'a'::text.
+select deptno,
+  (select count(*) from emp where sal > 10000 group by 'a') as c,
+  exists (select 1 from emp where emp.deptno = dept.deptno) as ec
+from dept;
++--------+---+-------+
+| DEPTNO | C | EC    |
++--------+---+-------+
+|     10 |   | true  |
+|     20 |   | true  |
+|     30 |   | true  |
+|     40 |   | false |
++--------+---+-------+
+(4 rows)
+
+!ok
+
+# The uncorrelated EXISTS inside the correlated sub-query is FALSE,
+# so EC is FALSE in each row
+select deptno,
+  exists (select 1 from emp where emp.deptno = dept.deptno
+          and exists (select 1 from emp where sal > 10000)) as ec
+from dept;
++--------+-------+
+| DEPTNO | EC    |
++--------+-------+
+|     10 | false |
+|     20 | false |
+|     30 | false |
+|     40 | false |
++--------+-------+
+(4 rows)
+
+!ok
+
+# ROLLUP mixes a constant key and a non-constant key. The sub-query is
+# uncorrelated, so the constant key must stay; dropping it made the
+# grouping sets invalid. PostgreSQL ran it with ROLLUP('a'::text, job).
+select deptno,
+  (select count(*) from (select job from emp
+                         group by rollup('a', job)) t) as c,
+  exists (select 1 from emp where emp.deptno = dept.deptno) as ec
+from dept;
++--------+---+-------+
+| DEPTNO | C | EC    |
++--------+---+-------+
+|     10 | 7 | true  |
+|     20 | 7 | true  |
+|     30 | 7 | true  |
+|     40 | 7 | false |
++--------+---+-------+
+(4 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, 1), (1, 3)),
+     s(a, b) as (values (1, 2))
+select t.x, t.y,
+  (t.x, t.y) < some (select a, b from s) as lt_some,
+  (t.x, t.y) <> some (select a, b from s) as ne_some,
+  (t.x, t.y) = all (select a, b from s) as eq_all,
+  (t.x, t.y) >= all (select a, b from s) as ge_all
+from t;
++---+---+---------+---------+--------+--------+
+| X | Y | LT_SOME | NE_SOME | EQ_ALL | GE_ALL |
++---+---+---------+---------+--------+--------+
+| 1 | 1 | true    | true    | false  | false  |
+| 1 | 3 | false   | true    | false  | true   |
++---+---+---------+---------+--------+--------+
+(2 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# With correlated sub-queries.
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, 1), (1, 3)),
+     s(a, b) as (values (1, 2))
+select t.x, t.y,
+  (t.x, t.y) < some (select a, b from s where s.a = t.x) as lt_some,
+  (t.x, t.y) <> some (select a, b from s where s.a = t.x) as ne_some,
+  (t.x, t.y) >= all (select a, b from s where s.a = t.x) as ge_all
+from t;
++---+---+---------+---------+--------+
+| X | Y | LT_SOME | NE_SOME | GE_ALL |
++---+---+---------+---------+--------+
+| 1 | 1 | true    | true    | false  |
+| 1 | 3 | false   | true    | true   |
++---+---+---------+---------+--------+
+(2 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# With NULL values. The first column that is not equal decides
+# a row comparison: (1, NULL) < (2, 0) is TRUE, (2, 1) < (2, NULL) is UNKNOWN,
+# and (NULL, 1) <> (2, 0) is TRUE.
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, cast(null as int)), (2, 1), (cast(null as int), 1)),
+     s(a, b) as (values (2, 0), (2, cast(null as int)))
+select t.x, t.y,
+  (t.x, t.y) < some (select a, b from s) as lt_some,
+  (t.x, t.y) <> some (select a, b from s) as ne_some,
+  (t.x, t.y) >= all (select a, b from s) as ge_all
+from t;
++---+---+---------+---------+--------+
+| X | Y | LT_SOME | NE_SOME | GE_ALL |
++---+---+---------+---------+--------+
+| 1 |   | true    | true    | false  |
+| 2 | 1 |         | true    |        |
+|   | 1 |         | true    |        |
++---+---+---------+---------+--------+
+(3 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# With three columns. (1, 2, 3) < SOME is TRUE only because
+# of (1, 2, 4), where the third column decides.
+# The result of this query was validated using Postgres.
+with t(x, y, z) as (values (1, 2, 3), (1, 3, 0), (2, 0, 0)),
+     s(a, b, c) as (values (1, 2, 4), (0, 9, 9))
+select t.x, t.y, t.z,
+  (t.x, t.y, t.z) < some (select a, b, c from s) as lt_some,
+  (t.x, t.y, t.z) <= all (select a, b, c from s) as le_all,
+  (t.x, t.y, t.z) > some (select a, b, c from s) as gt_some
+from t;
++---+---+---+---------+--------+---------+
+| X | Y | Z | LT_SOME | LE_ALL | GT_SOME |
++---+---+---+---------+--------+---------+
+| 1 | 2 | 3 | true    | false  | true    |
+| 1 | 3 | 0 | false   | false  | true    |
+| 2 | 0 | 0 | false   | false  | true    |
++---+---+---+---------+--------+---------+
+(3 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+select "c", "d", "d" <> some (select 4) as ne_some
+from (values (1, 2), (3, 4)) as v("c", "d");
++---+---+---------+
+| c | d | NE_SOME |
++---+---+---------+
+| 1 | 2 | true    |
+| 3 | 4 | false   |
++---+---+---------+
+(2 rows)
+
+!ok
+
+# [CALCITE-7931] RelDecorrelator gives wrong results for a correlated
+# sub-query with GROUPING SETS that contain a constant key
+# Each department with employees has 2 groups, ('a') and (). DEPT 40 has
+# no employees, so only the () group remains. PostgreSQL 14 gives the same
+# result (with 'a'::text).
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by grouping sets (('a'), ())) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 2 |
+|     20 | 2 |
+|     30 | 2 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+# [CALCITE-7974] Many query rewrites lose the WITHIN GROUP sort order and/or
+# FILTER and/or WITHIN DISTINCT of an Aggregate
+# All results validated with PostgreSQL 14.
+# PostgreSQL query: STRING_AGG(e.ename, ',' ORDER BY e.ename DESC).
+SELECT d.deptno,
+  (SELECT LISTAGG(e.ename) WITHIN GROUP (ORDER BY e.ename DESC)
+   FROM emp e WHERE e.deptno = d.deptno) AS names
+FROM dept d
+ORDER BY d.deptno;
++--------+--------------------------------------+
+| DEPTNO | NAMES                                |
++--------+--------------------------------------+
+|     10 | MILLER,KING,CLARK                    |
+|     20 | SMITH,SCOTT,JONES,FORD,ADAMS         |
+|     30 | WARD,TURNER,MARTIN,JAMES,BLAKE,ALLEN |
+|     40 |                                      |
++--------+--------------------------------------+
+(4 rows)
+
+!ok
+
+# Same, with an expression over the aggregate
+SELECT d.deptno,
+  (SELECT LOWER(LISTAGG(e.ename) WITHIN GROUP (ORDER BY e.ename DESC))
+   FROM emp e WHERE e.deptno = d.deptno) AS names
+FROM dept d
+ORDER BY d.deptno;
++--------+--------------------------------------+
+| DEPTNO | NAMES                                |
++--------+--------------------------------------+
+|     10 | miller,king,clark                    |
+|     20 | smith,scott,jones,ford,adams         |
+|     30 | ward,turner,martin,james,blake,allen |
+|     40 |                                      |
++--------+--------------------------------------+
+(4 rows)
+
+!ok
+
+# The type of PERCENTILE_DISC is the type of its sort key. A wrong sort
+# key gave "Decorrelation produced a relation with a different type".
+SELECT d.deptno,
+  (SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY e.sal)
+   FROM emp e WHERE e.deptno = d.deptno) AS median_sal
+FROM dept d
+ORDER BY d.deptno;
++--------+------------+
+| DEPTNO | MEDIAN_SAL |
++--------+------------+
+|     10 |    2450.00 |
+|     20 |    2975.00 |
+|     30 |    1250.00 |
+|     40 |            |
++--------+------------+
+(4 rows)
+
+!ok
+
+# ENAME is unique, so SUM(e.sal) WITHIN DISTINCT (e.ename) is SUM(e.sal).
+# With the wrong key it was SUM(DISTINCT e.sal): 7875.00 for DEPTNO 20.
+# PostgreSQL query: SUM(x.sal) FROM (SELECT DISTINCT e.ename, e.sal ...) AS x.
+SELECT d.deptno,
+  (SELECT SUM(e.sal) WITHIN DISTINCT (e.ename)
+   FROM emp e WHERE e.deptno = d.deptno) AS total_sal
+FROM dept d
+ORDER BY d.deptno;
++--------+-----------+
+| DEPTNO | TOTAL_SAL |
++--------+-----------+
+|     10 |   8750.00 |
+|     20 |  10875.00 |
+|     30 |   9400.00 |
+|     40 |           |
++--------+-----------+
+(4 rows)
+
+!ok
+
+# Same, with an expression over the aggregate
+SELECT d.deptno,
+  (SELECT CAST(SUM(e.sal) WITHIN DISTINCT (e.ename) AS INTEGER)
+   FROM emp e WHERE e.deptno = d.deptno) AS total_sal
+FROM dept d
+ORDER BY d.deptno;
++--------+-----------+
+| DEPTNO | TOTAL_SAL |
++--------+-----------+
+|     10 |      8750 |
+|     20 |     10875 |
+|     30 |      9400 |
+|     40 |           |
++--------+-----------+
+(4 rows)
+
+!ok
+
+# TopDownGeneralDecorrelator gives a wrong result when the input of an
+# Aggregate is a Join whose left input gets the correlation columns.
+# The correlation columns move the columns of the right input, but the
+# decorrelator finds the group key at its old position. Here DNO was read
+# from the correlation column D.DEPTNO, which gave 20 for DEPTNO 10 and 20.
+# Result validated with PostgreSQL 14.
+SELECT d.deptno,
+  (SELECT SUM(t.dno)
+   FROM (SELECT DISTINCT e.deptno, d2.deptno AS dno
+         FROM (SELECT deptno FROM emp WHERE deptno > d.deptno) AS e
+         JOIN dept AS d2 ON e.deptno = d2.deptno) AS t) AS s
+FROM dept AS d
+ORDER BY d.deptno;
++--------+----+
+| DEPTNO | S  |
++--------+----+
+|     10 | 50 |
+|     20 | 30 |
+|     30 |    |
+|     40 |    |
++--------+----+
+(4 rows)
+
+!ok
+
+# [CALCITE-8028] RelDecorrelator rewrites an uncorrelated Sort with OFFSET or FETCH to ROW_NUMBER
+# The limit does not use the correlation, so it selects the same employees for
+# every outer row: the three lowest salaries, 800, 950 and 1100.
+# Result validated with PostgreSQL
+SELECT e.empno, e.ename, e.sal
+FROM "scott".emp AS e
+WHERE EXISTS (
+  SELECT 1
+  FROM (SELECT empno FROM "scott".emp ORDER BY sal LIMIT 3) AS s
+  WHERE s.empno = e.empno)
+ORDER BY e.sal;
++-------+-------+---------+
+| EMPNO | ENAME | SAL     |
++-------+-------+---------+
+|  7369 | SMITH |  800.00 |
+|  7900 | JAMES |  950.00 |
+|  7876 | ADAMS | 1100.00 |
++-------+-------+---------+
+(3 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$2], dir0=[ASC])
+  EnumerableHashJoin(condition=[=($0, $3)], joinType=[semi])
+    EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], SAL=[$t5])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0])
+      EnumerableLimit(fetch=[3])
+        EnumerableSort(sort0=[$5], dir0=[ASC])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# The same limit with an offset still does not depend on the outer row.
+# Result validated with PostgreSQL
+SELECT e.empno, e.ename, e.sal
+FROM "scott".emp AS e
+WHERE EXISTS (
+  SELECT 1
+  FROM (SELECT empno FROM "scott".emp ORDER BY sal LIMIT 2 OFFSET 1) AS s
+  WHERE s.empno = e.empno)
+ORDER BY e.sal;
++-------+-------+---------+
+| EMPNO | ENAME | SAL     |
++-------+-------+---------+
+|  7900 | JAMES |  950.00 |
+|  7876 | ADAMS | 1100.00 |
++-------+-------+---------+
+(2 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$2], dir0=[ASC])
+  EnumerableHashJoin(condition=[=($0, $3)], joinType=[semi])
+    EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], SAL=[$t5])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0])
+      EnumerableLimit(offset=[1], fetch=[2])
+        EnumerableSort(sort0=[$5], dir0=[ASC])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# [CALCITE-8049] RexImplicationChecker fails on a predicate that contains a sub-query
+# Result validated with DuckDB, Spark and PostgreSQL
+select count(*) as c from (
+  select distinct ename from (
+    select empno, ename from emp where exists (select 1 from dept) and empno > 1
+    intersect
+    select empno, ename from emp) as n) as m;
++----+
+| C  |
++----+
+| 14 |
++----+
+(1 row)
+
+!ok
+
+# As above, but the predicate uses a column of the outer query instead of a sub-query.
+# Result validated with DuckDB and PostgreSQL
+select dname from dept as d where exists (
+  select distinct ename from (
+    select empno, ename from emp where d.dname = 'SALES' and empno > 1
+    intersect
+    select empno, ename from emp) as n);
++-------+
+| DNAME |
++-------+
+| SALES |
++-------+
+(1 row)
+
+!ok

@@ -1260,7 +1260,6 @@ EnumerableMergeJoin(condition=[=($0, $38)], joinType=[inner])
 # product) and (sales_fact_1997, customer).  However, scan(sales_fact_1997)
 # should be left-most leaf, but is not because CommutativeJoinRule is currently
 # disabled.
-!use foodmart
 select *
 from "sales_fact_1997" as s
   join "customer" as c on s."customer_id" = c."customer_id"

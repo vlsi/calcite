@@ -20,6 +20,8 @@ import org.apache.calcite.test.QuidemTest;
 
 import net.hydromatic.quidem.Quidem;
 
+import org.junit.jupiter.api.AfterEach;
+
 import java.util.Collection;
 
 /**
@@ -50,5 +52,9 @@ class EndToEndTest extends QuidemTest {
 
   @Override protected Quidem.ConnectionFactory createConnectionFactory() {
     return new ConnectionFactory();
+  }
+
+  @AfterEach void resetUser() {
+    EnvironmentFairy.login(EnvironmentFairy.User.ADMIN);
   }
 }

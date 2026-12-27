@@ -52,7 +52,6 @@ import java.lang.reflect.Type;
 import java.math.BigDecimal;
 import java.util.AbstractList;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -71,7 +70,7 @@ public class JavaTypeFactoryImpl
     extends SqlTypeFactoryImpl
     implements JavaTypeFactory {
   private final Map<List<Pair<Type, Boolean>>, SyntheticRecordType>
-      syntheticTypes = new HashMap<>();
+      syntheticTypes = new java.util.concurrent.ConcurrentHashMap<>();
 
   public JavaTypeFactoryImpl() {
     this(RelDataTypeSystem.DEFAULT);
@@ -354,13 +353,9 @@ public class JavaTypeFactoryImpl
             return syntheticType.getRecordFields().size();
           }
         };
-    SyntheticRecordType syntheticType2 = syntheticTypes.get(key);
-    if (syntheticType2 == null) {
-      syntheticTypes.put(key, syntheticType);
-      return syntheticType;
-    } else {
-      return syntheticType2;
-    }
+    final SyntheticRecordType existing =
+        syntheticTypes.putIfAbsent(key, syntheticType);
+    return existing == null ? syntheticType : existing;
   }
 
   /** Creates a synthetic Java class whose fields have the same names and

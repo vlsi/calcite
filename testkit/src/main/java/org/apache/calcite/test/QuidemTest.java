@@ -61,6 +61,8 @@ import net.hydromatic.quidem.Quidem;
 
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -73,6 +75,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.net.URL;
+import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.util.ArrayList;
@@ -96,6 +99,7 @@ import static java.util.Objects.requireNonNull;
 /**
  * Test that runs every Quidem file as a test.
  */
+@Execution(ExecutionMode.CONCURRENT)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public abstract class QuidemTest {
   /** Command that prints the validated parse tree of a SQL statement. */
@@ -148,9 +152,6 @@ public abstract class QuidemTest {
   }
 
   private static final Pattern PATTERN = Pattern.compile("\\.iq$");
-
-  // Saved original planner rules
-  private @Nullable List<RelOptRule> originalRules;
 
   protected boolean useTopDownGeneralDecorrelator() {
     return false;
@@ -261,9 +262,10 @@ public abstract class QuidemTest {
       outFile = replaceDir(inFile, "resources", "quidem/"
           + getClass().getSimpleName());
     }
-    Util.discard(
+    Files.createDirectories(
         requireNonNull(outFile.getParentFile(),
-            () -> "parent directory of " + outFile).mkdirs());
+            () -> "parent directory of " + outFile).toPath());
+    final Holder<@Nullable List<RelOptRule>> originalRules = Holder.empty();
     try (Reader reader = Util.reader(inFile);
          Writer writer = Util.printWriter(outFile);
          Closer closer = new Closer()) {
@@ -306,13 +308,15 @@ public abstract class QuidemTest {
             // - Reset defaults: "original"
             if (propertyName.equals("planner-rules")) {
               if (value.equals("original")) {
-                closer.add(Hook.PLANNER.addThread(this::resetPlanner));
+                closer.add(
+                    Hook.PLANNER.addThread((Consumer<RelOptPlanner>)
+                        planner -> resetPlanner(planner, originalRules)));
               } else {
                 closer.add(
                     Hook.PLANNER.addThread((Consumer<RelOptPlanner>)
                         planner -> {
-                          if (originalRules == null) {
-                            originalRules = planner.getRules();
+                          if (originalRules.get() == null) {
+                            originalRules.set(planner.getRules());
                           }
                           updatePlanner(planner, (String) value);
                         }));
@@ -377,10 +381,12 @@ public abstract class QuidemTest {
     rulesAdd.forEach(planner::addRule);
   }
 
-  private void resetPlanner(RelOptPlanner planner) {
-    if (originalRules != null) {
+  private static void resetPlanner(RelOptPlanner planner,
+      Holder<@Nullable List<RelOptRule>> originalRules) {
+    final List<RelOptRule> savedRules = originalRules.get();
+    if (savedRules != null) {
       planner.getRules().forEach(planner::removeRule);
-      originalRules.forEach(planner::addRule);
+      savedRules.forEach(planner::addRule);
     }
   }
 
@@ -524,33 +530,35 @@ public abstract class QuidemTest {
         : s;
   }
 
-  private void resetThreadConfig() {
-    resetThreadSequences();
-    Prepare.THREAD_INSUBQUERY_THRESHOLD.push(DEFAULT_IN_SUB_QUERY_THRESHOLD);
-    Prepare.THREAD_EXPAND.push(false);
-    Prepare.THREAD_TRIM.push(true);
-  }
-
   @ParameterizedTest
   @MethodSource("getPath")
   public void test(String path) throws Exception {
-    resetThreadConfig();
-    final Method method = findMethod(path);
-    if (method != null) {
-      try {
-        method.invoke(this, path);
-      } catch (InvocationTargetException e) {
-        Throwable cause = e.getCause();
-        if (cause instanceof Exception) {
-          throw (Exception) cause;
+    resetThreadSequences();
+    try (Closer closer = new Closer()) {
+      closer.add(
+          Prepare.THREAD_INSUBQUERY_THRESHOLD.push(
+              DEFAULT_IN_SUB_QUERY_THRESHOLD));
+      closer.add(Prepare.THREAD_EXPAND.push(false));
+      closer.add(Prepare.THREAD_TRIM.push(true));
+      final Method method = findMethod(path);
+      if (method != null) {
+        try {
+          method.invoke(this, path);
+        } catch (InvocationTargetException e) {
+          Throwable cause = e.getCause();
+          if (cause instanceof Exception) {
+            throw (Exception) cause;
+          }
+          if (cause instanceof Error) {
+            throw (Error) cause;
+          }
+          throw e;
         }
-        if (cause instanceof Error) {
-          throw (Error) cause;
-        }
-        throw e;
+      } else {
+        checkRun(path);
       }
-    } else {
-      checkRun(path);
+    } finally {
+      resetThreadSequences();
     }
   }
 

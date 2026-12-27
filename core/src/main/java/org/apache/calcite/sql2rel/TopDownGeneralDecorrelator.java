@@ -193,6 +193,42 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     return subDecorrelator;
   }
 
+  private static final RelOptRule FILTER_PROJECT_TRANSPOSE_NO_V2M =
+      CoreRules.FILTER_PROJECT_TRANSPOSE.config
+          .as(FilterProjectTransposeRule.Config.class)
+          .withOperandSupplier(b0 ->
+              b0.operand(Filter.class)
+                  .predicate(f -> !RexUtil.containsCorrelation(f.getCondition()))
+                  .oneInput(b1 ->
+                      b1.operand(Project.class)
+                          .predicate(p -> !RexUtil.find(SqlKind.V2M).inProject(p))
+                          .anyInputs()))
+          .as(FilterProjectTransposeRule.Config.class)
+          .toRule();
+
+  private static final HepProgram PRE_PROGRAM = HepProgram.builder()
+      .addRuleCollection(
+          ImmutableList.of(
+              FILTER_PROJECT_TRANSPOSE_NO_V2M,
+              CoreRules.FILTER_INTO_JOIN,
+              CoreRules.FILTER_CORRELATE))
+      .build();
+
+  private static final HepProgram UNCOLLECT_PROGRAM = HepProgram.builder()
+      .addRuleInstance(CoreRules.CORRELATE_UNCOLLECT_MERGE)
+      .build();
+
+  private static final HepProgram POST_PROGRAM = HepProgram.builder()
+      .addRuleCollection(
+          ImmutableList.of(
+              FILTER_PROJECT_TRANSPOSE_NO_V2M,
+              CoreRules.FILTER_INTO_JOIN,
+              CoreRules.MARK_TO_SEMI_OR_ANTI_JOIN_RULE,
+              CoreRules.PROJECT_MERGE,
+              CoreRules.PROJECT_UNCOLLECT_MERGE,
+              CoreRules.PROJECT_REMOVE))
+      .build();
+
   /**
    * Decorrelates a query. This is the entry point for this class.
    *
@@ -205,36 +241,13 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     final RelNode plan = CorrelationIdRenamer.makeIdsUnique(rel);
     CorrelateInvariantChecker.isValid(plan, Litmus.THROW);
 
-    // Use a custom FILTER_PROJECT_TRANSPOSE that does not push filters through
-    // projects containing V2M (measure) expressions. Pushing a filter past a
-    // V2M-carrying project changes the scope of the measure computation and
-    // produces incorrect aggregate results.
-    RelOptRule filterProjectTransposeNoV2m =
-        CoreRules.FILTER_PROJECT_TRANSPOSE.config
-            .as(FilterProjectTransposeRule.Config.class)
-            .withOperandSupplier(b0 ->
-                b0.operand(Filter.class)
-                    .predicate(f -> !RexUtil.containsCorrelation(f.getCondition()))
-                    .oneInput(b1 ->
-                        b1.operand(Project.class)
-                            .predicate(p -> !RexUtil.find(SqlKind.V2M).inProject(p))
-                            .anyInputs()))
-            .as(FilterProjectTransposeRule.Config.class)
-            .toRule();
-    HepProgram preProgram = HepProgram.builder()
-        .addRuleCollection(
-            ImmutableList.of(
-                filterProjectTransposeNoV2m,
-                CoreRules.FILTER_INTO_JOIN,
-                CoreRules.FILTER_CORRELATE))
-        .build();
     // In scenarios with nested correlations, equivalent nodes at different nesting levels bind
     // to different outer variables and therefore have different decorrelation information. We
     // need to avoid equivalent nodes in the plan sharing the same object (in the form of a DAG)
     // to prevent corruption of entries in mapRelToUnnestedQuery and hasCorrelatedExpressions.
     // So we set noDag config of HepPlanner to TRUE.
     HepPlanner prePlanner =
-        new HepPlanner(preProgram, null, true,
+        new HepPlanner(PRE_PROGRAM, null, true,
             null, RelOptCostImpl.FACTORY);
     prePlanner.setRoot(plan);
     RelNode preparedRel = prePlanner.findBestExp();
@@ -248,11 +261,8 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     // Merge each Correlate over an Uncollect into a generalized Uncollect
     // before the main pass: correlateElimination does not support Uncollect,
     // and one such Correlate would otherwise make the whole query bail out.
-    HepProgram uncollectProgram = HepProgram.builder()
-        .addRuleInstance(CoreRules.CORRELATE_UNCOLLECT_MERGE)
-        .build();
     HepPlanner uncollectPlanner =
-        new HepPlanner(uncollectProgram, null, true, null, RelOptCostImpl.FACTORY);
+        new HepPlanner(UNCOLLECT_PROGRAM, null, true, null, RelOptCostImpl.FACTORY);
     uncollectPlanner.setRoot(preparedRel);
     preparedRel = uncollectPlanner.findBestExp();
 
@@ -268,17 +278,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
       }
     }
 
-    HepProgram postProgram = HepProgram.builder()
-        .addRuleCollection(
-            ImmutableList.of(
-                filterProjectTransposeNoV2m,
-                CoreRules.FILTER_INTO_JOIN,
-                CoreRules.MARK_TO_SEMI_OR_ANTI_JOIN_RULE,
-                CoreRules.PROJECT_MERGE,
-                CoreRules.PROJECT_UNCOLLECT_MERGE,
-                CoreRules.PROJECT_REMOVE))
-        .build();
-    HepPlanner postPlanner = new HepPlanner(postProgram);
+    HepPlanner postPlanner = new HepPlanner(POST_PROGRAM);
     postPlanner.setRoot(decorrelateNode);
     final RelNode result = postPlanner.findBestExp();
     CorrelateInvariantChecker.isValid(result, Litmus.THROW);
