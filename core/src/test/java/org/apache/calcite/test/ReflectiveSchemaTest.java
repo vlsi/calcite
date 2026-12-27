@@ -808,7 +808,8 @@ public class ReflectiveSchemaTest {
   @Test void testOp() {
     final CalciteAssert.AssertThat with =
         CalciteAssert.that()
-            .withSchema("s", CATCHALL);
+            .withSchema("s", CATCHALL)
+            .pooled();
     checkOp(with, "+");
     checkOp(with, "-");
     checkOp(with, "*");
@@ -816,16 +817,21 @@ public class ReflectiveSchemaTest {
   }
 
   private void checkOp(CalciteAssert.AssertThat with, String fn) {
-    for (Field field : EveryType.numericFields()) {
-      for (Field field2 : EveryType.numericFields()) {
-        final String name = "\"" + field.getName() + "\"";
+    final List<Field> numericFields = EveryType.numericFields().toList();
+    for (Field field : numericFields) {
+      final String name = "\"" + field.getName() + "\"";
+      final StringBuilder sql = new StringBuilder("select ");
+      for (int i = 0; i < numericFields.size(); i++) {
+        if (i > 0) {
+          sql.append(", ");
+        }
+        final Field field2 = numericFields.get(i);
         final String name2 = "\"" + field2.getName() + "\"";
-        with.query("select " + name + "\n"
-            + " " + fn + " " + name2 + " as c\n"
-            + "from \"s\".\"everyTypes\"\n"
-            + "where " + name + " <> 0")
-            .returns(resultSet -> { });
+        sql.append(name).append(' ').append(fn).append(' ').append(name2)
+            .append(" as \"c").append(i).append('_').append(field2.getName()).append('"');
       }
+      sql.append("\nfrom \"s\".\"everyTypes\"\nwhere ").append(name).append(" <> 0");
+      with.query(sql.toString()).returns(resultSet -> { });
     }
   }
 

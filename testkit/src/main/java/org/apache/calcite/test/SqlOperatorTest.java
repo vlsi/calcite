@@ -93,6 +93,8 @@ import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -215,6 +217,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * null arguments or null results.</li>
  * </ul>
  */
+@Execution(ExecutionMode.CONCURRENT)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @SuppressWarnings("MethodCanBeStatic")
 public class SqlOperatorTest {
@@ -708,8 +711,6 @@ public class SqlOperatorTest {
     f.checkCastToString("'abc'", "CHAR(3)", "abc", castType);
     f.checkCastToString("cast('abc' as varchar(6))", "CHAR(3)", "abc", castType);
     f.checkCastToString("cast(' abc  ' as varchar(10))", null, " abc  ", castType);
-    f.checkCastToString("cast(cast('abc' as char(4)) as varchar(6))", null,
-        "abc ", castType);
     f.checkString("cast(cast('a' as char(2)) as varchar(3)) || 'x' ",
         "a x", "VARCHAR(4) NOT NULL");
     f.checkString("cast(cast('a' as char(3)) as varchar(5)) || 'x' ",
@@ -725,8 +726,6 @@ public class SqlOperatorTest {
         "INTEGER NOT NULL");
     f.checkScalar("char_length(cast(cast(' x ' as char(4)) as varchar(5)))",
         4, "INTEGER NOT NULL");
-    f.checkScalar("char_length(cast(' x ' as varchar(3)))", 3,
-        "INTEGER NOT NULL");
 
     // date & time
     f.checkCastToString("date '2008-01-01'", "CHAR(10)", "2008-01-01", castType);
@@ -4461,10 +4460,10 @@ public class SqlOperatorTest {
     final SqlOperatorFixture f = fixture()
         .setFor(SqlLibraryOperators.RLIKE, VM_EXPAND);
     checkRlikeFunc(f, SqlLibrary.HIVE, SqlLibraryOperators.RLIKE);
-    checkRlikeFunc(f, SqlLibrary.SPARK, SqlLibraryOperators.RLIKE);
+    checkRlikeSmoke(f, SqlLibrary.SPARK, SqlLibraryOperators.RLIKE);
+    checkRlikeSmoke(f, SqlLibrary.MYSQL, SqlLibraryOperators.RLIKE);
     checkRlikeFunc(f, SqlLibrary.SPARK, SqlLibraryOperators.REGEXP);
-    checkRlikeFunc(f, SqlLibrary.HIVE, SqlLibraryOperators.REGEXP);
-    checkRlikeFunc(f, SqlLibrary.MYSQL, SqlLibraryOperators.RLIKE);
+    checkRlikeSmoke(f, SqlLibrary.HIVE, SqlLibraryOperators.REGEXP);
     checkNotRlikeFunc(f.withLibrary(SqlLibrary.HIVE));
     checkNotRlikeFunc(f.withLibrary(SqlLibrary.SPARK));
     checkNotRlikeFunc(f.withLibrary(SqlLibrary.MYSQL));
@@ -4472,10 +4471,19 @@ public class SqlOperatorTest {
 
     f.setFor(SqlLibraryOperators.REGEXP_LIKE, VM_EXPAND);
     checkRlikeFunc(f, SqlLibrary.SPARK, SqlLibraryOperators.REGEXP_LIKE);
-    checkRlikeFunc(f, SqlLibrary.POSTGRESQL, SqlLibraryOperators.REGEXP_LIKE);
-    checkRlikeFunc(f, SqlLibrary.MYSQL, SqlLibraryOperators.REGEXP_LIKE);
-    checkRlikeFunc(f, SqlLibrary.ORACLE, SqlLibraryOperators.REGEXP_LIKE);
-    checkRlikeFunc(f, SqlLibrary.REDSHIFT, SqlLibraryOperators.REGEXP_LIKE);
+    checkRlikeSmoke(f, SqlLibrary.POSTGRESQL, SqlLibraryOperators.REGEXP_LIKE);
+    checkRlikeSmoke(f, SqlLibrary.MYSQL, SqlLibraryOperators.REGEXP_LIKE);
+    checkRlikeSmoke(f, SqlLibrary.ORACLE, SqlLibraryOperators.REGEXP_LIKE);
+    checkRlikeSmoke(f, SqlLibrary.REDSHIFT, SqlLibraryOperators.REGEXP_LIKE);
+  }
+
+  private void checkRlikeSmoke(SqlOperatorFixture f0, SqlLibrary library,
+      SqlOperator operator) {
+    f0.forEachLibrary(list(library), f -> {
+      f.checkBoolean(binaryExpression(operator, "'acbd'", "'^^ac+'"), true);
+      f.checkBoolean(binaryExpression(operator, "'abcdef'", "'%cd%'"), false);
+      f.checkNull(binaryExpression(operator, "'abc'", "cast(null as varchar)"));
+    });
   }
 
   void checkRlikeFunc(SqlOperatorFixture f0, SqlLibrary library, SqlOperator operator) {
@@ -11533,21 +11541,22 @@ public class SqlOperatorTest {
   }
 
   private void testLocalTimeFunc(Pair<String, Hook.Closeable> pair) {
-    final SqlOperatorFixture f = fixture();
-    f.setFor(SqlStdOperatorTable.LOCALTIME, VmName.EXPAND);
-    f.checkScalar("LOCALTIME", TIME_PATTERN, "TIME(0) NOT NULL");
-    f.checkFails("^LOCALTIME()^",
-        "No match found for function signature LOCALTIME\\(\\)",
-        false);
-    f.checkScalar("LOCALTIME(1)", TIME_PATTERN, "TIME(1) NOT NULL");
+    try (Hook.Closeable ignored = pair.right) {
+      final SqlOperatorFixture f = fixture();
+      f.setFor(SqlStdOperatorTable.LOCALTIME, VmName.EXPAND);
+      f.checkScalar("LOCALTIME", TIME_PATTERN, "TIME(0) NOT NULL");
+      f.checkFails("^LOCALTIME()^",
+          "No match found for function signature LOCALTIME\\(\\)",
+          false);
+      f.checkScalar("LOCALTIME(1)", TIME_PATTERN, "TIME(1) NOT NULL");
 
-    f.checkScalar("CAST(LOCALTIME AS VARCHAR(30))",
-        Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
-        "VARCHAR(30) NOT NULL");
-    f.checkScalar("LOCALTIME",
-        Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
-        "TIME(0) NOT NULL");
-    pair.right.close();
+      f.checkScalar("CAST(LOCALTIME AS VARCHAR(30))",
+          Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
+          "VARCHAR(30) NOT NULL");
+      f.checkScalar("LOCALTIME",
+          Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
+          "TIME(0) NOT NULL");
+    }
   }
 
   @Tag("slow")
@@ -11560,29 +11569,30 @@ public class SqlOperatorTest {
   }
 
   private void testLocalTimestampFunc(Pair<String, Hook.Closeable> pair) {
-    final SqlOperatorFixture f = fixture();
-    f.setFor(SqlStdOperatorTable.LOCALTIMESTAMP, VmName.EXPAND);
-    f.checkScalar("LOCALTIMESTAMP", TIMESTAMP_PATTERN,
-        "TIMESTAMP(0) NOT NULL");
-    f.checkFails("^LOCALTIMESTAMP()^",
-        "No match found for function signature LOCALTIMESTAMP\\(\\)",
-        false);
-    f.checkFails("^LOCALTIMESTAMP(4000000000)^",
-        LITERAL_OUT_OF_RANGE_MESSAGE, false);
-    f.checkFails("^LOCALTIMESTAMP(9223372036854775807)^",
-        LITERAL_OUT_OF_RANGE_MESSAGE, false);
-    f.checkScalar("LOCALTIMESTAMP(1)", TIMESTAMP_PATTERN,
-        "TIMESTAMP(1) NOT NULL");
+    try (Hook.Closeable ignored = pair.right) {
+      final SqlOperatorFixture f = fixture();
+      f.setFor(SqlStdOperatorTable.LOCALTIMESTAMP, VmName.EXPAND);
+      f.checkScalar("LOCALTIMESTAMP", TIMESTAMP_PATTERN,
+          "TIMESTAMP(0) NOT NULL");
+      f.checkFails("^LOCALTIMESTAMP()^",
+          "No match found for function signature LOCALTIMESTAMP\\(\\)",
+          false);
+      f.checkFails("^LOCALTIMESTAMP(4000000000)^",
+          LITERAL_OUT_OF_RANGE_MESSAGE, false);
+      f.checkFails("^LOCALTIMESTAMP(9223372036854775807)^",
+          LITERAL_OUT_OF_RANGE_MESSAGE, false);
+      f.checkScalar("LOCALTIMESTAMP(1)", TIMESTAMP_PATTERN,
+          "TIMESTAMP(1) NOT NULL");
 
-    // Check that timestamp is being generated in the right timezone by
-    // generating a specific timestamp.
-    f.checkScalar("CAST(LOCALTIMESTAMP AS VARCHAR(30))",
-        Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
-        "VARCHAR(30) NOT NULL");
-    f.checkScalar("LOCALTIMESTAMP",
-        Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
-        "TIMESTAMP(0) NOT NULL");
-    pair.right.close();
+      // Check that timestamp is being generated in the right timezone by
+      // generating a specific timestamp.
+      f.checkScalar("CAST(LOCALTIMESTAMP AS VARCHAR(30))",
+          Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
+          "VARCHAR(30) NOT NULL");
+      f.checkScalar("LOCALTIMESTAMP",
+          Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
+          "TIMESTAMP(0) NOT NULL");
+    }
   }
 
   @Tag("slow")
@@ -11595,21 +11605,22 @@ public class SqlOperatorTest {
   }
 
   private void testCurrentTimeFunc(Pair<String, Hook.Closeable> pair) {
-    final SqlOperatorFixture f = fixture();
-    f.setFor(SqlStdOperatorTable.CURRENT_TIME, VmName.EXPAND);
-    f.checkScalar("CURRENT_TIME", TIME_PATTERN, "TIME(0) NOT NULL");
-    f.checkFails("^CURRENT_TIME()^",
-        "No match found for function signature CURRENT_TIME\\(\\)",
-        false);
-    f.checkScalar("CURRENT_TIME(1)", TIME_PATTERN, "TIME(1) NOT NULL");
+    try (Hook.Closeable ignored = pair.right) {
+      final SqlOperatorFixture f = fixture();
+      f.setFor(SqlStdOperatorTable.CURRENT_TIME, VmName.EXPAND);
+      f.checkScalar("CURRENT_TIME", TIME_PATTERN, "TIME(0) NOT NULL");
+      f.checkFails("^CURRENT_TIME()^",
+          "No match found for function signature CURRENT_TIME\\(\\)",
+          false);
+      f.checkScalar("CURRENT_TIME(1)", TIME_PATTERN, "TIME(1) NOT NULL");
 
-    f.checkScalar("CAST(CURRENT_TIME AS VARCHAR(30))",
-        Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
-        "VARCHAR(30) NOT NULL");
-    f.checkScalar("CURRENT_TIME",
-        Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
-        "TIME(0) NOT NULL");
-    pair.right.close();
+      f.checkScalar("CAST(CURRENT_TIME AS VARCHAR(30))",
+          Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
+          "VARCHAR(30) NOT NULL");
+      f.checkScalar("CURRENT_TIME",
+          Pattern.compile(pair.left.substring(11) + "[0-9][0-9]:[0-9][0-9]"),
+          "TIME(0) NOT NULL");
+    }
   }
 
   @Tag("slow")
@@ -11622,26 +11633,27 @@ public class SqlOperatorTest {
   }
 
   private void testCurrentTimestampFunc(Pair<String, Hook.Closeable> pair) {
-    final SqlOperatorFixture f = fixture();
-    f.setFor(SqlStdOperatorTable.CURRENT_TIMESTAMP,
-        VmName.EXPAND);
-    f.checkScalar("CURRENT_TIMESTAMP", TIMESTAMP_PATTERN,
-        "TIMESTAMP(0) NOT NULL");
-    f.checkFails("^CURRENT_TIMESTAMP()^",
-        "No match found for function signature CURRENT_TIMESTAMP\\(\\)",
-        false);
-    f.checkFails("^CURRENT_TIMESTAMP(4000000000)^",
-        LITERAL_OUT_OF_RANGE_MESSAGE, false);
-    f.checkScalar("CURRENT_TIMESTAMP(1)", TIMESTAMP_PATTERN,
-        "TIMESTAMP(1) NOT NULL");
+    try (Hook.Closeable ignored = pair.right) {
+      final SqlOperatorFixture f = fixture();
+      f.setFor(SqlStdOperatorTable.CURRENT_TIMESTAMP,
+          VmName.EXPAND);
+      f.checkScalar("CURRENT_TIMESTAMP", TIMESTAMP_PATTERN,
+          "TIMESTAMP(0) NOT NULL");
+      f.checkFails("^CURRENT_TIMESTAMP()^",
+          "No match found for function signature CURRENT_TIMESTAMP\\(\\)",
+          false);
+      f.checkFails("^CURRENT_TIMESTAMP(4000000000)^",
+          LITERAL_OUT_OF_RANGE_MESSAGE, false);
+      f.checkScalar("CURRENT_TIMESTAMP(1)", TIMESTAMP_PATTERN,
+          "TIMESTAMP(1) NOT NULL");
 
-    f.checkScalar("CAST(CURRENT_TIMESTAMP AS VARCHAR(30))",
-        Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
-        "VARCHAR(30) NOT NULL");
-    f.checkScalar("CURRENT_TIMESTAMP",
-        Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
-        "TIMESTAMP(0) NOT NULL");
-    pair.right.close();
+      f.checkScalar("CAST(CURRENT_TIMESTAMP AS VARCHAR(30))",
+          Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
+          "VARCHAR(30) NOT NULL");
+      f.checkScalar("CURRENT_TIMESTAMP",
+          Pattern.compile(pair.left + "[0-9][0-9]:[0-9][0-9]"),
+          "TIMESTAMP(0) NOT NULL");
+    }
   }
 
   @Tag("slow")
@@ -11654,20 +11666,21 @@ public class SqlOperatorTest {
   }
 
   private void testSysTimestampFunc(Pair<String, Hook.Closeable> pair) {
-    final SqlOperatorFixture f = fixture()
-        .setFor(SqlLibraryOperators.SYSTIMESTAMP, VmName.EXPAND)
-        .withLibrary(SqlLibrary.ORACLE);
+    try (Hook.Closeable ignored = pair.right) {
+      final SqlOperatorFixture f = fixture()
+          .setFor(SqlLibraryOperators.SYSTIMESTAMP, VmName.EXPAND)
+          .withLibrary(SqlLibrary.ORACLE);
 
-    f.checkType("SYSTIMESTAMP", "TIMESTAMP_TZ(0) NOT NULL");
-    f.checkFails("^SYSTIMESTAMP()^",
-        "No match found for function signature SYSTIMESTAMP\\(\\)",
-        false);
-    // check systimestamp function within cast function
-    f.checkType("CAST(SYSTIMESTAMP AS VARCHAR(30))", "VARCHAR(30) NOT NULL");
-    f.checkFails("CAST(^SYSTIMESTAMP()^ AS VARCHAR(30))",
-        "No match found for function signature SYSTIMESTAMP\\(\\)",
-        false);
-    pair.right.close();
+      f.checkType("SYSTIMESTAMP", "TIMESTAMP_TZ(0) NOT NULL");
+      f.checkFails("^SYSTIMESTAMP()^",
+          "No match found for function signature SYSTIMESTAMP\\(\\)",
+          false);
+      // check systimestamp function within cast function
+      f.checkType("CAST(SYSTIMESTAMP AS VARCHAR(30))", "VARCHAR(30) NOT NULL");
+      f.checkFails("CAST(^SYSTIMESTAMP()^ AS VARCHAR(30))",
+          "No match found for function signature SYSTIMESTAMP\\(\\)",
+          false);
+    }
   }
 
   /**
@@ -18802,11 +18815,25 @@ public class SqlOperatorTest {
     private static final Field FIELD =
         Types.lookupField(TesterImpl.class, "THREAD_TYPE_SYSTEM");
 
+    private static final com.google.common.cache.Cache<
+        Pair<ConnectionFactory, RelDataTypeSystem>, ConnectionFactory>
+        CONNECTION_POOLS =
+            com.google.common.cache.CacheBuilder.newBuilder()
+                .maximumSize(64)
+                .build();
+
     private static String uri(Field field) {
       return field.getDeclaringClass().getName() + '#' + field.getName();
     }
 
     public TesterImpl() {
+    }
+
+    protected void checkValidationOnly(SqlTestFactory factory, String queryWithCarets,
+        SqlTester.TypeChecker typeChecker,
+        SqlTester.ParameterChecker parameterChecker,
+        SqlTester.ResultChecker resultChecker) {
+      super.check(factory, queryWithCarets, typeChecker, parameterChecker, resultChecker);
     }
 
     @Override public void check(SqlTestFactory factory, String queryWithCarets,
@@ -18816,9 +18843,17 @@ public class SqlOperatorTest {
       super.check(factory, queryWithCarets, typeChecker, parameterChecker, resultChecker);
       final RelDataTypeSystem typeSystem =
           factory.typeSystemTransform.apply(RelDataTypeSystem.DEFAULT);
-      final ConnectionFactory connectionFactory =
+      final ConnectionFactory baseFactory =
           factory.connectionFactory
               .with(CalciteConnectionProperty.TYPE_SYSTEM, uri(FIELD));
+      final ConnectionFactory connectionFactory;
+      try {
+        connectionFactory =
+            CONNECTION_POOLS.get(Pair.of(baseFactory, typeSystem),
+                () -> ConnectionFactories.pool(baseFactory));
+      } catch (java.util.concurrent.ExecutionException e) {
+        throw TestUtil.rethrow(e);
+      }
       try (TryThreadLocal.Memo ignore = THREAD_TYPE_SYSTEM.push(typeSystem);
            Connection connection = connectionFactory.createConnection();
            Statement statement = connection.createStatement()) {

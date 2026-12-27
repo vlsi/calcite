@@ -23,6 +23,8 @@ import org.apache.calcite.sql.parser.SqlParserUtil;
 import org.apache.calcite.sql.parser.StringAndPos;
 import org.apache.calcite.sql.test.SqlOperatorFixture;
 import org.apache.calcite.sql.test.SqlTestFactory;
+import org.apache.calcite.sql.test.SqlTests;
+import org.apache.calcite.util.Litmus;
 
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
@@ -37,27 +39,24 @@ import java.util.function.UnaryOperator;
 public class SqlOperatorUnparseTest extends CalciteSqlOperatorTest {
   /** Fixture that runs an operator test after parsing and unparsing a query. */
   static class SqlOperatorFixtureUnparseImpl extends SqlOperatorFixtureImpl {
-    SqlOperatorFixtureUnparseImpl(SqlTestFactory factory) {
-      super(factory, new UnparseTester(factory), false);
+    SqlOperatorFixtureUnparseImpl(SqlTestFactory factory, boolean brokenTestsEnabled) {
+      super(factory, new UnparseTester(factory), brokenTestsEnabled);
     }
 
-    /**
-     * Retrieve the tester as an UnparseTester.  A downcast is needed because
-     * our tester implements a richer API than a regular SqlTester -- for example,
-     * it has a method withFactory.
-     */
-    UnparseTester getUnparseTester() {
-      return (UnparseTester) this.getTester();
+    SqlOperatorFixtureUnparseImpl(SqlTestFactory factory) {
+      this(factory, false);
     }
 
     public static final SqlOperatorFixtureImpl DEFAULT =
         new SqlOperatorFixtureUnparseImpl(SqlTestFactory.INSTANCE);
 
     @Override public SqlOperatorFixture withFactory(UnaryOperator<SqlTestFactory> transform) {
-      return super
-          .withFactory(transform)
-          // Pass the transform to the tester
-          .withTester(t -> this.getUnparseTester().withFactory(transform));
+      return new SqlOperatorFixtureUnparseImpl(transform.apply(getFactory()),
+          brokenTestsEnabled());
+    }
+
+    @Override public SqlOperatorFixture withBrokenTestsEnabled(boolean enableBrokenTests) {
+      return new SqlOperatorFixtureUnparseImpl(getFactory(), enableBrokenTests);
     }
   }
 
@@ -73,17 +72,6 @@ public class SqlOperatorUnparseTest extends CalciteSqlOperatorTest {
       this.factory = factory;
     }
 
-    TesterImpl withFactory(UnaryOperator<SqlTestFactory> transform) {
-      return new UnparseTester(transform.apply(this.factory));
-    }
-
-    String rewrite(StringAndPos sap) throws SqlParseException {
-      final SqlParser parser = factory.createParser(sap.sql);
-      final SqlNode sqlNode = parser.parseStmt();
-      String result = sqlNode.toSqlString(c -> c.withClauseStartsLine(false)).getSql();
-      return SqlParserUtil.escapeCarets(result);
-    }
-
     @Override public void forEachQuery(
         SqlTestFactory factory, String expressionWithCarets, Consumer<String> consumer) {
       String query = buildQuery2(factory, expressionWithCarets);
@@ -95,9 +83,21 @@ public class SqlOperatorUnparseTest extends CalciteSqlOperatorTest {
         SqlTestFactory factory, String queryWithCarets, TypeChecker typeChecker,
         ParameterChecker parameterChecker, ResultChecker resultChecker) {
       try {
-        StringAndPos sap = StringAndPos.of(queryWithCarets);
-        String optQuery = this.rewrite(sap);
-        super.check(factory, optQuery, typeChecker, parameterChecker, resultChecker);
+        final StringAndPos sap = StringAndPos.of(queryWithCarets);
+        final SqlParser parser = this.factory.createParser(sap.sql);
+        final SqlNode original = parser.parseStmt();
+        final String optSql =
+            original.toSqlString(c -> c.withClauseStartsLine(false)).getSql();
+        final String optQuery = SqlParserUtil.escapeCarets(optSql);
+        final SqlNode reparsed = this.factory.createParser(optSql).parseStmt();
+        if (resultChecker != SqlTests.ANY_RESULT_CHECKER
+            && original.equalsDeep(reparsed, Litmus.IGNORE)) {
+          // CalciteSqlOperatorTest already executes this AST; validate the unparsed query
+          // without repeating JDBC execution and Janino compilation.
+          checkValidationOnly(factory, optQuery, typeChecker, parameterChecker, resultChecker);
+        } else {
+          super.check(factory, optQuery, typeChecker, parameterChecker, resultChecker);
+        }
       } catch (SqlParseException e) {
         throw new RuntimeException(e);
       }

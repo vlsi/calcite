@@ -144,6 +144,9 @@ public abstract class ConnectionFactories {
 
     @Override public ConnectionFactory with(
         CalciteAssert.ConnectionPostProcessor postProcessor) {
+      if (postProcessors.contains(postProcessor)) {
+        return this;
+      }
       ImmutableList.Builder<CalciteAssert.ConnectionPostProcessor> builder =
           ImmutableList.builder();
       builder.addAll(postProcessors);
@@ -204,6 +207,16 @@ public abstract class ConnectionFactories {
       connection.setSchema(name);
       return connection;
     }
+
+    @Override public boolean equals(@Nullable Object obj) {
+      return this == obj
+          || obj instanceof DefaultSchemaPostProcessor
+          && Objects.equals(name, ((DefaultSchemaPostProcessor) obj).name);
+    }
+
+    @Override public int hashCode() {
+      return Objects.hashCode(name);
+    }
   }
 
   /** Post-processor that adds a {@link CalciteAssert.SchemaSpec}
@@ -229,6 +242,16 @@ public abstract class ConnectionFactories {
       }
       con.setSchema(schemaSpec.schemaName);
       return connection;
+    }
+
+    @Override public boolean equals(@Nullable Object obj) {
+      return this == obj
+          || obj instanceof AddSchemaSpecPostProcessor
+          && schemaSpec == ((AddSchemaSpecPostProcessor) obj).schemaSpec;
+    }
+
+    @Override public int hashCode() {
+      return schemaSpec.hashCode();
     }
   }
 

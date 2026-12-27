@@ -231,18 +231,20 @@ public abstract class AbstractSqlTester implements SqlTester, AutoCloseable {
     requireNonNull(parameterChecker, "parameterChecker");
     requireNonNull(resultChecker, "resultChecker");
 
-    // Parse and validate. There should be no errors.
-    // There must be 1 column. Get its type.
-    RelDataType actualType = getColumnType(factory, queryWithCarets);
+    // Parse and validate once. There should be no errors.
+    // There must be 1 column. Get its type and parameter row type.
+    final StringAndPos pos = StringAndPos.of(queryWithCarets);
+    final Pair<SqlValidator, SqlNode> p = parseAndValidate(factory, pos.sql);
+    final SqlValidator validator = p.left;
+    final SqlNode n = p.right;
+    final RelDataType rowType = validator.getValidatedNodeType(n);
+    final List<RelDataTypeField> fields = rowType.getFieldList();
+    assertThat("expected query to return 1 field", fields, hasSize(1));
+    final RelDataType actualType = fields.get(0).getType();
 
     // Check result type.
     typeChecker.checkType(() -> "Query: " + queryWithCarets, actualType);
 
-    // Unescape the carets that may be present in the query
-    final StringAndPos pos = StringAndPos.of(queryWithCarets);
-    Pair<SqlValidator, SqlNode> p = parseAndValidate(factory, pos.sql);
-    SqlValidator validator = p.left;
-    SqlNode n = p.right;
     final RelDataType parameterRowType = validator.getParameterRowType(n);
     parameterChecker.checkParameters(parameterRowType);
   }
@@ -472,9 +474,13 @@ public abstract class AbstractSqlTester implements SqlTester, AutoCloseable {
     // Why not return a list? If there is a syntax error in the expression, the
     // consumer will discover it before we try to parse it to do substitutions
     // on the parse tree.
-    consumer.accept("values (" + expressionWithCarets + ")");
-    final String query2 = buildQuery2(factory, expressionWithCarets);
-    consumer.accept(SqlParserUtil.escapeCarets(query2));
+    final String query1 = "values (" + expressionWithCarets + ")";
+    consumer.accept(query1);
+    final String query2 =
+        SqlParserUtil.escapeCarets(buildQuery2(factory, expressionWithCarets));
+    if (!query2.equals(query1)) {
+      consumer.accept(query2);
+    }
   }
 
   @Override public void assertConvertsTo(SqlTestFactory factory,

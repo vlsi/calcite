@@ -229,8 +229,7 @@ public interface SqlOperatorFixture extends AutoCloseable {
       String expression,
       @Nullable Object result,
       String resultType) {
-    checkType(expression, resultType);
-    checkScalar(expression, SqlTests.ANY_TYPE_CHECKER,
+    checkScalar(expression, new SqlTests.StringTypeChecker(resultType),
         ResultCheckers.createChecker(castNonNull(result)));
   }
 
