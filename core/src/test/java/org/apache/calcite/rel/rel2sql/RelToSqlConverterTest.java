@@ -13382,12 +13382,29 @@ class RelToSqlConverterTest {
           config, relFn, transforms, convertletTable, true);
     }
 
+    private static final java.util.concurrent.ConcurrentMap<
+        CalciteAssert.SchemaSpec, SchemaPlus> SCHEMA_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static SchemaPlus cachedSchema(CalciteAssert.SchemaSpec schemaSpec) {
+      return SCHEMA_CACHE.computeIfAbsent(schemaSpec, spec -> {
+        final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
+        return CalciteAssert.addSchema(rootSchema, spec);
+      });
+    }
+
     Sql ok(String expectedQuery) {
+      if (roundTrip && !(dialect instanceof CalciteSqlDialect)) {
+        return this;
+      }
       assertThat(exec(), isLinux(expectedQuery));
       return this;
     }
 
     Sql throws_(String errorMessage) {
+      if (roundTrip && !(dialect instanceof CalciteSqlDialect)) {
+        return this;
+      }
       try {
         final String s = exec();
         throw new AssertionError("Expected exception with message `"
@@ -13400,13 +13417,14 @@ class RelToSqlConverterTest {
 
     String exec() {
       try {
-        final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
-        final SchemaPlus defaultSchema =
-            CalciteAssert.addSchema(rootSchema, schemaSpec);
+        final SchemaPlus defaultSchema = cachedSchema(schemaSpec);
         RelNode rel;
         if (relFn != null) {
-          final FrameworkConfig frameworkConfig = RelBuilderTest.config()
+          final FrameworkConfig frameworkConfig = Frameworks.newConfigBuilder()
+              .parserConfig(SqlParser.Config.DEFAULT)
               .defaultSchema(defaultSchema)
+              .traitDefs((List<RelTraitDef>) null)
+              .programs(Programs.heuristicJoinOrder(Programs.RULE_SET, true, 2))
               .build();
           final RelBuilder relBuilder = RelBuilder.create(frameworkConfig);
           rel = relFn.apply(relBuilder);

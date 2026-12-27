@@ -79,13 +79,16 @@ class ToLogicalConverterTest {
   private static final SqlToRelConverter.Config DEFAULT_REL_CONFIG =
       SqlToRelConverter.config().withTrimUnusedFields(false);
 
+  private static final java.util.function.Supplier<SchemaPlus> JDBC_SCOTT_SCHEMA =
+      com.google.common.base.Suppliers.memoize(() -> {
+        final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
+        return CalciteAssert.addSchema(rootSchema,
+            CalciteAssert.SchemaSpec.JDBC_SCOTT);
+      });
+
   private static FrameworkConfig frameworkConfig() {
-    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
-    final SchemaPlus schema =
-        CalciteAssert.addSchema(rootSchema,
-            CalciteAssert.SchemaSpec.JDBC_FOODMART);
     return Frameworks.newConfigBuilder()
-        .defaultSchema(schema)
+        .defaultSchema(JDBC_SCOTT_SCHEMA.get())
         .sqlToRelConverterConfig(DEFAULT_REL_CONFIG)
         .build();
   }
@@ -457,51 +460,51 @@ class ToLogicalConverterTest {
   @Test void testUncollect() {
     final String sql = ""
         + "select did\n"
-        + "from unnest(select collect(\"department_id\") as deptid"
-        + "            from \"department\") as t(did)";
+        + "from unnest(select collect(\"DEPTNO\") as deptid"
+        + "            from \"DEPT\") as t(did)";
     String expectedPhysical = ""
         + "EnumerableUncollect\n"
         + "  EnumerableAggregate(group=[{}], DEPTID=[COLLECT($0)])\n"
         + "    JdbcToEnumerableConverter\n"
-        + "      JdbcProject(department_id=[$0])\n"
-        + "        JdbcTableScan(table=[[foodmart, department]])\n";
+        + "      JdbcProject(DEPTNO=[$0])\n"
+        + "        JdbcTableScan(table=[[JDBC_SCOTT, DEPT]])\n";
     String expectedLogical = ""
         + "Uncollect\n"
         + "  LogicalAggregate(group=[{}], DEPTID=[COLLECT($0)])\n"
-        + "    LogicalProject(department_id=[$0])\n"
-        + "      LogicalTableScan(table=[[foodmart, department]])\n";
+        + "    LogicalProject(DEPTNO=[$0])\n"
+        + "      LogicalTableScan(table=[[JDBC_SCOTT, DEPT]])\n";
     verify(rel(sql), expectedPhysical, expectedLogical);
   }
 
   @Test void testWindow() {
-    String sql = "SELECT rank() over (order by \"hire_date\") FROM \"employee\"";
+    String sql = "SELECT rank() over (order by \"HIREDATE\") FROM \"EMP\"";
     String expectedPhysical = ""
-        + "EnumerableProject(EXPR$0=[$17])\n"
-        + "  EnumerableWindow(window#0=[window(order by [9] aggs [RANK()])])\n"
+        + "EnumerableProject(EXPR$0=[$8])\n"
+        + "  EnumerableWindow(window#0=[window(order by [4] aggs [RANK()])])\n"
         + "    JdbcToEnumerableConverter\n"
-        + "      JdbcTableScan(table=[[foodmart, employee]])\n";
+        + "      JdbcTableScan(table=[[JDBC_SCOTT, EMP]])\n";
     String expectedLogical = ""
-        + "LogicalProject(EXPR$0=[$17])\n"
-        + "  LogicalWindow(window#0=[window(order by [9] aggs [RANK()])])\n"
-        + "    LogicalTableScan(table=[[foodmart, employee]])\n";
+        + "LogicalProject(EXPR$0=[$8])\n"
+        + "  LogicalWindow(window#0=[window(order by [4] aggs [RANK()])])\n"
+        + "    LogicalTableScan(table=[[JDBC_SCOTT, EMP]])\n";
     verify(rel(sql), expectedPhysical, expectedLogical);
   }
 
   void testWindowExcludeImp(String excludeClause, String expectedExcludeString) {
     // forbiddenApiTest requires to use Locale even though it's no needed here.
-    String sql = String.format(Locale.ROOT, "SELECT sum(\"salary\") over (order by \"hire_date\" "
-        + "rows between unbounded preceding and current row %s) FROM \"employee\"", excludeClause);
+    String sql = String.format(Locale.ROOT, "SELECT sum(\"EMPNO\") over (order by \"HIREDATE\" "
+        + "rows between unbounded preceding and current row %s) FROM \"EMP\"", excludeClause);
     String expectedPhysical =
-        String.format(Locale.ROOT, "EnumerableProject(EXPR$0=[$17])\n"
-            + "  EnumerableWindow(window#0=[window(order by [9] rows between"
-            + " UNBOUNDED PRECEDING and CURRENT ROW %saggs [SUM($11)])])\n"
+        String.format(Locale.ROOT, "EnumerableProject(EXPR$0=[$8])\n"
+            + "  EnumerableWindow(window#0=[window(order by [4] rows between"
+            + " UNBOUNDED PRECEDING and CURRENT ROW %saggs [SUM($0)])])\n"
             + "    JdbcToEnumerableConverter\n"
-            + "      JdbcTableScan(table=[[foodmart, employee]])\n", expectedExcludeString);
+            + "      JdbcTableScan(table=[[JDBC_SCOTT, EMP]])\n", expectedExcludeString);
     String expectedLogical =
-        String.format(Locale.ROOT, "LogicalProject(EXPR$0=[$17])\n"
-            + "  LogicalWindow(window#0=[window(order by [9] rows between"
-            + " UNBOUNDED PRECEDING and CURRENT ROW %saggs [SUM($11)])])\n"
-            + "    LogicalTableScan(table=[[foodmart, employee]])\n", expectedExcludeString);
+        String.format(Locale.ROOT, "LogicalProject(EXPR$0=[$8])\n"
+            + "  LogicalWindow(window#0=[window(order by [4] rows between"
+            + " UNBOUNDED PRECEDING and CURRENT ROW %saggs [SUM($0)])])\n"
+            + "    LogicalTableScan(table=[[JDBC_SCOTT, EMP]])\n", expectedExcludeString);
     verify(rel(sql), expectedPhysical, expectedLogical);
   }
 
@@ -516,11 +519,11 @@ class ToLogicalConverterTest {
    * empty frame</a>. */
   @Test void testWindowExcludeEmptyFrame() {
     final String project =
-        "Project(EXPR$0=[CASE(>($2, 0), CAST($3):DECIMAL(19, 4), null:DECIMAL(19, 4))])\n";
+        "Project(EXPR$0=[CASE(>($2, 0), CAST($3):DECIMAL(19, 2), null:DECIMAL(19, 2))])\n";
     for (String exclude : ImmutableList.of("EXCLUDE CURRENT ROW", "EXCLUDE GROUP")) {
-      final String sql = "SELECT sum(\"salary\") over (order by \"hire_date\" "
+      final String sql = "SELECT sum(\"SAL\") over (order by \"HIREDATE\" "
           + "rows between unbounded preceding and current row " + exclude
-          + ") FROM \"employee\"";
+          + ") FROM \"EMP\"";
       final String window = "Window(window#0=[window(order by [0] rows between"
           + " UNBOUNDED PRECEDING and CURRENT ROW " + exclude
           + " aggs [COUNT($1), SUM($1)])])\n";
@@ -528,25 +531,25 @@ class ToLogicalConverterTest {
           "Enumerable" + project
               + "  Enumerable" + window
               + "    JdbcToEnumerableConverter\n"
-              + "      JdbcProject(hire_date=[$9], salary=[$11])\n"
-              + "        JdbcTableScan(table=[[foodmart, employee]])\n",
+              + "      JdbcProject(HIREDATE=[$4], SAL=[$5])\n"
+              + "        JdbcTableScan(table=[[JDBC_SCOTT, EMP]])\n",
           "Logical" + project
               + "  Logical" + window
-              + "    LogicalProject(hire_date=[$9], salary=[$11])\n"
-              + "      LogicalTableScan(table=[[foodmart, employee]])\n");
+              + "    LogicalProject(HIREDATE=[$4], SAL=[$5])\n"
+              + "      LogicalTableScan(table=[[JDBC_SCOTT, EMP]])\n");
     }
   }
 
   @Test void testTableModify() {
-    final String sql = "insert into \"employee\" select * from \"employee\"";
+    final String sql = "insert into \"EMP\" select * from \"EMP\"";
     final String expectedPhysical = ""
         + "JdbcToEnumerableConverter\n"
-        + "  JdbcTableModify(table=[[foodmart, employee]], operation=[INSERT], flattened=[true])\n"
-        + "    JdbcTableScan(table=[[foodmart, employee]])\n";
+        + "  JdbcTableModify(table=[[JDBC_SCOTT, EMP]], operation=[INSERT], flattened=[true])\n"
+        + "    JdbcTableScan(table=[[JDBC_SCOTT, EMP]])\n";
     final String expectedLogical = ""
-        + "LogicalTableModify(table=[[foodmart, employee]], "
+        + "LogicalTableModify(table=[[JDBC_SCOTT, EMP]], "
         + "operation=[INSERT], flattened=[true])\n"
-        + "  LogicalTableScan(table=[[foodmart, employee]])\n";
+        + "  LogicalTableScan(table=[[JDBC_SCOTT, EMP]])\n";
     verify(rel(sql), expectedPhysical, expectedLogical);
   }
 

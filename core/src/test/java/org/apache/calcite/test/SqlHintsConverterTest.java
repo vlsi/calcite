@@ -80,8 +80,6 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.slf4j.helpers.MessageFormatter;
 
 import java.util.ArrayList;
@@ -109,22 +107,25 @@ import static java.util.Objects.requireNonNull;
 /**
  * Unit test for {@link org.apache.calcite.rel.hint.RelHint}.
  * See {@link RelOptRulesTest} for an explanation of how to add tests.
- * Run on one thread, because the ErrorInterceptor below is not thread-safe.
  */
-@Execution(ExecutionMode.SAME_THREAD)
 class SqlHintsConverterTest {
   /**
    * Mock Litmus class intercepting warning messages
-   * (installed as an errorHandler on HintTools.HINT_STRATEGY_TABLE
+   * (installed as an errorHandler on HintTools.HINT_STRATEGY_TABLE).
    */
   static class ErrorInterceptor implements Litmus {
-    public final List<String> messages = new ArrayList<>();
+    private final ThreadLocal<List<String>> messages =
+        ThreadLocal.withInitial(ArrayList::new);
+
+    List<String> messages() {
+      return messages.get();
+    }
 
     @Override public boolean fail(@Nullable String message, @Nullable Object... args) {
-      this.messages.add(MessageFormatter.arrayFormat(message, args).getMessage());
+      this.messages.get().add(MessageFormatter.arrayFormat(message, args).getMessage());
       return false;
     }
-  };
+  }
 
   static final ErrorInterceptor HANDLER = new ErrorInterceptor();
 
@@ -890,9 +891,9 @@ class SqlHintsConverterTest {
     }
 
     void warns(String expectWarning) {
-      HANDLER.messages.clear();
+      HANDLER.messages().clear();
       tester.convertSqlToRel(factory, sql, decorrelate, trim);
-      assertThat(expectWarning, is(in(HANDLER.messages)));
+      assertThat(expectWarning, is(in(HANDLER.messages())));
     }
 
     SqlNode parseQuery() throws Exception {

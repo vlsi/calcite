@@ -199,13 +199,18 @@ import static org.junit.jupiter.api.Assertions.fail;
  * </ol>
  */
 public class RelBuilderTest {
+  private static final java.util.function.Supplier<SchemaPlus> SCOTT_SCHEMA =
+      com.google.common.base.Suppliers.memoize(() -> {
+        final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
+        return CalciteAssert.addSchema(rootSchema,
+            CalciteAssert.SchemaSpec.SCOTT_WITH_TEMPORAL);
+      });
+
   /** Creates a config based on the "scott" schema. */
   public static Frameworks.ConfigBuilder config() {
-    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
     return Frameworks.newConfigBuilder()
         .parserConfig(SqlParser.Config.DEFAULT)
-        .defaultSchema(
-            CalciteAssert.addSchema(rootSchema, CalciteAssert.SchemaSpec.SCOTT_WITH_TEMPORAL))
+        .defaultSchema(SCOTT_SCHEMA.get())
         .traitDefs((List<RelTraitDef>) null)
         .programs(Programs.heuristicJoinOrder(Programs.RULE_SET, true, 2));
   }

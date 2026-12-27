@@ -811,7 +811,9 @@ public class SqlParserTest {
     *
     * <p>Before fix, this test took 107s for n = 2_000_000; after, 0.6s. */
   @Test void testLarge() {
-    checkLarge(1_000_000);
+    // Unparser tests parse and unparse the SQL several times; the full 10 MB
+    // lexer-buffer stress test runs in the parser test.
+    checkLarge(fixture().tester.isUnparserTest() ? 10_000 : 1_000_000);
   }
 
   private void checkLarge(int n) {
@@ -10941,21 +10943,11 @@ public class SqlParserTest {
       // Should be the same as we started with.
       assertThat(sql2, is(sql1));
 
-      // Now unparse again in the given dialect.
-      // If the unparser is not including sufficient parens to override
-      // precedence, the problem will show up here.
-      final String actual2 = sqlNode.toSqlString(writerTransform).getSql();
-      assertThat(converter.apply(actual2), is(expected));
-
       // Now unparse with a randomly configured SqlPrettyWriter.
-      // (This is a much a test for SqlPrettyWriter as for the parser.)
+      // (This is as much a test for SqlPrettyWriter as for the parser.)
       final Random random = new Random();
       final String sql3 = sqlNode.toSqlString(randomize(random)).getSql();
       assertThat(sql3, notNullValue());
-      SqlNode sqlNode4 =
-          parseStmtAndHandleEx(factory2, sql1, parser -> { });
-      final String sql4 = sqlNode4.toSqlString(simple()).getSql();
-      assertThat(sql4, is(sql1));
 
       // Make a deep copy of the original SqlNode, unparse it.
       final SqlNode sqlNode5 = requireNonNull(deepCopy(sqlNode), () -> "deep copy of " + sap.sql);

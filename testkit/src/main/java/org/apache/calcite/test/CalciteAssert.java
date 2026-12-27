@@ -836,6 +836,15 @@ public class CalciteAssert {
     return s;
   }
 
+  private static final java.util.concurrent.ConcurrentMap<SchemaSpec, Schema>
+      CLONE_SCHEMA_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static Schema cachedCloneSchema(SchemaSpec spec,
+      SchemaPlus sourceSchema) {
+    return CLONE_SCHEMA_CACHE.computeIfAbsent(spec,
+        k -> new CloneSchema(sourceSchema));
+  }
+
   static SchemaPlus addSchema_(SchemaPlus rootSchema, SchemaSpec schema) {
     final SchemaPlus foodmart;
     final SchemaPlus jdbcScott;
@@ -889,7 +898,8 @@ public class CalciteAssert {
       return rootSchema.add(schema.schemaName, UNSIGNED_TYPE_SCHEMA);
     case SCOTT:
       jdbcScott = addSchemaIfNotExists(rootSchema, SchemaSpec.JDBC_SCOTT);
-      return rootSchema.add(schema.schemaName, new CloneSchema(jdbcScott));
+      return rootSchema.add(schema.schemaName,
+          cachedCloneSchema(SchemaSpec.SCOTT, jdbcScott));
     case SCOTT_WITH_TEMPORAL:
       scott = addSchemaIfNotExists(rootSchema, SchemaSpec.SCOTT);
       scott.add("products_temporal", new ProductsTemporalTable());
@@ -900,7 +910,8 @@ public class CalciteAssert {
 
     case STEELWHEELS:
       jdbcSteelwheels = addSchemaIfNotExists(rootSchema, SchemaSpec.JDBC_STEELWHEELS);
-      return rootSchema.add(schema.schemaName, new CloneSchema(jdbcSteelwheels));
+      return rootSchema.add(schema.schemaName,
+          cachedCloneSchema(SchemaSpec.STEELWHEELS, jdbcSteelwheels));
 
     case TPCH:
       return rootSchema.add(schema.schemaName,
@@ -908,7 +919,8 @@ public class CalciteAssert {
 
     case CLONE_FOODMART:
       foodmart = addSchemaIfNotExists(rootSchema, SchemaSpec.JDBC_FOODMART);
-      return rootSchema.add("foodmart2", new CloneSchema(foodmart));
+      return rootSchema.add("foodmart2",
+          cachedCloneSchema(SchemaSpec.CLONE_FOODMART, foodmart));
     case GEO:
       ModelHandler.addFunctions(rootSchema, null, emptyPath,
           SpatialTypeFunctions.class.getName(), "*", true);
@@ -1563,13 +1575,17 @@ public class CalciteAssert {
     }
 
     protected AssertQuery returns(String sql, Consumer<ResultSet> checker) {
+      final List<Pair<Hook, Consumer>> newHooks =
+          plan == null && sql.equals(this.sql)
+              ? addPair(hooks, Hook.JAVA_PLAN, (Consumer<String>) this::setPlan)
+              : hooks;
       return withConnection(connection -> {
         if (consumer == null) {
           assertQuery(connection, sql, limit, materializationsEnabled,
-              hooks, checker, null, null);
+              newHooks, checker, null, null);
         } else {
           assertPrepare(connection, sql, limit, materializationsEnabled,
-              hooks, checker, null, null, consumer);
+              newHooks, checker, null, null, consumer);
         }
       });
     }
@@ -1611,13 +1627,17 @@ public class CalciteAssert {
     }
 
     public AssertQuery runs() {
+      final List<Pair<Hook, Consumer>> newHooks =
+          plan == null
+              ? addPair(hooks, Hook.JAVA_PLAN, (Consumer<String>) this::setPlan)
+              : hooks;
       return withConnection(connection -> {
         if (consumer == null) {
           assertQuery(connection, sql, limit, materializationsEnabled,
-              hooks, null, null, null);
+              newHooks, null, null, null);
         } else {
           assertPrepare(connection, sql, limit, materializationsEnabled,
-              hooks, null, null, null, consumer);
+              newHooks, null, null, null, consumer);
         }
       });
     }

@@ -40,4 +40,8 @@ class RelToSqlConverterRoundTripTest extends RelToSqlConverterTest {
       + " re-parse, so the second and third SQL differ")
   @Test @Override void testThreeQueryUnion() {
   }
+
+  @Disabled("Tests a custom non-Calcite SqlDialect already covered by RelToSqlConverterTest")
+  @Test @Override void testUnparseSelectMustUseDialect() {
+  }
 }

@@ -91,7 +91,7 @@ class CollectionTypeTest {
             planner.addRule(EnumerableRules.ENUMERABLE_LIMIT_SORT_RULE);
           }
         })
-        .explainContains(limit ? "EnumerableLimitSort" : "EnumerableSort")
+        .explainHookContains(limit ? "EnumerableLimitSort" : "EnumerableSort")
         .returnsOrdered(limit ? Arrays.copyOfRange(expected, 1, 4) : expected);
   }
 
@@ -146,7 +146,7 @@ class CollectionTypeTest {
     withNestedTable()
         .query("SELECT id, ROW_NUMBER() OVER (ORDER BY k NULLS FIRST, id DESC) AS rn\n"
             + "FROM " + compositeKeyQuery(key) + " AS t")
-        .explainContains("EnumerableWindow")
+        .explainHookContains("EnumerableWindow")
         .returnsUnordered("ID=4; RN=1", "ID=2; RN=2", "ID=0; RN=3",
             "ID=1; RN=4", "ID=3; RN=5");
   }
@@ -187,7 +187,7 @@ class CollectionTypeTest {
                 planner.addRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
               }
             })
-            .explainContains(mergeJoin ? "EnumerableMergeJoin" : "EnumerableHashJoin")
+            .explainHookContains(mergeJoin ? "EnumerableMergeJoin" : "EnumerableHashJoin")
             .returnsUnordered(expected.toArray(new String[0]));
       }
     }
@@ -233,12 +233,15 @@ class CollectionTypeTest {
         .returnsUnordered("A=[{0, null}]; N=100");
   }
 
+  private static final CalciteAssert.AssertThat NESTED_TABLE =
+      CalciteAssert.that().with(connection -> {
+        connection.unwrap(CalciteConnection.class).getRootSchema()
+            .add("T", new NestedCollectionTable());
+        return connection;
+      }).pooled();
+
   private static CalciteAssert.AssertThat withNestedTable() {
-    return CalciteAssert.that().with(connection -> {
-      connection.unwrap(CalciteConnection.class).getRootSchema()
-          .add("T", new NestedCollectionTable());
-      return connection;
-    });
+    return NESTED_TABLE;
   }
 
   @Test void testAccessNestedMap() throws Exception {

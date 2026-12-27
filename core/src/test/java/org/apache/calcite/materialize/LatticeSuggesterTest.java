@@ -697,11 +697,7 @@ class LatticeSuggesterTest {
   }
 
   @Test void testDerivedColRef() throws Exception {
-    final FrameworkConfig config = Frameworks.newConfigBuilder()
-        .defaultSchema(Tester.schemaFrom(CalciteAssert.SchemaSpec.SCOTT))
-        .statisticProvider(QuerySqlStatisticProvider.SILENT_CACHING_INSTANCE)
-        .build();
-    final Tester t = new Tester(config).foodmart().withEvolve(true);
+    final Tester t = new Tester().foodmart().withEvolve(true);
 
     final String q0 = "select\n"
         + "  min(c.\"fname\") as \"customer.count\"\n"
@@ -967,13 +963,21 @@ class LatticeSuggesterTest {
 
   /** Test helper. */
   private static class Tester {
+    private static final java.util.concurrent.ConcurrentMap<
+        CalciteAssert.SchemaSpec, SchemaPlus> SCHEMA_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
     final LatticeSuggester s;
     private final FrameworkConfig config;
 
     Tester() {
+      this(CalciteAssert.SchemaSpec.SCOTT);
+    }
+
+    private Tester(CalciteAssert.SchemaSpec schemaSpec) {
       this(
           Frameworks.newConfigBuilder()
-              .defaultSchema(schemaFrom(CalciteAssert.SchemaSpec.SCOTT))
+              .defaultSchema(schemaFrom(schemaSpec))
               .statisticProvider(MapSqlStatisticProvider.INSTANCE)
               .build());
     }
@@ -1025,8 +1029,10 @@ class LatticeSuggesterTest {
     }
 
     private static SchemaPlus schemaFrom(CalciteAssert.SchemaSpec spec) {
-      final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
-      return CalciteAssert.addSchema(rootSchema, spec);
+      return SCHEMA_CACHE.computeIfAbsent(spec, s -> {
+        final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
+        return CalciteAssert.addSchema(rootSchema, s);
+      });
     }
 
     Tester withEvolve(boolean evolve) {

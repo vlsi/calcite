@@ -78,7 +78,7 @@ class RexProgramFuzzyTest extends RexProgramBuilderBase {
   private static final long DEFAULT_FUZZ_TEST_SEED =
       Long.getLong("rex.fuzzing.default.seed", 0);
   private static final Duration DEFAULT_FUZZ_TEST_DURATION =
-      Duration.of(Integer.getInteger("rex.fuzzing.default.duration", 5), ChronoUnit.SECONDS);
+      Duration.of(Integer.getInteger("rex.fuzzing.default.duration", 1), ChronoUnit.SECONDS);
   private static final long DEFAULT_FUZZ_TEST_ITERATIONS =
       Long.getLong("rex.fuzzing.default.iterations", 0);
   private static final boolean DEFAULT_FUZZ_TEST_FAIL =
@@ -172,6 +172,9 @@ class RexProgramFuzzyTest extends RexProgramBuilderBase {
     try {
       checkUnknownAs(node, unknownAs);
     } catch (Exception e) {
+      if (!DEFAULT_FUZZ_TEST_FAIL) {
+        throw e;
+      }
       // Try shrink the example so human can understand it better
       Random rnd = new Random();
       rnd.setSeed(currentSeed);

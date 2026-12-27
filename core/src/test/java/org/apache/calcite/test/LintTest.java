@@ -70,6 +70,27 @@ class LintTest {
       compile("^\\s*import\\s+(static\\s+)?"
           + "org\\.apache\\.commons\\.lang3\\..*;\\s*$");
 
+  private static final Pattern LINT_SKIP_PATTERN =
+      compile(".* lint:skip ([0-9]+).*");
+  private static final Pattern COMMENT_WITHOUT_SPACE_PATTERN =
+      compile(".* //[^ ].*");
+  private static final Pattern FOR_COLON_PATTERN =
+      compile("^ *for \\(.*:.*");
+  private static final Pattern SPACED_COLON_PATTERN =
+      compile(".*[^ ][ ][:][ ][^ ].*");
+  private static final Pattern JAVADOC_P_ONLY_PATTERN =
+      compile("^ *\\* <p>");
+  private static final Pattern JAVADOC_EMPTY_LINE_PATTERN =
+      compile("^ *\\*");
+  private static final Pattern JAVADOC_P_LINE_PATTERN =
+      compile("^ *\\* <p>.*");
+  private static final Pattern JAVADOC_MISSING_P_PATTERN =
+      compile("^ *\\* [^<@].*");
+  private static final Pattern JAVADOC_START_PATTERN =
+      compile("^ */\\*\\*.*");
+  private static final Pattern JAVADOC_TAG_PATTERN =
+      compile("^ *\\* @.*");
+
   private static final String TERMINOLOGY_ERROR_MSG =
       "Message contains '%s' word; use one of the following instead: %s";
   private static final List<TermRule> TERM_RULES = initTerminologyRules();
@@ -78,12 +99,13 @@ class LintTest {
   private Puffin.Program<GlobalState> makeProgram() {
     return Puffin.builder(GlobalState::new, global -> new FileState(global))
         .add(line -> line.fnr() == 1,
-            line -> line.globalState().fileCount++)
+            line -> line.globalState().fileCount.incrementAndGet())
 
         // Skip directive
-        .add(line -> line.matches(".* lint:skip ([0-9]+).*"),
+        .add(line -> line.contains(" lint:skip ")
+                && LINT_SKIP_PATTERN.matcher(line.line()).matches(),
             line -> {
-              final Matcher matcher = line.matcher(".* lint:skip ([0-9]+).*");
+              final Matcher matcher = LINT_SKIP_PATTERN.matcher(line.line());
               if (matcher.matches()) {
                 int n = parseInt(matcher.group(1));
                 line.state().skipToLine = line.fnr() + n;
@@ -101,14 +123,16 @@ class LintTest {
             line -> line.state().message("Tab", line))
 
         // Forbid importing commons-lang3 (Calcite should not use it).
-        .add(line -> isJava(line.filename())
-                && line.matches(COMMONS_LANG3_IMPORT_PATTERN.pattern()),
+        .add(line -> line.contains("org.apache.commons.lang3.")
+                && isJava(line.filename())
+                && COMMONS_LANG3_IMPORT_PATTERN.matcher(line.line()).matches(),
             line -> line.state().message(
                 "Forbidden import from 'org.apache.commons.lang3' (commons-lang3 is not allowed)",
                 line))
 
         // Comment without space
-        .add(line -> line.matches(".* //[^ ].*")
+        .add(line -> line.contains(" //")
+                && COMMENT_WITHOUT_SPACE_PATTERN.matcher(line.line()).matches()
                 && !line.source().fileOpt()
                     .filter(f -> f.getName().equals("LintTest.java")).isPresent()
                 && !line.contains("//--")
@@ -118,9 +142,11 @@ class LintTest {
             line -> line.state().message("'//' must be followed by ' '", line))
 
         // In 'for (int i : list)', colon must be surrounded by space.
-        .add(line -> line.matches("^ *for \\(.*:.*")
-                && !line.matches(".*[^ ][ ][:][ ][^ ].*")
-                && isJava(line.filename()),
+        .add(line -> line.contains("for (")
+                && line.contains(":")
+                && isJava(line.filename())
+                && FOR_COLON_PATTERN.matcher(line.line()).matches()
+                && !SPACED_COLON_PATTERN.matcher(line.line()).matches(),
             line -> line.state().message("':' must be surrounded by ' '", line))
 
         // Javadoc does not require '</p>', so we do not allow '</p>'
@@ -136,14 +162,16 @@ class LintTest {
                     line))
 
         // A Javadoc paragraph '<p>' must not be on its own line.
-        .add(line -> line.matches("^ *\\* <p>"),
+        .add(line -> line.endsWith("* <p>")
+                && JAVADOC_P_ONLY_PATTERN.matcher(line.line()).matches(),
             line ->
                 line.state().message("<p> must not be on its own line",
                     line))
 
         // A Javadoc paragraph '<p>' must be preceded by a blank Javadoc
         // line.
-        .add(line -> line.matches("^ *\\*"),
+        .add(line -> line.endsWith("*")
+                && JAVADOC_EMPTY_LINE_PATTERN.matcher(line.line()).matches(),
             line -> {
               final FileState f = line.state();
               if (f.starLine == line.fnr() - 1) {
@@ -151,8 +179,9 @@ class LintTest {
               }
               f.starLine = line.fnr();
             })
-        .add(line -> line.matches("^ *\\* <p>.*")
-                && line.fnr() - 1 != line.state().starLine,
+        .add(line -> line.contains("* <p>")
+                && line.fnr() - 1 != line.state().starLine
+                && JAVADOC_P_LINE_PATTERN.matcher(line.line()).matches(),
             line ->
                 line.state().message("<p> must be preceded by blank line",
                     line))
@@ -161,24 +190,26 @@ class LintTest {
         .add(line -> line.state().inJavadoc()
                 && line.state().ulCount == 0
                 && line.state().blockquoteCount == 0
-                && line.contains("* ")
                 && line.fnr() - 1 == line.state().starLine
-                && line.matches("^ *\\* [^<@].*")
-                && isJava(line.filename()),
+                && line.contains("* ")
+                && isJava(line.filename())
+                && JAVADOC_MISSING_P_PATTERN.matcher(line.line()).matches(),
             line -> line.state().message("missing '<p>'", line))
 
         // The first "@param" of a javadoc block must be preceded by a blank
         // line.
-        .add(line -> line.matches("^ */\\*\\*.*"),
+        .add(line -> line.contains("/**")
+                && JAVADOC_START_PATTERN.matcher(line.line()).matches(),
             line -> {
               final FileState f = line.state();
               f.javadocStartLine = line.fnr();
               f.blockquoteCount = 0;
               f.ulCount = 0;
             })
-        .add(line -> line.matches(".*\\*/"),
+        .add(line -> line.endsWith("*/"),
             line -> line.state().javadocEndLine = line.fnr())
-        .add(line -> line.matches("^ *\\* @.*"),
+        .add(line -> line.contains("* @")
+                && JAVADOC_TAG_PATTERN.matcher(line.line()).matches(),
             line -> {
               if (line.state().inJavadoc()
                   && line.state().atLine < line.state().javadocStartLine
@@ -589,8 +620,10 @@ class LintTest {
 
   /** Internal state of the lint rules. */
   private static class GlobalState {
-    int fileCount = 0;
-    final List<Message> messages = new ArrayList<>();
+    final java.util.concurrent.atomic.AtomicInteger fileCount =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final List<Message> messages =
+        java.util.Collections.synchronizedList(new ArrayList<>());
   }
 
   /** Internal state of the lint rules, per file. */

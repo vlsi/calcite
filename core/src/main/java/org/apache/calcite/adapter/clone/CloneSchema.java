@@ -38,13 +38,14 @@ import org.apache.calcite.schema.lookup.Lookup;
 
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 
 import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Type;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import static org.apache.calcite.schema.impl.MaterializedViewTable.MATERIALIZATION_CONNECTION;
 
@@ -57,6 +58,7 @@ public class CloneSchema extends AbstractSchema {
   // TODO: test Factory
 
   private final SchemaPlus sourceSchema;
+  private final Supplier<Map<String, Table>> tableMap;
 
   /**
    * Creates a CloneSchema.
@@ -66,10 +68,15 @@ public class CloneSchema extends AbstractSchema {
   public CloneSchema(SchemaPlus sourceSchema) {
     super();
     this.sourceSchema = sourceSchema;
+    this.tableMap = Suppliers.memoize(this::buildTableMap);
   }
 
   @Override protected Map<String, Table> getTableMap() {
-    final Map<String, Table> map = new LinkedHashMap<>();
+    return tableMap.get();
+  }
+
+  private Map<String, Table> buildTableMap() {
+    final ImmutableMap.Builder<String, Table> map = ImmutableMap.builder();
     final Lookup<Table> tables = sourceSchema.tables();
     for (String name : tables.getNames(LikePattern.any())) {
       final Table table = tables.get(name);
@@ -79,7 +86,7 @@ public class CloneSchema extends AbstractSchema {
             createCloneTable(MATERIALIZATION_CONNECTION, sourceTable, name));
       }
     }
-    return map;
+    return map.build();
   }
 
   private Table createCloneTable(QueryProvider queryProvider,
