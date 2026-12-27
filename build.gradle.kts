@@ -1134,6 +1134,8 @@ allprojects {
                 passProperty("user.country", "tr")
                 passProperty("user.timezone", "UTC")
                 passProperty("calcite.avatica.version", props.string("calcite.avatica.version"))
+                passProperty("calcite.bindable.cache.maxSize", "2048")
+                passProperty("calcite.bindable.cache.concurrencyLevel", "8")
                 passProperty("gradle.rootDir", rootDir.toString())
                 systemProperty("calcite.model.classes.allowed", "org.,java.lang.")
                 val props = System.getProperties()
@@ -1163,8 +1165,9 @@ allprojects {
             }
             register<AsmCheckerTask>("bytecodeCheck") {
                 group = LifecycleBasePlugin.VERIFICATION_GROUP
-                description = "Checks the bytecode of every .class file in the build directory using ASM."
-                dependsOn("classes")
+                description = "Checks the bytecode of every .class file in the main source set using ASM."
+                classesDirs.from(sourceSets["main"].output.classesDirs)
+                reportFile.set(layout.buildDirectory.file("bytecodeCheck/result.txt"))
             }
 
             check {

@@ -139,6 +139,15 @@ if (include.length === 0) {
 
 include.sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
 
+// Run OS- and JDK-independent style checks on one fast Linux row rather than
+// repeating them on every matrix job.
+const styleRow =
+  include.find(v => v.os.value === 'ubuntu-latest' && v.avatica.value !== 'main' && v.java_version !== '8' && !v.javadoc)
+  || include.find(v => v.os.value === 'ubuntu-latest' && v.avatica.value !== 'main')
+  || include.find(v => v.os.value === 'ubuntu-latest')
+  || include[0];
+styleRow.style = true;
+
 include.forEach(v => {
   // These reach the test JVM only; Gradle keeps the runner's locale.
   const jvmArgs = [

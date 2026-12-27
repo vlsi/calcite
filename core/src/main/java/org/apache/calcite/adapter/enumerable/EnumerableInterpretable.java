@@ -134,10 +134,24 @@ public class EnumerableInterpretable extends ConverterImpl
   static Bindable getBindable(ClassDeclaration expr, String classBody, int fieldCount)
       throws CompileException, ExecutionException, ClassNotFoundException,
       InvocationTargetException, InstantiationException, IllegalAccessException {
-    ICompilerFactory compilerFactory;
-    ClassLoader classLoader =
+    if (CalciteSystemProperty.BINDABLE_CACHE_MAX_SIZE.value() != 0) {
+      StaticFieldDetector detector = new StaticFieldDetector();
+      expr.accept(detector);
+      if (!detector.containsStaticField) {
+        return BINDABLE_CACHE.get(classBody,
+            () -> compileToBindable(expr.name, classBody, fieldCount));
+      }
+    }
+    return compileToBindable(expr.name, classBody, fieldCount);
+  }
+
+  private static Bindable<?> compileToBindable(String className, String classBody, int fieldCount)
+      throws CompileException, ClassNotFoundException, InvocationTargetException,
+      InstantiationException, IllegalAccessException {
+    final ClassLoader classLoader =
         requireNonNull(EnumerableInterpretable.class.getClassLoader(),
             "classLoader");
+    final ICompilerFactory compilerFactory;
     try {
       compilerFactory = CompilerFactoryFactory.getDefaultCompilerFactory(classLoader);
     } catch (Exception e) {
@@ -146,7 +160,7 @@ public class EnumerableInterpretable extends ConverterImpl
     }
     final ISimpleCompiler compiler = compilerFactory.newSimpleCompiler();
     compiler.setParentClassLoader(classLoader);
-    final String s = "public final class " + expr.name + " implements "
+    final String s = "public final class " + className + " implements "
         + (fieldCount == 1
           ? Bindable.class.getCanonicalName() + ", " + Typed.class.getCanonicalName()
           : ArrayBindable.class.getCanonicalName())
@@ -160,19 +174,6 @@ public class EnumerableInterpretable extends ConverterImpl
       compiler.setDebuggingInformation(true, true, true);
     }
 
-    if (CalciteSystemProperty.BINDABLE_CACHE_MAX_SIZE.value() != 0) {
-      StaticFieldDetector detector = new StaticFieldDetector();
-      expr.accept(detector);
-      if (!detector.containsStaticField) {
-        return BINDABLE_CACHE.get(classBody, () ->  compileToBindable(expr.name, s, compiler));
-      }
-    }
-    return compileToBindable(expr.name, s, compiler);
-  }
-
-  private static Bindable<?> compileToBindable(String className, String s, ISimpleCompiler compiler)
-      throws CompileException, ClassNotFoundException, InvocationTargetException,
-      InstantiationException, IllegalAccessException {
     compiler.cook(s);
     return (Bindable<?>) compiler.getClassLoader()
         .loadClass(className)
