@@ -401,29 +401,30 @@ class HepPlannerTest {
   @Test void testRuleApplyCount() {
     final boolean largePlanMode =
         CalciteSystemProperty.HEP_PLANNER_LARGE_PLAN_MODE.value();
+    final RelNode root = sql(COMPLEX_UNION_TREE).toRel();
 
-    long applyTimes = checkRuleApplyCount(HepMatchOrder.ARBITRARY, false);
+    long applyTimes = checkRuleApplyCount(root, HepMatchOrder.ARBITRARY, false);
     assertThat(applyTimes, is(largePlanMode ? 87L : 316L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.DEPTH_FIRST, false);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.DEPTH_FIRST, false);
     assertThat(applyTimes, is(87L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.TOP_DOWN, false);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.TOP_DOWN, false);
     assertThat(applyTimes, is(295L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.BOTTOM_UP, false);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.BOTTOM_UP, false);
     assertThat(applyTimes, is(296L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.ARBITRARY, true);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.ARBITRARY, true);
     assertThat(applyTimes, is(65L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.DEPTH_FIRST, true);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.DEPTH_FIRST, true);
     assertThat(applyTimes, is(65L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.TOP_DOWN, true);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.TOP_DOWN, true);
     assertThat(applyTimes, is(65L));
 
-    applyTimes = checkRuleApplyCount(HepMatchOrder.BOTTOM_UP, true);
+    applyTimes = checkRuleApplyCount(root, HepMatchOrder.BOTTOM_UP, true);
     assertThat(applyTimes, is(65L));
   }
 
@@ -457,7 +458,8 @@ class HepPlannerTest {
     assertThat(planner.getMaterializations(), empty());
   }
 
-  private long checkRuleApplyCount(HepMatchOrder matchOrder, boolean enableFiredRulesCache) {
+  private long checkRuleApplyCount(RelNode root, HepMatchOrder matchOrder,
+      boolean enableFiredRulesCache) {
     final HepProgramBuilder programBuilder = HepProgram.builder();
     programBuilder.addMatchOrder(matchOrder);
     programBuilder.addRuleInstance(CoreRules.FILTER_REDUCE_EXPRESSIONS);
@@ -466,7 +468,7 @@ class HepPlannerTest {
     final HepTestListener listener = new HepTestListener(0);
     HepPlanner planner = new HepPlanner(programBuilder.build());
     planner.addListener(listener);
-    planner.setRoot(sql(COMPLEX_UNION_TREE).toRel());
+    planner.setRoot(root);
     planner.setEnableFiredRulesCache(enableFiredRulesCache);
     planner.findBestExp();
     return listener.getApplyTimes();

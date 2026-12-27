@@ -16,11 +16,14 @@
  */
 package org.apache.calcite.test;
 
+import org.apache.calcite.DataContext;
 import org.apache.calcite.DataContexts;
 import org.apache.calcite.adapter.enumerable.EnumerableTableScan;
+import org.apache.calcite.adapter.java.JavaTypeFactory;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.jdbc.CalciteSchema;
-import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+import org.apache.calcite.linq4j.Enumerable;
+import org.apache.calcite.linq4j.Linq4j;
 import org.apache.calcite.materialize.MaterializationService;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptMaterialization;
@@ -29,9 +32,16 @@ import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.logical.LogicalTableScan;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rex.RexExecutorImpl;
+import org.apache.calcite.schema.ScannableTable;
+import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaPlus;
+import org.apache.calcite.schema.Statistic;
+import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.schema.Table;
+import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParseException;
@@ -58,6 +68,9 @@ import java.util.function.Predicate;
  * @see MaterializedViewFixture
  */
 public abstract class MaterializedViewTester {
+  private static final Schema HR_FKUK_SCHEMA =
+      new ReflectiveSchemaWithoutRowCount(new MaterializationTest.HrFKUKSchema());
+
   /** Customizes materialization matching approach. */
   protected abstract List<RelNode> optimize(RelNode queryRel,
       List<RelOptMaterialization> materializationList);
@@ -109,9 +122,7 @@ public abstract class MaterializedViewTester {
       try {
         final SchemaPlus defaultSchema;
         if (f.schemaSpec == null) {
-          defaultSchema =
-              rootSchema.add("hr",
-                  new ReflectiveSchemaWithoutRowCount(new MaterializationTest.HrFKUKSchema()));
+          defaultSchema = rootSchema.add("hr", HR_FKUK_SCHEMA);
         } else {
           defaultSchema = CalciteAssert.addSchema(rootSchema, f.schemaSpec);
         }
@@ -120,13 +131,16 @@ public abstract class MaterializedViewTester {
         final RelBuilder relBuilder =
             RelFactories.LOGICAL_BUILDER.create(cluster, relOptSchema);
         final MaterializationService.DefaultTableFactory tableFactory =
-            new MaterializationService.DefaultTableFactory();
+            f.executeMaterializations
+                ? new MaterializationService.DefaultTableFactory()
+                : null;
         for (Pair<String, String> pair : f.materializationList) {
           String sql = pair.left;
           final RelNode mvRel = toRel(cluster, rootSchema, defaultSchema, sql);
-          final Table table =
-              tableFactory.createTable(CalciteSchema.from(rootSchema),
-                  sql, ImmutableList.of(defaultSchema.getName()));
+          final Table table = tableFactory != null
+              ? tableFactory.createTable(CalciteSchema.from(rootSchema),
+                  sql, ImmutableList.of(defaultSchema.getName()))
+              : new StubMaterializedTable(mvRel.getRowType());
           String name = pair.right;
           defaultSchema.add(name, table);
           relBuilder.scan(defaultSchema.getName(), name);
@@ -148,16 +162,17 @@ public abstract class MaterializedViewTester {
       SchemaPlus defaultSchema, String sql) throws SqlParseException {
     final SqlParser parser = SqlParser.create(sql, SqlParser.Config.DEFAULT);
     final SqlNode parsed = parser.parseStmt();
+    final JavaTypeFactory typeFactory = (JavaTypeFactory) cluster.getTypeFactory();
 
     final CalciteCatalogReader catalogReader =
         new CalciteCatalogReader(CalciteSchema.from(rootSchema),
             CalciteSchema.from(defaultSchema).path(null),
-            new JavaTypeFactoryImpl(),
+            typeFactory,
             CalciteConnectionConfig.DEFAULT);
 
     final SqlValidator validator =
         SqlValidatorUtil.newValidator(SqlStdOperatorTable.instance(),
-            catalogReader, new JavaTypeFactoryImpl(),
+            catalogReader, typeFactory,
             SqlValidator.Config.DEFAULT);
     final SqlNode validated = validator.validate(parsed);
     final SqlToRelConverter.Config config = SqlToRelConverter.config()
@@ -172,6 +187,31 @@ public abstract class MaterializedViewTester {
             validator, catalogReader, cluster, StandardConvertletTable.INSTANCE,
             config);
     return converter.convertQuery(validated, false, true).rel;
+  }
+
+  /**
+   * Lightweight {@link ScannableTable} stub for materialized views in
+   * planner-only tests that never execute the view query.
+   */
+  private static class StubMaterializedTable extends AbstractTable
+      implements ScannableTable {
+    private final RelDataType rowType;
+
+    StubMaterializedTable(RelDataType rowType) {
+      this.rowType = rowType;
+    }
+
+    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
+      return rowType;
+    }
+
+    @Override public Statistic getStatistic() {
+      return Statistics.of(10.0, ImmutableList.of());
+    }
+
+    @Override public Enumerable<Object[]> scan(DataContext root) {
+      return Linq4j.emptyEnumerable();
+    }
   }
 
   /**

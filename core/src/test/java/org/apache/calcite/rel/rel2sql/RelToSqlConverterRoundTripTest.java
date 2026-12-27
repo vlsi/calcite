@@ -24,7 +24,8 @@ import org.junit.jupiter.api.Test;
  * SQL &rarr; Rel &rarr; SQL &rarr; Rel &rarr; SQL
  * and checks that the second and third SQL are the same.
  *
- * <p>Tests whose Calcite-dialect output cannot be parsed or validated are skipped.
+ * <p>Tests whose Calcite-dialect output cannot be parsed or validated, as well
+ * as assertions targeting non-Calcite dialects, are skipped.
  */
 class RelToSqlConverterRoundTripTest extends RelToSqlConverterTest {
   @Override Sql fixture() {

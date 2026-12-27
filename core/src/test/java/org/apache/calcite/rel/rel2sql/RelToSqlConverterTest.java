@@ -130,6 +130,8 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -13382,9 +13384,9 @@ class RelToSqlConverterTest {
           config, relFn, transforms, convertletTable, true);
     }
 
-    private static final java.util.concurrent.ConcurrentMap<
+    private static final ConcurrentMap<
         CalciteAssert.SchemaSpec, SchemaPlus> SCHEMA_CACHE =
-        new java.util.concurrent.ConcurrentHashMap<>();
+        new ConcurrentHashMap<>();
 
     private static SchemaPlus cachedSchema(CalciteAssert.SchemaSpec schemaSpec) {
       return SCHEMA_CACHE.computeIfAbsent(schemaSpec, spec -> {

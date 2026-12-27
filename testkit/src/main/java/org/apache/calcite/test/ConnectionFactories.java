@@ -27,6 +27,7 @@ import org.apache.commons.dbcp2.PoolableConnection;
 import org.apache.commons.dbcp2.PoolableConnectionFactory;
 import org.apache.commons.dbcp2.PoolingDataSource;
 import org.apache.commons.pool2.impl.GenericObjectPool;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -263,8 +264,14 @@ public abstract class ConnectionFactories {
       final PoolableConnectionFactory connectionFactory =
           new PoolableConnectionFactory(factory::createConnection, null);
       connectionFactory.setRollbackOnReturn(false);
+      final GenericObjectPoolConfig<PoolableConnection> poolConfig =
+          new GenericObjectPoolConfig<>();
+      final int cpus = Runtime.getRuntime().availableProcessors();
+      poolConfig.setMaxTotal(Math.max(8, cpus * 2));
+      poolConfig.setMaxIdle(Math.max(8, cpus));
       this.dataSource =
-          new PoolingDataSource<>(new GenericObjectPool<>(connectionFactory));
+          new PoolingDataSource<>(
+              new GenericObjectPool<>(connectionFactory, poolConfig));
     }
 
     @Override public Connection createConnection() throws SQLException {

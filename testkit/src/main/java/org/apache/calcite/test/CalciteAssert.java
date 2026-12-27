@@ -127,6 +127,8 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -740,10 +742,12 @@ public class CalciteAssert {
       for (Pair<Hook, Consumer> hook : hooks) {
         closer.add(hook.left.addThread(hook.right));
       }
-      ((CalciteConnection) connection).getProperties().setProperty(
+      final CalciteConnection calciteConnection =
+          connection.unwrap(CalciteConnection.class);
+      calciteConnection.getProperties().setProperty(
           CalciteConnectionProperty.MATERIALIZATIONS_ENABLED.camelName(),
           Boolean.toString(materializationsEnabled));
-      ((CalciteConnection) connection).getProperties().setProperty(
+      calciteConnection.getProperties().setProperty(
           CalciteConnectionProperty.CREATE_MATERIALIZATIONS.camelName(),
           Boolean.toString(materializationsEnabled));
       PreparedStatement statement = connection.prepareStatement(sql);
@@ -836,8 +840,12 @@ public class CalciteAssert {
     return s;
   }
 
-  private static final java.util.concurrent.ConcurrentMap<SchemaSpec, Schema>
-      CLONE_SCHEMA_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+  private static final ConcurrentMap<SchemaSpec, Schema> CLONE_SCHEMA_CACHE =
+      new ConcurrentHashMap<>();
+  private static final Schema HR_SCHEMA =
+      new ReflectiveSchemaWithoutRowCount(new HrSchema());
+  private static final Schema REFLECTIVE_FOODMART_SCHEMA =
+      new ReflectiveSchema(new FoodmartSchema());
 
   private static Schema cachedCloneSchema(SchemaSpec spec,
       SchemaPlus sourceSchema) {
@@ -855,8 +863,7 @@ public class CalciteAssert {
     final ImmutableList<String> emptyPath = ImmutableList.of();
     switch (schema) {
     case REFLECTIVE_FOODMART:
-      return rootSchema.add(schema.schemaName,
-          new ReflectiveSchema(new FoodmartSchema()));
+      return rootSchema.add(schema.schemaName, REFLECTIVE_FOODMART_SCHEMA);
     case JDBC_SCOTT:
       cs = requireNonNull(DatabaseInstance.HSQLDB.scott);
       dataSource =
@@ -963,8 +970,7 @@ public class CalciteAssert {
 
       return s;
     case HR:
-      return rootSchema.add(schema.schemaName,
-          new ReflectiveSchemaWithoutRowCount(new HrSchema()));
+      return rootSchema.add(schema.schemaName, HR_SCHEMA);
     case LINGUAL:
       return rootSchema.add(schema.schemaName,
           new ReflectiveSchema(new LingualSchema()));

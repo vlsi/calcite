@@ -16,7 +16,14 @@
  */
 package org.apache.calcite.test;
 
+import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDataTypeSpec;
+import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserUtil;
@@ -26,6 +33,10 @@ import org.apache.calcite.sql.test.SqlTestFactory;
 import org.apache.calcite.sql.test.SqlTests;
 import org.apache.calcite.util.Litmus;
 
+import org.jspecify.annotations.Nullable;
+
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
@@ -91,7 +102,7 @@ public class SqlOperatorUnparseTest extends CalciteSqlOperatorTest {
         final String optQuery = SqlParserUtil.escapeCarets(optSql);
         final SqlNode reparsed = this.factory.createParser(optSql).parseStmt();
         if (resultChecker != SqlTests.ANY_RESULT_CHECKER
-            && original.equalsDeep(reparsed, Litmus.IGNORE)) {
+            && astSemanticallyEqual(original, reparsed)) {
           // CalciteSqlOperatorTest already executes this AST; validate the unparsed query
           // without repeating JDBC execution and Janino compilation.
           checkValidationOnly(factory, optQuery, typeChecker, parameterChecker, resultChecker);
@@ -101,6 +112,86 @@ public class SqlOperatorUnparseTest extends CalciteSqlOperatorTest {
       } catch (SqlParseException e) {
         throw new RuntimeException(e);
       }
+    }
+
+    /** Compares two SQL ASTs more strictly than {@link SqlNode#equalsDeep},
+     * checking literal types/precision/exactness, data type nullability,
+     * identifier collations, and operator identity. */
+    private static boolean astSemanticallyEqual(@Nullable SqlNode a,
+        @Nullable SqlNode b) {
+      if (a == b) {
+        return true;
+      }
+      if (a == null || b == null || a.getClass() != b.getClass()) {
+        return false;
+      }
+      if (a instanceof SqlNumericLiteral) {
+        final SqlNumericLiteral na = (SqlNumericLiteral) a;
+        final SqlNumericLiteral nb = (SqlNumericLiteral) b;
+        return na.getTypeName() == nb.getTypeName()
+            && na.isExact() == nb.isExact()
+            && Objects.equals(na.getPrec(), nb.getPrec())
+            && Objects.equals(na.getScale(), nb.getScale())
+            && Objects.equals(na.getValue(), nb.getValue());
+      }
+      if (a instanceof SqlAbstractDateTimeLiteral) {
+        final SqlAbstractDateTimeLiteral da = (SqlAbstractDateTimeLiteral) a;
+        final SqlAbstractDateTimeLiteral db = (SqlAbstractDateTimeLiteral) b;
+        return da.getTypeName() == db.getTypeName()
+            && da.getPrec() == db.getPrec()
+            && Objects.equals(da.getValue(), db.getValue());
+      }
+      if (a instanceof SqlLiteral) {
+        final SqlLiteral la = (SqlLiteral) a;
+        final SqlLiteral lb = (SqlLiteral) b;
+        return la.getTypeName() == lb.getTypeName()
+            && Objects.equals(la.getValue(), lb.getValue());
+      }
+      if (a instanceof SqlIdentifier) {
+        final SqlIdentifier ia = (SqlIdentifier) a;
+        final SqlIdentifier ib = (SqlIdentifier) b;
+        return ia.names.equals(ib.names)
+            && ia.isStar() == ib.isStar()
+            && Objects.equals(ia.getCollation(), ib.getCollation());
+      }
+      if (a instanceof SqlDataTypeSpec) {
+        final SqlDataTypeSpec ta = (SqlDataTypeSpec) a;
+        final SqlDataTypeSpec tb = (SqlDataTypeSpec) b;
+        return Objects.equals(ta.getNullable(), tb.getNullable())
+            && ta.equalsDeep(tb, Litmus.IGNORE);
+      }
+      if (a instanceof SqlNodeList) {
+        final List<SqlNode> la = ((SqlNodeList) a).getList();
+        final List<SqlNode> lb = ((SqlNodeList) b).getList();
+        if (la.size() != lb.size()) {
+          return false;
+        }
+        for (int i = 0; i < la.size(); i++) {
+          if (!astSemanticallyEqual(la.get(i), lb.get(i))) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (a instanceof SqlCall) {
+        final SqlCall ca = (SqlCall) a;
+        final SqlCall cb = (SqlCall) b;
+        if (!ca.getOperator().equals(cb.getOperator())) {
+          return false;
+        }
+        final List<SqlNode> oa = ca.getOperandList();
+        final List<SqlNode> ob = cb.getOperandList();
+        if (oa.size() != ob.size()) {
+          return false;
+        }
+        for (int i = 0; i < oa.size(); i++) {
+          if (!astSemanticallyEqual(oa.get(i), ob.get(i))) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return a.equalsDeep(b, Litmus.IGNORE);
     }
   }
 }

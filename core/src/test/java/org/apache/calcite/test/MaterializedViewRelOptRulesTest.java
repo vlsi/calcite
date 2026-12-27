@@ -1357,6 +1357,7 @@ class MaterializedViewRelOptRulesTest {
             + "from \"emps\"\n"
             + "group by \"deptno\", \"empid\")\n"
             + "group by \"deptno\"")
+        .withExecuteMaterializations()
         .checkingThatResultContains(""
             + "EnumerableAggregate(group=[{0}], C=[COUNT($1)])\n"
             + "  EnumerableTableScan(table=[[hr, MV0]]")
@@ -1374,6 +1375,7 @@ class MaterializedViewRelOptRulesTest {
             + "from \"emps\"\n"
             + "group by \"deptno\", \"empid\")\n"
             + "group by \"deptno\"")
+        .withExecuteMaterializations()
         .checkingThatResultContains(""
             + "EnumerableAggregate(group=[{0}], C=[COUNT($2)])\n"
             + "  EnumerableTableScan(table=[[hr, MV0]]")

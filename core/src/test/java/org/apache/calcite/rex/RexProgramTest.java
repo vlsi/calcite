@@ -2083,6 +2083,7 @@ class RexProgramTest extends RexProgramTestBase {
         ((RexLiteral) ((RexCall) simplified).getOperands().get(1))
             .getValueAs(Sarg.class);
     assertThat(sarg.isComplementedPoints(), is(true));
+    assertThat(sarg.rangeSet.complement().asRanges(), hasSize(n));
   }
 
   /** Unit test for

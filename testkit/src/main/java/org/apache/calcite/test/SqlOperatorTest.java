@@ -120,6 +120,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
@@ -18851,7 +18852,7 @@ public class SqlOperatorTest {
         connectionFactory =
             CONNECTION_POOLS.get(Pair.of(baseFactory, typeSystem),
                 () -> ConnectionFactories.pool(baseFactory));
-      } catch (java.util.concurrent.ExecutionException e) {
+      } catch (ExecutionException e) {
         throw TestUtil.rethrow(e);
       }
       try (TryThreadLocal.Memo ignore = THREAD_TYPE_SYSTEM.push(typeSystem);

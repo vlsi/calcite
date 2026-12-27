@@ -63,6 +63,8 @@ import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
@@ -963,9 +965,9 @@ class LatticeSuggesterTest {
 
   /** Test helper. */
   private static class Tester {
-    private static final java.util.concurrent.ConcurrentMap<
+    private static final ConcurrentMap<
         CalciteAssert.SchemaSpec, SchemaPlus> SCHEMA_CACHE =
-        new java.util.concurrent.ConcurrentHashMap<>();
+        new ConcurrentHashMap<>();
 
     final LatticeSuggester s;
     private final FrameworkConfig config;

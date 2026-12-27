@@ -252,6 +252,15 @@ public class JdbcTest {
       + "   ]\n"
       + "}";
 
+  private static final CalciteAssert.AssertThat HR_POOLED =
+      CalciteAssert.hr().pooled();
+  private static final CalciteAssert.AssertThat FOODMART_CLONE_POOLED =
+      CalciteAssert.that().with(CalciteAssert.Config.FOODMART_CLONE).pooled();
+  private static final CalciteAssert.AssertThat JDBC_FOODMART_POOLED =
+      CalciteAssert.that().with(CalciteAssert.Config.JDBC_FOODMART).pooled();
+  private static final CalciteAssert.AssertThat SCOTT_POOLED =
+      CalciteAssert.that().with(CalciteAssert.Config.SCOTT).pooled();
+
   public static final String START_OF_GROUP_DATA = "(values"
       + "(1,0,1),\n"
       + "(2,0,1),\n"
@@ -886,7 +895,7 @@ public class JdbcTest {
         + "    or \"empid\" in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,\n"
         + "        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25))\n"
         + "and \"empid\" in (100, 200, 150)";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered("empid=100",
             "empid=200",
@@ -1121,8 +1130,7 @@ public class JdbcTest {
    * like to use them to check whether the connection is alive.
    */
   @Test void testSimple() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("SELECT 1")
         .returns("EXPR$0=1\n");
   }
@@ -1219,8 +1227,7 @@ public class JdbcTest {
   }
 
   @Test void testCloneGroupBy() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"the_year\", count(*) as c, min(\"the_month\") as m\n"
             + "from \"foodmart2\".\"time_by_day\"\n"
             + "group by \"the_year\"\n"
@@ -1231,8 +1238,7 @@ public class JdbcTest {
   }
 
   @Test void testCloneGroupBy2() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(
             "select \"time_by_day\".\"the_year\" as \"c0\", \"time_by_day\".\"quarter\" as \"c1\", \"product_class\".\"product_family\" as \"c2\", sum(\"sales_fact_1997\".\"unit_sales\") as \"m0\" from \"time_by_day\" as \"time_by_day\", \"sales_fact_1997\" as \"sales_fact_1997\", \"product_class\" as \"product_class\", \"product\" as \"product\" where \"sales_fact_1997\".\"time_id\" = \"time_by_day\".\"time_id\" and \"time_by_day\".\"the_year\" = 1997 and \"sales_fact_1997\".\"product_id\" = \"product\".\"product_id\" and \"product\".\"product_class_id\" = \"product_class\".\"product_class_id\" group by \"time_by_day\".\"the_year\", \"time_by_day\".\"quarter\", \"product_class\".\"product_family\"")
         .returnsUnordered(
@@ -1252,8 +1258,7 @@ public class JdbcTest {
 
   /** Tests plan for a query with 4 tables, 3 joins. */
   @Test void testCloneGroupBy2Plan() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(
             "explain plan for select \"time_by_day\".\"the_year\" as \"c0\", \"time_by_day\".\"quarter\" as \"c1\", \"product_class\".\"product_family\" as \"c2\", sum(\"sales_fact_1997\".\"unit_sales\") as \"m0\" from \"time_by_day\" as \"time_by_day\", \"sales_fact_1997\" as \"sales_fact_1997\", \"product_class\" as \"product_class\", \"product\" as \"product\" where \"sales_fact_1997\".\"time_id\" = \"time_by_day\".\"time_id\" and \"time_by_day\".\"the_year\" = 1997 and \"sales_fact_1997\".\"product_id\" = \"product\".\"product_id\" and \"product\".\"product_class_id\" = \"product_class\".\"product_class_id\" group by \"time_by_day\".\"the_year\", \"time_by_day\".\"quarter\", \"product_class\".\"product_family\"")
         .returns(
@@ -1274,8 +1279,7 @@ public class JdbcTest {
   }
 
   @Test void testOrderByCase() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(
             "select \"time_by_day\".\"the_year\" as \"c0\" from \"time_by_day\" as \"time_by_day\" group by \"time_by_day\".\"the_year\" order by CASE WHEN \"time_by_day\".\"the_year\" IS NULL THEN 1 ELSE 0 END, \"time_by_day\".\"the_year\" ASC")
         .returns("c0=1997\n"
@@ -1285,7 +1289,7 @@ public class JdbcTest {
   /** Test case for [CALCITE-7594] GROUP BY ALL: grouping only by a constant
    * over empty input returns 0 rows. */
   @Test void testGroupByAllOverEmptyInput() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select 'x', count(*)\n"
                 + "from \"hr\".\"emps\"\n"
                 + "where false\n"
@@ -1314,8 +1318,7 @@ public class JdbcTest {
 
   /** Just short of bushy. */
   @Test void testAlmostBushy() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select *\n"
             + "from \"sales_fact_1997\" as s\n"
             + "join \"customer\" as c\n"
@@ -1342,8 +1345,7 @@ public class JdbcTest {
    * in parallel join product to product_class;
    * then join the results. */
   @Test void testBushy() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select *\n"
             + "from \"sales_fact_1997\" as s\n"
             + "  join \"customer\" as c using (\"customer_id\")\n"
@@ -1665,8 +1667,7 @@ public class JdbcTest {
    * janino-3.0.9 so the workaround in EnumerableRelImplementor was removed.
    */
   @Test void testJanino169() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query(
             "select \"time_id\" from \"foodmart\".\"time_by_day\" as \"t\"\n")
         .returnsCount(730);
@@ -1680,7 +1681,7 @@ public class JdbcTest {
    * is ignored and rows with deptno=10 are wrongly returned.
    */
   @Test void testAnd3() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\" from \"hr\".\"emps\"\n"
             + "where \"emps\".\"empid\" < 240\n"
             + "and \"salary\" > 7500.0"
@@ -1690,8 +1691,7 @@ public class JdbcTest {
 
   /** Tests a date literal against a JDBC data source. */
   @Test void testJdbcDate() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select count(*) as c from (\n"
             + "  select 1 from \"foodmart\".\"employee\" as e1\n"
             + "  where \"position_title\" = 'VP Country Manager'\n"
@@ -1703,8 +1703,7 @@ public class JdbcTest {
 
   /** Tests a timestamp literal against JDBC data source. */
   @Test void testJdbcTimestamp() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select count(*) as c from (\n"
             + "  select 1 from \"foodmart\".\"employee\" as e1\n"
             + "  where \"hire_date\" < TIMESTAMP '1996-06-05 00:00:00'\n"
@@ -1716,8 +1715,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-281">[CALCITE-281]
    * SQL type of EXTRACT is BIGINT but it is implemented as int</a>. */
   @Test void testExtract() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("values extract(year from date '2008-2-23')")
         .returns(resultSet -> {
           // The following behavior is not quite correct. See
@@ -1744,24 +1742,21 @@ public class JdbcTest {
   }
 
   @Test void testExtractMonthFromTimestamp() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select extract(month from \"birth_date\") as c\n"
             + "from \"foodmart\".\"employee\" where \"employee_id\"=1")
         .returns("C=8\n");
   }
 
   @Test void testExtractYearFromTimestamp() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select extract(year from \"birth_date\") as c\n"
             + "from \"foodmart\".\"employee\" where \"employee_id\"=1")
         .returns("C=1961\n");
   }
 
   @Test void testExtractFromInterval() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select extract(month from interval '2-3' year to month) as c\n"
             + "from \"foodmart\".\"employee\" where \"employee_id\"=1")
         // disable for MySQL, H2; cannot handle EXTRACT yet
@@ -1795,8 +1790,7 @@ public class JdbcTest {
   }
 
   @Test void testFloorDate() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select floor(timestamp '2011-9-14 19:27:23' to month) as c\n"
             + "from \"foodmart\".\"employee\" limit 1")
         // disable for MySQL; birth_date suffers timezone shift
@@ -1901,8 +1895,7 @@ public class JdbcTest {
   /** Unit test for self-join. Left and right children of the join are the same
    * relational expression. */
   @Test void testSelfJoin() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select count(*) as c from (\n"
             + "  select 1 from \"foodmart\".\"employee\" as e1\n"
             + "  join \"foodmart\".\"employee\" as e2 using (\"position_title\"))")
@@ -1912,8 +1905,7 @@ public class JdbcTest {
   /** Self-join on different columns, select a different column, and sort and
    * limit on yet another column. */
   @Test void testSelfJoinDifferentColumns() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select e1.\"full_name\"\n"
             + "  from \"foodmart\".\"employee\" as e1\n"
             + "  join \"foodmart\".\"employee\" as e2 on e1.\"first_name\" = e2.\"last_name\"\n"
@@ -1930,8 +1922,7 @@ public class JdbcTest {
    * Query with "is distinct from" condition in where or join clause fails
    * with AssertionError: Cast for just nullability not allowed</a>. */
   @Test void testIsNotDistinctInFilter() {
-    CalciteAssert.that()
-      .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
       .query("select *\n"
           + "  from \"foodmart\".\"employee\" as e1\n"
           + "  where e1.\"last_name\" is distinct from e1.\"last_name\"")
@@ -1943,8 +1934,7 @@ public class JdbcTest {
    * Query with "is distinct from" condition in where or join clause fails
    * with AssertionError: Cast for just nullability not allowed</a>. */
   @Test void testMixedEqualAndIsNotDistinctJoin() {
-    CalciteAssert.that()
-      .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
       .query("select *\n"
           + "  from \"foodmart\".\"employee\" as e1\n"
           + "  join \"foodmart\".\"employee\" as e2 on\n"
@@ -1959,7 +1949,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-371">[CALCITE-371]
    * Cannot implement JOIN whose ON clause contains mixed equi and theta</a>. */
   @Test void testEquiThetaJoin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"empid\", d.\"name\", e.\"name\"\n"
             + "from \"hr\".\"emps\" as e\n"
             + "join \"hr\".\"depts\" as d\n"
@@ -1974,7 +1964,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-451">[CALCITE-451]
    * Implement theta join, inner and outer, in enumerable convention</a>. */
   @Test void testThetaJoin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query(
             "select e.\"empid\", d.\"name\", e.\"name\"\n"
             + "from \"hr\".\"emps\" as e\n"
@@ -1994,8 +1984,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-35">[CALCITE-35]
    * Support parenthesized sub-clause in JOIN</a>. */
   @Test void testJoinJoin() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select\n"
             + "   \"product_class\".\"product_family\" as \"c0\",\n"
             + "   \"product_class\".\"product_department\" as \"c1\",\n"
@@ -2052,11 +2041,11 @@ public class JdbcTest {
         "deptno=20; empid=200; deptno=20; empid=210",
         "deptno=20; empid=200; deptno=20; empid=250"};
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered(returns);
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
           planner.addRule(CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE);
@@ -2113,11 +2102,11 @@ public class JdbcTest {
         "deptno=20; empid=200; deptno=20; empid=210",
         "deptno=20; empid=200; deptno=20; empid=250"};
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered(returns);
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
           planner.addRule(CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE);
@@ -2146,11 +2135,11 @@ public class JdbcTest {
         "deptno=20; empid=200; deptno=20; empid=210",
         "deptno=20; empid=200; deptno=20; empid=250"};
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered(returns);
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
           planner.addRule(CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE);
@@ -2184,11 +2173,11 @@ public class JdbcTest {
         "deptno=20; empid=200; deptno=20; empid=250",
         "deptno=20; empid=200; deptno=20; empid=250"};
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered(returns);
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
           planner.addRule(CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE);
@@ -2218,11 +2207,11 @@ public class JdbcTest {
         "deptno=20; commission=500; deptno=20; commission=null",
         "deptno=20; commission=500; deptno=30; commission=500"};
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered(returns);
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
           planner.addRule(CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE);
@@ -2234,8 +2223,7 @@ public class JdbcTest {
   /** Four-way join. Used to take 80 seconds. */
   @Disabled
   @Test void testJoinFiveWay() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"store\".\"store_country\" as \"c0\",\n"
             + " \"time_by_day\".\"the_year\" as \"c1\",\n"
             + " \"product_class\".\"product_family\" as \"c2\",\n"
@@ -2254,7 +2242,7 @@ public class JdbcTest {
             + "group by \"store\".\"store_country\",\n"
             + " \"time_by_day\".\"the_year\",\n"
             + " \"product_class\".\"product_family\"")
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableAggregateRel(group=[{0, 1, 2}], m0=[COUNT($3)])\n"
             + "  EnumerableCalcRel(expr#0..61=[{inputs}], c0=[$t19], c1=[$t4], c2=[$t46], product_id=[$t34])\n"
             + "    EnumerableJoinRel(condition=[=($35, $0)], joinType=[inner])\n"
@@ -2309,7 +2297,7 @@ public class JdbcTest {
           .append(i).append(".\"deptno\" = d")
           .append(i - 1).append(".\"deptno\"");
     }
-    CalciteAssert.hr()
+    HR_POOLED
         .query(buf.toString())
         .returns("EXPR$0=3\n");
   }
@@ -2462,7 +2450,7 @@ public class JdbcTest {
 
   /** Tests the {@code CARDINALITY} function applied to an array column. */
   @Test void testArray2() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\", cardinality(\"employees\") as c\n"
             + "from \"hr\".\"depts\"")
         .returnsUnordered("deptno=10; C=2",
@@ -2540,7 +2528,7 @@ public class JdbcTest {
   }
 
   void checkMultisetQuery() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select multiset(\n"
             + "  select \"deptno\", \"empid\" from \"hr\".\"emps\") as a\n"
             + "from (values (1))")
@@ -2552,7 +2540,7 @@ public class JdbcTest {
   }
 
   void checkMultisetQueryWithSingleColumn() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select multiset(\n"
             + "  select \"deptno\" from \"hr\".\"emps\") as a\n"
             + "from (values (1))")
@@ -2569,7 +2557,7 @@ public class JdbcTest {
   }
 
   @Test void testLateral() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"emps\",\n"
             + " LATERAL (select * from \"hr\".\"depts\" where \"emps\".\"deptno\" = \"depts\".\"deptno\")")
         .returnsUnordered(
@@ -2619,7 +2607,7 @@ public class JdbcTest {
                 + "from \"hr\".\"emps\" e,\n"
                 + "  lateral (select \"name\" from \"hr\".\"depts\"\n"
                 + "    where e.\"deptno\" = \"depts\".\"deptno\") d")
-            .explainContains("EnumerableCorrelate")
+            .explainHookContains("EnumerableCorrelate")
             .returnsUnordered("empid=100; name=Sales",
                 "empid=110; name=Sales",
                 "empid=150; name=Sales");
@@ -2650,8 +2638,7 @@ public class JdbcTest {
   private CalciteAssert.AssertQuery withFoodMartQuery(int id)
       throws IOException {
     final FoodMartQuerySet set = FoodMartQuerySet.instance();
-    return CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    return FOODMART_CLONE_POOLED
         .query(set.queries.get(id).sql);
   }
 
@@ -2668,8 +2655,7 @@ public class JdbcTest {
   @Disabled
   @Test void testNoCalcBetweenJoins() throws IOException {
     final FoodMartQuerySet set = FoodMartQuerySet.instance();
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(set.queries.get(16).sql)
         .explainContains(""
             + "EnumerableSortRel(sort0=[$0], sort1=[$1], sort2=[$2], sort3=[$4], sort4=[$10], sort5=[$11], sort6=[$12], sort7=[$13], sort8=[$22], sort9=[$23], sort10=[$24], sort11=[$25], sort12=[$26], sort13=[$27], dir0=[Ascending-nulls-last], dir1=[Ascending-nulls-last], dir2=[Ascending-nulls-last], dir3=[Ascending-nulls-last], dir4=[Ascending-nulls-last], dir5=[Ascending-nulls-last], dir6=[Ascending-nulls-last], dir7=[Ascending-nulls-last], dir8=[Ascending-nulls-last], dir9=[Ascending-nulls-last], dir10=[Ascending-nulls-last], dir11=[Ascending-nulls-last], dir12=[Ascending-nulls-last], dir13=[Ascending-nulls-last])\n"
@@ -2694,8 +2680,7 @@ public class JdbcTest {
    * possible. */
   @Disabled
   @Test void testExplainJoin() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(FOODMART_QUERIES.get(48).left)
         .explainContains(""
             + "EnumerableAggregateRel(group=[{}], m0=[COUNT($0)])\n"
@@ -2716,7 +2701,7 @@ public class JdbcTest {
   @Disabled
   @Test void testExplainJoin2() throws IOException {
     withFoodMartQuery(2482)
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableSortRel(sort0=[$0], sort1=[$1], dir0=[Ascending-nulls-last], dir1=[Ascending-nulls-last])\n"
             + "  EnumerableAggregateRel(group=[{0, 1}])\n"
             + "    EnumerableCalcRel(expr#0..5=[{inputs}], c0=[$t4], c1=[$t1])\n"
@@ -2736,7 +2721,7 @@ public class JdbcTest {
   @Disabled // OOME on Travis; works on most other machines
   @Test void testExplainJoin3() throws IOException {
     withFoodMartQuery(8)
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableSortRel(sort0=[$0], sort1=[$1], sort2=[$2], sort3=[$4], dir0=[Ascending-nulls-last], dir1=[Ascending-nulls-last], dir2=[Ascending-nulls-last], dir3=[Ascending-nulls-last])\n"
             + "  EnumerableCalcRel(expr#0..8=[{inputs}], expr#9=['%Jeanne%'], expr#10=[LIKE($t4, $t9)], proj#0..4=[{exprs}], c5=[$t4], c6=[$t5], c7=[$t6], c8=[$t7], c9=[$t8], $condition=[$t10])\n"
             + "    EnumerableAggregateRel(group=[{0, 1, 2, 3, 4, 5, 6, 7, 8}])\n"
@@ -2764,7 +2749,7 @@ public class JdbcTest {
         .pooled()
         .query(query.sql)
         .enableMaterializations(true)
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableCalc(expr#0..8=[{inputs}], c0=[$t3], c1=[$t2], c2=[$t1], c3=[$t0], c4=[$t8], c5=[$t8], c6=[$t6], c7=[$t4], c8=[$t7], c9=[$t5])\n"
             + "  EnumerableSort(sort0=[$3], sort1=[$2], sort2=[$1], sort3=[$8], dir0=[ASC-nulls-last], dir1=[ASC-nulls-last], dir2=[ASC-nulls-last], dir3=[ASC-nulls-last])\n"
             + "    EnumerableAggregate(group=[{0, 1, 2, 3, 4, 5, 6, 7, 8}])\n"
@@ -2779,7 +2764,7 @@ public class JdbcTest {
   @Disabled
   @Test void testExplainJoin4() throws IOException {
     withFoodMartQuery(5217)
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableAggregateRel(group=[{0, 1, 2, 3}], m0=[COUNT($4)])\n"
             + "  EnumerableCalcRel(expr#0..69=[{inputs}], c0=[$t4], c1=[$t27], c2=[$t61], c3=[$t66], $f11=[$t11])\n"
             + "    EnumerableJoinRel(condition=[=($68, $69)], joinType=[inner])\n"
@@ -2806,8 +2791,7 @@ public class JdbcTest {
    * {@link #testExplainJoin()}. */
   @Disabled
   @Test void testExplainJoinOrderingWithOr() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(FOODMART_QUERIES.get(47).left)
         .explainContains("xxx");
   }
@@ -2849,7 +2833,7 @@ public class JdbcTest {
         + "              }\n"
         + "              return case_when_value == null ? null : org.apache.calcite"
         + ".runtime.SqlFunctions.upper(case_when_value);";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .planContains(plan)
         .returns("T=null\n"
@@ -2873,7 +2857,7 @@ public class JdbcTest {
         + "              }\n"
         + "              return case_when_value == null ? null : org.apache.calcite"
         + ".runtime.SqlFunctions.upper(case_when_value);";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .planContains(plan)
         .returns("T=null\n"
@@ -2904,7 +2888,7 @@ public class JdbcTest {
         + " ? null"
         + " : org.apache.calcite.runtime.SqlFunctions.substring(input_value, "
         + "binary_call_value0.intValue());\n";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .planContains(plan);
   }
@@ -2964,7 +2948,7 @@ public class JdbcTest {
         + " ? null"
         + " : org.apache.calcite.runtime.SqlFunctions.substring(trim_value, "
         + "binary_call_value3.intValue());\n";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .planContains(plan)
         .returns("T=ill\n"
@@ -2979,13 +2963,13 @@ public class JdbcTest {
         + "join\n"
         + "\"hr\".\"emps\" as \"t2\"\n"
         + "on \"t1\".\"commission\" is not distinct from \"t2\".\"commission\"";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
           planner.removeRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
           planner.addRule(CoreRules.JOIN_CONDITION_EXPAND_IS_NOT_DISTINCT_FROM);
         })
-        .explainContains("HashJoin")
+        .explainHookContains("HashJoin")
         .returnsUnordered("commission=1000",
             "commission=250",
             "commission=500",
@@ -3046,7 +3030,7 @@ public class JdbcTest {
         + " ? null"
         + " : org.apache.calcite.runtime.SqlFunctions.substring(trim_value, "
         + "binary_call_value3.intValue());";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .planContains(plan)
         .returns("T=ll\n"
@@ -3234,7 +3218,7 @@ public class JdbcTest {
     default:
       throw new AssertionError();
     }
-    CalciteAssert.hr()
+    HR_POOLED
         .query(
             "select \"deptno\", \"deptno\" from \"hr\".\"depts\" union select \"deptno\", \"empid\" from \"hr\".\"emps\"")
         .explainMatches(extra, CalciteAssert.checkResultContains(expected))
@@ -3312,7 +3296,7 @@ public class JdbcTest {
             + " \"depts\".\"deptno\", \"depts\".\"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + " join \"hr\".\"depts\" using (\"deptno\")")
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableCalc(expr#0..3=[{inputs}], empid=[$t0], deptno=[$t2], name=[$t3])\n"
             + "  EnumerableMergeJoin(condition=[=($1, $2)], joinType=[inner])\n"
             + "    EnumerableSort(sort0=[$1], dir0=[ASC])\n"
@@ -3328,7 +3312,7 @@ public class JdbcTest {
 
   /** Tests a cartesian product aka cross join. */
   @Test void testCartesianJoin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query(
             "select * from \"hr\".\"emps\", \"hr\".\"depts\" where \"emps\".\"empid\" < 140 and \"depts\".\"deptno\" > 20")
         .returnsUnordered(
@@ -3342,10 +3326,9 @@ public class JdbcTest {
     final String s =
         "select count(distinct \"sales_fact_1997\".\"unit_sales\") as \"m0\"\n"
             + "from \"sales_fact_1997\" as \"sales_fact_1997\"";
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(s)
-        .explainContains("EnumerableAggregate(group=[{}], m0=[COUNT($0)])\n"
+        .explainHookContains("EnumerableAggregate(group=[{}], m0=[COUNT($0)])\n"
             + "  EnumerableAggregate(group=[{7}])\n"
             + "    EnumerableTableScan(table=[[foodmart2, sales_fact_1997]])")
         .returns("m0=6\n");
@@ -3356,10 +3339,9 @@ public class JdbcTest {
         + " count(distinct \"sales_fact_1997\".\"customer_id\") as \"m0\"\n"
         + "from \"sales_fact_1997\" as \"sales_fact_1997\"\n"
         + "group by \"unit_sales\"";
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(s)
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableCalc(expr#0..1=[{inputs}], expr#2=[CAST($t0):INTEGER NOT NULL], u=[$t2], m0=[$t1])\n"
             + "  EnumerableAggregate(group=[{1}], m0=[COUNT($0)])\n"
             + "    EnumerableAggregate(group=[{2, 7}])\n"
@@ -3381,11 +3363,10 @@ public class JdbcTest {
         + "where \"sales_fact_1997\".\"time_id\" = \"time_by_day\".\"time_id\"\n"
         + "and \"time_by_day\".\"the_year\" = 1997\n"
         + "group by \"time_by_day\".\"the_year\"";
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(s)
         .enable(CalciteAssert.DB != CalciteAssert.DatabaseInstance.ORACLE)
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableAggregate(group=[{0}], m0=[COUNT($1)])\n"
             + "  EnumerableCalc(expr#0=[{inputs}], expr#1=[1997:SMALLINT], expr#2=[CAST($t1):SMALLINT], c0=[$t2], unit_sales=[$t0])\n"
             + "    EnumerableAggregate(group=[{1}])\n"
@@ -3406,8 +3387,7 @@ public class JdbcTest {
         + "where \"sales_fact_1997\".\"time_id\" = \"time_by_day\".\"time_id\"\n"
         + "and \"time_by_day\".\"the_year\" = 1997\n"
         + "group by \"time_by_day\".\"the_year\"";
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(s)
         .returns("c0=1997; m0=85452\n");
   }
@@ -3461,8 +3441,7 @@ public class JdbcTest {
     final Program program =
         Programs.hep(ImmutableList.copyOf(rules), true,
             DefaultRelMetadataProvider.INSTANCE);
-    return CalciteAssert.that()
-        .with(CalciteAssert.Config.SCOTT)
+    return SCOTT_POOLED
         .query(sql)
         .withHook(Hook.PROGRAM,
             Hook.propertyJ(Programs.sequence(program, Programs.standard())));
@@ -3644,8 +3623,7 @@ public class JdbcTest {
         + "where \"time_by_day\".\"the_year\" = 1997\n"
         + "group by \"time_by_day\".\"the_month\"\n"
         + "order by \"time_by_day\".\"the_month\"";
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query(s)
         .returns("the_month=April; c=30; c2=10\n"
             + "the_month=August; c=31; c2=11\n"
@@ -3663,7 +3641,7 @@ public class JdbcTest {
 
   /** Tests a simple IN query implemented as a semi-join. */
   @Test void testSimpleIn() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"depts\" where \"deptno\" in (\n"
             + "  select \"deptno\" from \"hr\".\"emps\"\n"
             + "  where \"empid\" < 150)")
@@ -3675,11 +3653,11 @@ public class JdbcTest {
             + "    LogicalTableScan(table=[[hr, emps]])\n"
             + "})])\n"
             + "    LogicalTableScan(table=[[hr, depts]])\n")
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableHashJoin(condition=[=($0, $5)], joinType=[semi])\n"
             + "  EnumerableTableScan(table=[[hr, depts]])\n"
             + "  EnumerableCalc(expr#0..4=[{inputs}], expr#5=[CAST($t0):INTEGER NOT NULL], expr#6=[150], expr#7=[<($t5, $t6)], proj#0..4=[{exprs}], $condition=[$t7])\n"
-            + "    EnumerableTableScan(table=[[hr, emps]])\n\n")
+            + "    EnumerableTableScan(table=[[hr, emps]])\n")
         .returnsUnordered(
             "deptno=10; name=Sales; employees=[{100, 10, Bill, 10000.0, 1000}, {150, 10, Sebastian, 7000.0, null}]; location={-122, 38}");
   }
@@ -3692,7 +3670,7 @@ public class JdbcTest {
   void testJoinWithTrimmingConfigs(boolean enableTrimmingByConfig,
       boolean enableTrimmingByProgram,
       String expectedLogicalPlan) {
-    CalciteAssert.hr().query("select \"d\".\"name\" from \"hr\".\"depts\" as \"d\" \n"
+    HR_POOLED.query("select \"d\".\"name\" from \"hr\".\"depts\" as \"d\" \n"
                 + "  join \"hr\".\"emps\" as \"e\" on \"d\".\"deptno\" = \"e\".\"deptno\" \n")
         .withHook(Hook.SQL2REL_CONVERTER_CONFIG_BUILDER,
             (Consumer<Holder<Config>>) configHolder ->
@@ -3710,8 +3688,7 @@ public class JdbcTest {
    * to a semi-join against a VALUES relation. */
   @Disabled
   @Test void testIn() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"time_by_day\".\"the_year\" as \"c0\",\n"
             + " \"product_class\".\"product_family\" as \"c1\",\n"
             + " \"customer\".\"country\" as \"c2\",\n"
@@ -3745,8 +3722,7 @@ public class JdbcTest {
     if (!Bug.TODO_FIXED) {
       return;
     }
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select\n"
             + "   \"product_class\".\"product_family\" as \"c0\",\n"
             + "   \"product_class\".\"product_department\" as \"c1\",\n"
@@ -3793,8 +3769,7 @@ public class JdbcTest {
    * @see org.apache.calcite.avatica.AvaticaDatabaseMetaData#nullsAreSortedAtEnd()
    */
   @Test void testOrderBy() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"store_id\", \"grocery_sqft\" from \"store\"\n"
             + "where \"store_id\" < 3 order by 2")
         .returns("store_id=1; grocery_sqft=17475\n"
@@ -3806,8 +3781,7 @@ public class JdbcTest {
    * ORDER BY agg(col) on a query where an alias shadows col produces an invalid
    * plan containing an aggregate call in a Project. */
   @Test void testOrderByAggregateAliasShadowingRejected() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("SELECT max(sal) AS sal, deptno, job "
             + "FROM emp GROUP BY deptno, job ORDER BY max(sal)")
         .throws_("Aggregate expressions cannot be nested: 'SAL' is a "
@@ -3832,15 +3806,13 @@ public class JdbcTest {
   @ParameterizedTest
   @MethodSource("orderByAliasQueries")
   void testOrderByAliasExecutesValidatedExpressions(String query, String expected) {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query(query)
         .returns(expected);
   }
 
   @Test void testOrderByAliasExecutesBoundParameter() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("select sal + ? as x from emp order by x + 1")
         .consumesPreparedStatement(p -> p.setInt(1, 1))
         .returns2("X=801\nX=951\nX=1101\nX=1251\nX=1251\nX=1301\nX=1501\n"
@@ -3865,8 +3837,7 @@ public class JdbcTest {
 
   /** Tests ORDER BY ... DESC. Nulls come first (they come last for ASC). */
   @Test void testOrderByDesc() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"store_id\", \"grocery_sqft\" from \"store\"\n"
             + "where \"store_id\" < 3 order by 2 desc")
         .returns("store_id=0; grocery_sqft=null\n"
@@ -3876,7 +3847,7 @@ public class JdbcTest {
 
   /** Tests sorting by an expression not in the select clause. */
   @Test void testOrderByExpr() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\", \"empid\" from \"hr\".\"emps\"\n"
             + "order by - \"empid\"")
         .returns("name=Eric; empid=200\n"
@@ -3889,10 +3860,10 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-176">[CALCITE-176]
    * ORDER BY expression doesn't work with SELECT *</a>. */
   @Test void testOrderStarByExpr() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"emps\"\n"
             + "order by - \"empid\"")
-        .explainContains("EnumerableSort(sort0=[$5], dir0=[ASC])\n"
+        .explainHookContains("EnumerableSort(sort0=[$5], dir0=[ASC])\n"
             + "  EnumerableCalc(expr#0..4=[{inputs}], expr#5=[-($t0)], proj#0..5=[{exprs}])\n"
             + "    EnumerableTableScan(table=[[hr, emps]])")
         .returns(""
@@ -3903,7 +3874,7 @@ public class JdbcTest {
   }
 
   @Test void testOrderUnionStarByExpr() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"emps\" where \"empid\" < 150\n"
             + "union all\n"
             + "select * from \"hr\".\"emps\" where \"empid\" > 150\n"
@@ -3916,8 +3887,7 @@ public class JdbcTest {
 
   /** Tests sorting by a CAST expression not in the select clause. */
   @Test void testOrderByCast() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"customer_id\", \"postal_code\" from \"customer\"\n"
             + "where \"customer_id\" < 5\n"
             + "order by cast(substring(\"postal_code\" from 3) as integer) desc")
@@ -4037,8 +4007,7 @@ public class JdbcTest {
 
   /** Tests ORDER BY ... FETCH. */
   @Test void testOrderByFetch() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"store_id\", \"grocery_sqft\" from \"store\"\n"
             + "where \"store_id\" < 10\n"
             + "order by 1 fetch first 5 rows only")
@@ -4089,7 +4058,7 @@ public class JdbcTest {
       with
           .query("select * from (values (1), (2), (3), (4)) as t(x)\n"
               + "fetch next (rand_integer(1) + 2) rows only")
-          .explainContains("BindableSort(fetch=[+(RAND_INTEGER(1), 2)])")
+          .explainHookContains("BindableSort(fetch=[+(RAND_INTEGER(1), 2)])")
           .returns("X=1\n"
               + "X=2\n");
       with.query("select * from (values (1), (2), (3), (4)) as t(x)\n"
@@ -4097,7 +4066,7 @@ public class JdbcTest {
           .returns("X=1\nX=2\nX=3\nX=4\n");
       with.query("select * from (values (1), (2), (3), (4)) as t(x)\n"
           + "order by x fetch next ? rows only")
-          .explainContains("BindableSort(sort0=[$0], dir0=[ASC], fetch=[?0])")
+          .explainHookContains("BindableSort(sort0=[$0], dir0=[ASC], fetch=[?0])")
           .consumesPreparedStatement(p ->
               p.setBigDecimal(1, new BigDecimal("1.5")))
           .returns("X=1\n"
@@ -4113,7 +4082,7 @@ public class JdbcTest {
       CalciteAssert.that()
           .query("select * from (values (1), (2), (3), (4)) as t(x)\n"
               + "offset rand_integer(1) + 2 rows")
-          .explainContains("BindableSort(offset=[+(RAND_INTEGER(1), 2)])")
+          .explainHookContains("BindableSort(offset=[+(RAND_INTEGER(1), 2)])")
           .returns("X=3\n"
               + "X=4\n");
     }
@@ -4354,8 +4323,7 @@ public class JdbcTest {
 
   /** Tests ORDER BY ... OFFSET ... FETCH. */
   @Test void testOrderByOffsetFetch() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"store_id\", \"grocery_sqft\" from \"store\"\n"
             + "where \"store_id\" < 10\n"
             + "order by 1 offset 2 rows fetch next 5 rows only")
@@ -4368,7 +4336,7 @@ public class JdbcTest {
 
   /** Tests FETCH with no ORDER BY. */
   @Test void testFetch() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\" from \"hr\".\"emps\"\n"
             + "fetch first 2 rows only")
         .returns("empid=100\n"
@@ -4376,7 +4344,7 @@ public class JdbcTest {
   }
 
   @Test void testFetchStar() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"emps\"\n"
             + "fetch first 2 rows only")
         .returns(""
@@ -4387,7 +4355,7 @@ public class JdbcTest {
   /** "SELECT ... LIMIT 0" is executed differently. A planner rule converts the
    * whole query to an empty rel. */
   @Test void testLimitZero() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"emps\"\n"
             + "limit 0")
         .returns("")
@@ -4397,7 +4365,7 @@ public class JdbcTest {
 
   /** Alternative formulation for {@link #testFetchStar()}. */
   @Test void testLimitStar() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from \"hr\".\"emps\"\n"
             + "limit 2")
         .returns(""
@@ -4410,8 +4378,7 @@ public class JdbcTest {
    * LIMIT against a table in a clone schema causes
    * UnsupportedOperationException</a>. */
   @Test void testLimitOnQueryableTable() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select * from \"days\"\n"
             + "limit 2")
         .returns("day=1; week_day=Sunday\n"
@@ -4422,8 +4389,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-70">[CALCITE-70]
    * Joins seem to be very expensive in memory</a>. */
   @Test void testSelfJoinCount() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query(
             "select count(*) as c from \"foodmart\".\"store\" as p1 join \"foodmart\".\"store\" as p2 using (\"store_id\")")
         .returns("C=25\n")
@@ -4438,7 +4404,7 @@ public class JdbcTest {
 
   /** Tests composite GROUP BY where one of the columns has NULL values. */
   @Test void testGroupByNull() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\", \"commission\", sum(\"salary\") s\n"
             + "from \"hr\".\"emps\"\n"
             + "group by \"deptno\", \"commission\"")
@@ -4450,7 +4416,7 @@ public class JdbcTest {
   }
 
   @Test void testGroupingSets() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\", count(*) as c, sum(\"salary\") as s\n"
             + "from \"hr\".\"emps\"\n"
             + "group by grouping sets((\"deptno\"), ())")
@@ -4461,7 +4427,7 @@ public class JdbcTest {
   }
 
   @Test void testRollup() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\", count(*) as c, sum(\"salary\") as s\n"
             + "from \"hr\".\"emps\"\n"
             + "group by rollup(\"deptno\")")
@@ -4472,7 +4438,7 @@ public class JdbcTest {
   }
 
   @Test void testCaseWhenOnNullableField() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select case when \"commission\" is not null "
             + "then \"commission\" else 100 end\n"
             + "from \"hr\".\"emps\"\n")
@@ -4502,7 +4468,7 @@ public class JdbcTest {
   }
 
   @Test void testSelectDistinct() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select distinct \"deptno\"\n"
             + "from \"hr\".\"emps\"\n")
         .returnsUnordered(
@@ -4515,7 +4481,7 @@ public class JdbcTest {
    * "SELECT DISTINCT *" on reflective schema gives ClassCastException at
    * runtime</a>. */
   @Test void testSelectDistinctStar() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select distinct *\n"
             + "from \"hr\".\"emps\"\n")
         .returnsCount(4)
@@ -4525,7 +4491,7 @@ public class JdbcTest {
   /** Select distinct on composite key, one column of which is boolean to
    * boot. */
   @Test void testSelectDistinctComposite() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select distinct \"empid\" > 140 as c, \"deptno\"\n"
             + "from \"hr\".\"emps\"\n")
         .returnsUnordered(
@@ -4537,7 +4503,7 @@ public class JdbcTest {
 
   /** Same result (and plan) as {@link #testSelectDistinct}. */
   @Test void testGroupByNoAggregates() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\"\n"
             + "from \"hr\".\"emps\"\n"
             + "group by \"deptno\"")
@@ -4548,7 +4514,7 @@ public class JdbcTest {
 
   /** Same result (and plan) as {@link #testSelectDistinct}. */
   @Test void testGroupByNoAggregatesAllColumns() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\"\n"
             + "from \"hr\".\"emps\"\n"
             + "group by \"deptno\", \"empid\", \"name\", \"salary\", \"commission\"")
@@ -4558,7 +4524,7 @@ public class JdbcTest {
 
   /** Same result (and plan) as {@link #testSelectDistinct}. */
   @Test void testGroupByMax1IsNull() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from (\n"
             + "select max(1) max_id\n"
             + "from \"hr\".\"emps\" where 1=2\n"
@@ -4569,7 +4535,7 @@ public class JdbcTest {
 
   /** Same result (and plan) as {@link #testSelectDistinct}. */
   @Test void testGroupBy1Max1() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select * from (\n"
             + "select max(u) max_id\n"
             + "from (select \"empid\"+\"deptno\" u, 1 cnst\n"
@@ -4589,8 +4555,7 @@ public class JdbcTest {
 
   /** Minimal case of {@link #testHavingNot()}. */
   @Test void testHavingNot2() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select 1\n"
             + "from \"store\"\n"
             + "group by \"store\".\"store_street_address\"\n"
@@ -4601,8 +4566,7 @@ public class JdbcTest {
   /** ORDER BY on a sort-key does not require a sort. */
   @Test void testOrderOnSortedTable() {
     // The ArrayTable "store" is sorted by "store_id".
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"day\"\n"
             + "from \"days\"\n"
             + "order by \"day\"")
@@ -4618,8 +4582,7 @@ public class JdbcTest {
   /** ORDER BY on a sort-key does not require a sort. */
   @Test void testOrderSorted() {
     // The ArrayTable "store" is sorted by "store_id".
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"store_id\"\n"
             + "from \"store\"\n"
             + "order by \"store_id\" limit 3")
@@ -4629,8 +4592,7 @@ public class JdbcTest {
   }
 
   @Test void testWhereNot() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select 1\n"
             + "from \"store\"\n"
             + "where NOT (\"store\".\"grocery_sqft\" < 22000)\n"
@@ -4641,7 +4603,7 @@ public class JdbcTest {
   /** Query that reads no columns from either underlying table. */
   @Test void testCountStar() {
     try (TryThreadLocal.Memo ignored = Prepare.THREAD_TRIM.push(true)) {
-      CalciteAssert.hr()
+      HR_POOLED
           .query("select count(*) c from \"hr\".\"emps\", \"hr\".\"depts\"")
           .convertContains("LogicalAggregate(group=[{}], C=[COUNT()])\n"
               + "  LogicalJoin(condition=[true], joinType=[inner])\n"
@@ -4654,7 +4616,7 @@ public class JdbcTest {
 
   /** Same result (and plan) as {@link #testSelectDistinct}. */
   @Test void testCountUnionAll() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select count(*) c from (\n"
             + "select * from \"hr\".\"emps\" where 1=2\n"
             + "union all\n"
@@ -4665,7 +4627,7 @@ public class JdbcTest {
   }
 
   @Test void testUnionAll() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\", \"name\" from \"hr\".\"emps\" where \"deptno\"=10\n"
             + "union all\n"
             + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"empid\">=150")
@@ -4683,7 +4645,7 @@ public class JdbcTest {
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"deptno\"=10\n"
         + "union\n"
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"empid\">=150";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .explainContains(""
             + "PLAN=EnumerableUnion(all=[false])")
@@ -4698,7 +4660,7 @@ public class JdbcTest {
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"deptno\"=10\n"
         + "intersect\n"
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"empid\">=150";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner ->
             planner.removeRule(CoreRules.INTERSECT_TO_DISTINCT))
@@ -4716,7 +4678,7 @@ public class JdbcTest {
             + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"deptno\"=10\n"
             + "intersect\n"
             + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"empid\">=150";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>)
             p -> {
@@ -4727,7 +4689,7 @@ public class JdbcTest {
               p.addRule(CoreRules.FILTER_SUB_QUERY_TO_CORRELATE);
               p.addRule(CoreRules.FILTER_TO_CALC);
             })
-        .explainContains("")
+        .explainHookContains("")
         .returnsUnordered("empid=150; name=Sebastian");
   }
 
@@ -4740,9 +4702,9 @@ public class JdbcTest {
         + "join\n"
         + "\"hr\".\"emps\" as \"t2\"\n"
         + "on \"t1\".\"commission\" is not distinct from \"t2\".\"commission\"";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
-        .explainContains("HashJoin(condition=[IS NOT DISTINCT FROM($0, $1)]")
+        .explainHookContains("HashJoin(condition=[IS NOT DISTINCT FROM($0, $1)]")
         .returnsUnordered("commission=1000",
             "commission=250",
             "commission=500",
@@ -4756,7 +4718,7 @@ public class JdbcTest {
         + "select \"commission\" from \"hr\".\"emps\"\n"
         + "intersect\n"
         + "select \"commission\" from \"hr\".\"emps\" where \"empid\">=150";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>)
             planner -> {
@@ -4764,7 +4726,7 @@ public class JdbcTest {
               planner.removeRule(EnumerableRules.ENUMERABLE_INTERSECT_RULE);
               planner.addRule(CoreRules.INTERSECT_TO_SEMI_JOIN);
             })
-        .explainContains("")
+        .explainHookContains("")
         .returnsUnordered("commission=500",
             "commission=null");
   }
@@ -4781,11 +4743,11 @@ public class JdbcTest {
         "commission=1000",
         "commission=250"};
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .returnsUnordered(returns);
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>)
             p -> {
@@ -4793,7 +4755,7 @@ public class JdbcTest {
               p.removeRule(ENUMERABLE_MINUS_RULE);
               p.addRule(CoreRules.MINUS_TO_ANTI_JOIN);
             })
-        .explainContains("joinType=[anti]")
+        .explainHookContains("joinType=[anti]")
         .returnsUnordered(returns);
   }
 
@@ -4802,7 +4764,7 @@ public class JdbcTest {
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"deptno\"=10\n"
         + "except\n"
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"empid\">=150";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .explainContains(""
             + "PLAN=EnumerableMinus(all=[false])")
@@ -4815,7 +4777,7 @@ public class JdbcTest {
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"deptno\"=10\n"
         + "except\n"
         + "select \"empid\", \"name\" from \"hr\".\"emps\" where \"empid\">=150";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner ->
             planner.removeRule(ENUMERABLE_MINUS_RULE))
@@ -4849,7 +4811,7 @@ public class JdbcTest {
         + "except\n"
         + "select \"empid\", \"name\"\n"
         + "from \"hr\".\"emps\"";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner ->
             planner.removeRule(ENUMERABLE_MINUS_RULE))
@@ -4876,7 +4838,7 @@ public class JdbcTest {
 
   /** Tests that SUM and AVG over empty set return null. COUNT returns 0. */
   @Test void testAggregateEmpty() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select\n"
             + " count(*) as cs,\n"
             + " count(\"deptno\") as c,\n"
@@ -4894,7 +4856,7 @@ public class JdbcTest {
 
   /** Tests that count(deptno) is reduced to count(). */
   @Test void testReduceCountNotNullable() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select\n"
             + " count(\"deptno\") as cs,\n"
             + " count(*) as cs2\n"
@@ -4911,11 +4873,11 @@ public class JdbcTest {
   /** Tests that {@code count(deptno, commission, commission + 1)} is reduced to
    * {@code count(commission, commission + 1)}, because deptno is NOT NULL. */
   @Test void testReduceCompositeCountNotNullable() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select\n"
             + " count(\"deptno\", \"commission\", \"commission\" + 1) as cs\n"
             + "from \"hr\".\"emps\"")
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableAggregate(group=[{}], CS=[COUNT($0, $1)])\n"
             + "  EnumerableCalc(expr#0..4=[{inputs}], expr#5=[1], expr#6=[+($t4, $t5)], commission=[$t4], $f2=[$t6])\n"
             + "    EnumerableTableScan(table=[[hr, emps]])")
@@ -4924,8 +4886,7 @@ public class JdbcTest {
 
   /** Tests sorting by a column that is already sorted. */
   @Test void testOrderByOnSortedTable() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select * from \"time_by_day\"\n"
             + "order by \"time_id\"")
         .explainContains(
@@ -4957,8 +4918,7 @@ public class JdbcTest {
     default:
       throw new AssertionError("unknown " + format);
     }
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.FOODMART_CLONE)
+    FOODMART_CLONE_POOLED
         .query("select \"time_id\", \"the_date\" from \"time_by_day\"\n"
             + "where \"time_id\" < 370\n"
             + "order by \"time_id\"")
@@ -4969,7 +4929,7 @@ public class JdbcTest {
   }
 
   @Test void testWithInsideWhereExists() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\" from \"hr\".\"emps\"\n"
             + "where exists (\n"
             + "  with dept2 as (select * from \"hr\".\"depts\" where \"depts\".\"deptno\" >= \"emps\".\"deptno\")\n"
@@ -4980,7 +4940,7 @@ public class JdbcTest {
   }
 
   @Test void testWithOrderBy() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("with emp2 as (select * from \"hr\".\"emps\")\n"
             + "select * from emp2\n"
             + "order by \"deptno\" desc, \"empid\" desc")
@@ -4993,7 +4953,7 @@ public class JdbcTest {
 
   /** Tests windowed aggregation. */
   @Test void testWinAgg() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select"
             + " \"deptno\",\n"
             + " \"empid\",\n"
@@ -5005,7 +4965,7 @@ public class JdbcTest {
             + "window w as (partition by \"deptno\" order by \"empid\" rows 1 preceding)")
         .typeIs(
             "[deptno INTEGER NOT NULL, empid INTEGER NOT NULL, S REAL, FIVE INTEGER NOT NULL, M REAL, C BIGINT NOT NULL]")
-        .explainContains(""
+        .explainHookContains(""
             + "EnumerableCalc(expr#0..7=[{inputs}], expr#8=[0:BIGINT], expr#9=[>($t4, $t8)], expr#10=[null:JavaType(class java.lang.Float)], expr#11=[CASE($t9, $t5, $t10)], expr#12=[5], deptno=[$t1], empid=[$t0], S=[$t11], FIVE=[$t12], M=[$t6], C=[$t7])\n"
             + "  EnumerableWindow(window#0=[window(partition {1} order by [0] rows between 1 PRECEDING and CURRENT ROW aggs [COUNT($3), $SUM0($3), MIN($2), COUNT()])], constants=[[1]])\n"
             + "    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[+($t3, $t0)], proj#0..1=[{exprs}], salary=[$t3], $3=[$t5])\n"
@@ -5053,7 +5013,7 @@ public class JdbcTest {
    * One window straddles the current row.
    * Some windows have no PARTITION BY clause. */
   @Test void testWinAgg2() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select"
             + " \"deptno\",\n"
             + " \"empid\",\n"
@@ -5092,7 +5052,7 @@ public class JdbcTest {
     if (CalciteSystemProperty.DEBUG.value()) {
       planLine = planLine.replace("a0s0w0", "MINa0s0w0");
     }
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select min(\"salary\"+1) over w as m\n"
             + "from \"hr\".\"emps\"\n"
             + "window w as (order by \"salary\"+1 rows 1 preceding)\n")
@@ -5117,7 +5077,7 @@ public class JdbcTest {
     if (CalciteSystemProperty.DEBUG.value()) {
       planLine = planLine.replace("a0s0w0", "MINa0s0w0");
     }
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select 1+min(\"salary\"+1) over w as m\n"
             + "from \"hr\".\"emps\"\n"
             + "window w as (order by \"salary\"+1 rows 1 preceding)\n")
@@ -5133,7 +5093,7 @@ public class JdbcTest {
 
   /** Tests for RANK and ORDER BY ... DESCENDING, NULLS FIRST, NULLS LAST. */
   @Test void testWinAggRank() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " \"empid\",\n"
             + " \"commission\",\n"
@@ -5153,7 +5113,7 @@ public class JdbcTest {
 
   /** Tests for RANK with same values. */
   @Test void testWinAggRankValues() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " rank() over (order by \"deptno\") as r\n"
             + "from \"hr\".\"emps\"")
@@ -5168,7 +5128,7 @@ public class JdbcTest {
 
   /** Tests for RANK with same values. */
   @Test void testWinAggRankValuesDesc() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " rank() over (order by \"deptno\" desc) as r\n"
             + "from \"hr\".\"emps\"")
@@ -5183,7 +5143,7 @@ public class JdbcTest {
 
   /** Tests for DENSE_RANK with same values. */
   @Test void testWinAggDenseRankValues() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " dense_rank() over (order by \"deptno\") as r\n"
             + "from \"hr\".\"emps\"")
@@ -5198,7 +5158,7 @@ public class JdbcTest {
 
   /** Tests for DENSE_RANK with same values. */
   @Test void testWinAggDenseRankValuesDesc() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " dense_rank() over (order by \"deptno\" desc) as r\n"
             + "from \"hr\".\"emps\"")
@@ -5213,7 +5173,7 @@ public class JdbcTest {
 
   /** Tests for DATE +- INTERVAL window frame. */
   @Test void testWinIntervalFrame() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " \"empid\",\n"
             + " \"hire_date\",\n"
@@ -5231,7 +5191,7 @@ public class JdbcTest {
   }
 
   @Test void testNestedWin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select\n"
             + " lag(a2, 1, 0) over (partition by \"deptno\" order by a1) as lagx\n"
             + "from\n"
@@ -5582,7 +5542,7 @@ public class JdbcTest {
 
   /** Tests for FIRST_VALUE. */
   @Test void testWinAggFirstValue() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " \"empid\",\n"
             + " \"commission\",\n"
@@ -5599,7 +5559,7 @@ public class JdbcTest {
 
   /** Tests for FIRST_VALUE desc. */
   @Test void testWinAggFirstValueDesc() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select  \"deptno\",\n"
             + " \"empid\",\n"
             + " \"commission\",\n"
@@ -5616,7 +5576,7 @@ public class JdbcTest {
 
   /** Tests for FIRST_VALUE empty window. */
   @Test void testWinAggFirstValueEmptyWindow() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\",\n"
             + " \"empid\",\n"
             + " \"commission\",\n"
@@ -5633,7 +5593,7 @@ public class JdbcTest {
 
   /** Tests for ROW_NUMBER. */
   @Test void testWinRowNumber() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"deptno\",\n"
             + " \"empid\",\n"
             + " \"commission\",\n"
@@ -5667,7 +5627,7 @@ public class JdbcTest {
 
   /** Tests UNBOUNDED PRECEDING clause. */
   @Test void testOverUnboundedPreceding() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\",\n"
             + "  \"commission\",\n"
             + "  count(\"empid\") over (partition by 42\n"
@@ -5779,7 +5739,7 @@ public class JdbcTest {
   /** Tests that field-trimming creates a project near the table scan. */
   @Test void testTrimFields() {
     try (TryThreadLocal.Memo ignored = Prepare.THREAD_TRIM.push(true)) {
-      CalciteAssert.hr()
+      HR_POOLED
           .query("select \"name\", count(\"commission\") + 1\n"
               + "from \"hr\".\"emps\"\n"
               + "group by \"deptno\", \"name\"")
@@ -5795,7 +5755,7 @@ public class JdbcTest {
   @Test void testTrimFieldsOver() {
     try (TryThreadLocal.Memo ignored = Prepare.THREAD_TRIM.push(true)) {
       // The correct plan has a project on a filter on a project on a scan.
-      CalciteAssert.hr()
+      HR_POOLED
           .query("select \"name\",\n"
               + "  count(\"commission\") over (partition by \"deptno\") + 1\n"
               + "from \"hr\".\"emps\"\n"
@@ -5810,7 +5770,7 @@ public class JdbcTest {
 
   /** Tests window aggregate whose argument is a constant. */
   @Test void testWinAggConstant() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select max(1) over (partition by \"deptno\"\n"
             + "  order by \"empid\") as m\n"
             + "from \"hr\".\"emps\"")
@@ -5907,13 +5867,13 @@ public class JdbcTest {
    * }
    */
   @Test void testGroupId() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("select deptno, group_id() + 1 as g, count(*) as c\n"
             + "from \"scott\".emp\n"
             + "group by grouping sets (deptno, deptno, deptno, (), ())\n"
             + "having group_id() > 0")
-        .explainContains("EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[+($t1, $t3)], "
+        .explainHookContains(""
+            + "EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[+($t1, $t3)], "
             + "expr#5=[0:BIGINT], expr#6=[>($t1, $t5)], DEPTNO=[$t0], G=[$t4], C=[$t2], $condition=[$t6])\n"
             + "  EnumerableUnion(all=[true])\n"
             + "    EnumerableCalc(expr#0..1=[{inputs}], expr#2=[0:BIGINT], DEPTNO=[$t0], $f1=[$t2], C=[$t1])\n"
@@ -6100,7 +6060,7 @@ public class JdbcTest {
     final String sql = "select deptno from emp where deptno not in (\n"
         + "select deptno from dept where deptno = -1)";
     withEmpDept(sql)
-//        .explainContains("EnumerableCalc(expr#0..2=[{inputs}], "
+//        .explainHookContains("EnumerableCalc(expr#0..2=[{inputs}], "
 //            + "expr#3=[IS NOT NULL($t2)], expr#4=[true], "
 //            + "expr#5=[IS NULL($t0)], expr#6=[null], expr#7=[false], "
 //            + "expr#8=[CASE($t3, $t4, $t5, $t6, $t7)], expr#9=[NOT($t8)], "
@@ -6166,7 +6126,7 @@ public class JdbcTest {
         + "  LogicalTableScan(table=[[hr, depts]])\n"
         + "})], variablesSet=[[$cor0]])\n"
         + "    LogicalTableScan(table=[[hr, emps]])\n";
-    CalciteAssert.hr().query(sql).convertContains(plan)
+    HR_POOLED.query(sql).convertContains(plan)
         .returnsUnordered(
             "empid=100; deptno=10; name=Bill; salary=10000.0; commission=1000",
             "empid=150; deptno=10; name=Sebastian; salary=7000.0; commission=null",
@@ -6174,7 +6134,7 @@ public class JdbcTest {
   }
 
   @Test void testNotExistsCorrelated() {
-    final String plan = "PLAN="
+    final String plan = ""
         + "EnumerableCalc(expr#0..5=[{inputs}], expr#6=[IS NULL($t5)], proj#0..4=[{exprs}], $condition=[$t6])\n"
         + "  EnumerableCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{1}])\n"
         + "    EnumerableTableScan(table=[[hr, emps]])\n"
@@ -6187,7 +6147,7 @@ public class JdbcTest {
     CalciteAssert.hr()
         .with(CalciteConnectionProperty.FORCE_DECORRELATE, false)
         .query(sql)
-        .explainContains(plan)
+        .explainHookContains(plan)
         .returnsUnordered(
             "empid=200; deptno=20; name=Eric; salary=8000.0; commission=500");
   }
@@ -6207,7 +6167,7 @@ public class JdbcTest {
         + "      EnumerableCalc(expr#0=[{inputs}], expr#1=[true], proj#0..1=[{exprs}])\n"
         + "        EnumerableAggregate(group=[{0}])\n"
         + "          EnumerableTableScan(table=[[hr, depts]])";
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .explainContains(explain)
         .returnsUnordered(
@@ -6221,7 +6181,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-313">[CALCITE-313]
    * Query decorrelation fails</a>. */
   @Test void testJoinInCorrelatedSubQuery() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select *\n"
             + "from \"hr\".\"depts\" as d\n"
             + "where \"deptno\" in (\n"
@@ -6240,7 +6200,7 @@ public class JdbcTest {
    * <p>Note that there should be an extra row "empid=200; deptno=20;
    * DNAME=null" but left join doesn't work. */
   @Test void testScalarSubQuery() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\", \"deptno\",\n"
             + " (select \"name\" from \"hr\".\"depts\"\n"
             + "  where \"deptno\" = e.\"deptno\") as dname\n"
@@ -6310,7 +6270,7 @@ public class JdbcTest {
   }
 
   @Test void testLeftJoin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"deptno\", d.\"deptno\"\n"
             + "from \"hr\".\"emps\" as e\n"
             + "  left join \"hr\".\"depts\" as d using (\"deptno\")")
@@ -6322,7 +6282,7 @@ public class JdbcTest {
   }
 
   @Test void testFullJoin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"deptno\", d.\"deptno\"\n"
             + "from \"hr\".\"emps\" as e\n"
             + "  full join \"hr\".\"depts\" as d using (\"deptno\")")
@@ -6336,7 +6296,7 @@ public class JdbcTest {
   }
 
   @Test void testRightJoin() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"deptno\", d.\"deptno\"\n"
             + "from \"hr\".\"emps\" as e\n"
             + "  right join \"hr\".\"depts\" as d using (\"deptno\")")
@@ -6352,7 +6312,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-2464">[CALCITE-2464]
    * Allow to set nullability for columns of structured types</a>. */
   @Test void testLeftJoinWhereStructIsNotNull() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"deptno\", d.\"deptno\"\n"
             + "from \"hr\".\"emps\" as e\n"
             + "  left join \"hr\".\"depts\" as d using (\"deptno\")"
@@ -6418,7 +6378,7 @@ public class JdbcTest {
   }
 
   @Test void testScalarSubQueryUncorrelated() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\", \"deptno\",\n"
             + " (select \"name\" from \"hr\".\"depts\"\n"
             + "  where \"deptno\" = 30) as dname\n"
@@ -6430,7 +6390,7 @@ public class JdbcTest {
   }
 
   @Test void testScalarSubQueryInCase() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"name\",\n"
             + " (CASE e.\"deptno\"\n"
             + "  WHEN (Select \"deptno\" from \"hr\".\"depts\" d\n"
@@ -6446,7 +6406,7 @@ public class JdbcTest {
   }
 
   @Test void testScalarSubQueryInCase2() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select e.\"name\",\n"
             + " (CASE WHEN e.\"deptno\" = (\n"
             + "    Select \"deptno\" from \"hr\".\"depts\" d\n"
@@ -6583,7 +6543,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedOffsetFetchWithBigDecimal() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset ? fetch next ? rows only")
@@ -6599,7 +6559,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedFetchWithFractionalBigDecimal() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset ? fetch next ? rows only")
@@ -6615,7 +6575,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedOffsetWithFractionalBigDecimal() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset ? fetch next ? rows only")
@@ -6631,11 +6591,11 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testFetchLiteralFractionalBigDecimal() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset 0 fetch next 1.5 rows only")
-        .explainContains("EnumerableLimit(offset=[0], fetch=[1.5:DECIMAL(2, 1)])")
+        .explainHookContains("EnumerableLimit(offset=[0], fetch=[1.5:DECIMAL(2, 1)])")
         .returnsUnordered("name=Bill", "name=Theodore");
   }
 
@@ -6643,11 +6603,11 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testOffsetLiteralFractionalBigDecimal() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset 1.5 fetch next 1 rows only")
-        .explainContains("EnumerableLimit(offset=[1.5:DECIMAL(2, 1)], fetch=[1])")
+        .explainHookContains("EnumerableLimit(offset=[1.5:DECIMAL(2, 1)], fetch=[1])")
         .returnsUnordered("name=Sebastian");
   }
 
@@ -6655,7 +6615,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedOffsetFetchWithIntegerParameters() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset ? fetch next ? rows only")
@@ -6671,7 +6631,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedOffsetFetchWithLongParameters() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset ? fetch next ? rows only")
@@ -6687,7 +6647,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedOffsetWithBigDecimalAboveIntegerMax() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset ? fetch next ? rows only")
@@ -6704,11 +6664,11 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testOffsetLiteralAboveIntegerMax() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "order by \"empid\" offset 2147483648 fetch next 1 rows only")
-        .explainContains("EnumerableLimit(offset=[2147483648:BIGINT], fetch=[1])")
+        .explainHookContains("EnumerableLimit(offset=[2147483648:BIGINT], fetch=[1])")
         .returnsUnordered();
   }
 
@@ -6716,7 +6676,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedOffsetFetchWithBigDecimalWithoutOrderBy() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "offset ? fetch next ? rows only")
@@ -6795,7 +6755,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testPreparedFetchWithBigDecimalAboveLongMaxWithoutOrderBy() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "offset ? fetch next ? rows only")
@@ -6816,11 +6776,11 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7624">[CALCITE-7624]
    * Support BigDecimal for FETCH and OFFSET in Enumerable</a>. */
   @Test void testFetchLiteralAboveLongMaxWithoutOrderBy() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"name\"\n"
             + "from \"hr\".\"emps\"\n"
             + "offset 0 fetch next 9223372036854775808 rows only")
-        .explainContains("EnumerableLimit(offset=[0], "
+        .explainHookContains("EnumerableLimit(offset=[0], "
             + "fetch=[9223372036854775808:DECIMAL(19, 0)])")
         .returnsUnordered(
             "name=Bill",
@@ -7058,7 +7018,7 @@ public class JdbcTest {
   @Disabled("[CALCITE-5229] JdbcTest#testDynamicParameterInLimitOffset"
       + " throws IllegalArgumentException")
   @Test void testDynamicParameterInLimitOffset() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("SELECT * FROM \"hr\".\"emps\" AS a "
             + "WHERE \"deptno\" = "
             + "(SELECT MAX(\"deptno\") "
@@ -7915,8 +7875,7 @@ public class JdbcTest {
   }
 
   @Test void testExplain() {
-    final CalciteAssert.AssertThat with =
-        CalciteAssert.that().with(CalciteAssert.Config.FOODMART_CLONE);
+    final CalciteAssert.AssertThat with = CalciteAssert.that().pooled();
     with.query("explain plan for values (1, 'ab')")
         .returns("PLAN=EnumerableValues(tuples=[[{ 1, 'ab' }]])\n\n");
     final String expectedXml = "PLAN=<RelNode type=\"EnumerableValues\">\n"
@@ -8045,7 +8004,8 @@ public class JdbcTest {
             assertFalse(resultSet.next());
 
             try {
-              Thread.sleep(1000);
+              final long sleepMs = 1050 - (System.currentTimeMillis() % 1000);
+              Thread.sleep(sleepMs);
             } catch (InterruptedException e) {
               throw TestUtil.rethrow(e);
             }
@@ -8279,8 +8239,7 @@ public class JdbcTest {
 
   /** Tests accessing a date as a string in a JDBC source whose type is DATE. */
   @Test void testGetDateAsString() {
-    CalciteAssert.that()
-      .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
       .query("select min(\"date\") mindate from \"foodmart\".\"currency\"")
       .returns2("MINDATE=1997-01-01\n");
   }
@@ -9045,8 +9004,7 @@ public class JdbcTest {
   /** Tests {@link SqlDialect}. */
   @Test void testDialect() {
     final String[] sqls = {null};
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select count(*) as c from \"foodmart\".\"employee\" as e1\n"
             + "  where \"first_name\" = 'abcde'\n"
             + "  and \"gender\" = 'F'")
@@ -9413,7 +9371,7 @@ public class JdbcTest {
    * Simplify EQUALS or NOT-EQUALS with other number comparison</a>.
    */
   @Test void testJavaTypeSimplifyEqWithOtherNumberComparison() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\", \"deptno\" from \"hr\".\"emps\"\n"
             + "where \"empid\" <> 5 and \"empid\"> 3 and \"empid\"< 10")
         .explainContains(""
@@ -9424,7 +9382,7 @@ public class JdbcTest {
   }
 
   @Test void testJavaTypeSimplifyEqWithOtherNumberComparison2() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\", \"deptno\" from \"hr\".\"emps\"\n"
             + "where \"empid\" = 5 and \"empid\"> 3 and \"empid\"< 10")
         .explainContains(""
@@ -9435,7 +9393,7 @@ public class JdbcTest {
   }
 
   @Test void testJavaTypeSimplifyEqWithOtherNumberComparison3() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select \"empid\", \"deptno\" from \"hr\".\"emps\"\n"
             + "where \"empid\" = 5 and \"empid\"> 6 and \"empid\"< 10")
         .explainContains(""
@@ -9660,11 +9618,11 @@ public class JdbcTest {
    * In Interpreter, min() incorrectly returns maximum double value</a>. */
   @Test void testMinAggWithDouble() {
     try (Hook.Closeable ignored = Hook.ENABLE_BINDABLE.addThread(Hook.propertyJ(true))) {
-      CalciteAssert.hr()
+      HR_POOLED
           .query(
               "select min(div) as _min from ("
                   + "select \"empid\", \"deptno\", CAST(\"empid\" AS DOUBLE)/\"deptno\" as div from \"hr\".\"emps\")")
-          .explainContains("BindableAggregate(group=[{}], _MIN=[MIN($0)])\n"
+          .explainHookContains("BindableAggregate(group=[{}], _MIN=[MIN($0)])\n"
               + "  BindableProject(DIV=[/(CAST($0):DOUBLE NOT NULL, $1)])\n"
               + "    BindableTableScan(table=[[hr, emps]])")
           .returns("_MIN=10.0\n");
@@ -9675,7 +9633,7 @@ public class JdbcTest {
     try (Hook.Closeable ignored = Hook.ENABLE_BINDABLE.addThread(Hook.propertyJ(true))) {
       final String sql0 = "select \"empid\", \"deptno\" from \"hr\".\"emps\"";
       final String sql = sql0 + " intersect all " + sql0;
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .explainContains(""
               + "PLAN=BindableIntersect(all=[true])\n"
@@ -9694,7 +9652,7 @@ public class JdbcTest {
     try (Hook.Closeable ignored = Hook.ENABLE_BINDABLE.addThread(Hook.propertyJ(true))) {
       final String sql0 = "select \"empid\", \"deptno\" from \"hr\".\"emps\"";
       final String sql = sql0 + " except all " + sql0;
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .explainContains(""
               + "PLAN=BindableMinus(all=[true])\n"
@@ -9775,7 +9733,7 @@ public class JdbcTest {
     CalciteAssert.that()
         .with(CalciteAssert.Config.REGULAR)
         .query(sql)
-        .explainContains("EnumerableAggregate(group=[{}], "
+        .explainHookContains("EnumerableAggregate(group=[{}], "
             + "EXPR$0=[COLLECT($4) WITHIN GROUP ([4])])")
         .returns("EXPR$0=[250, 500, 1000]\n");
   }
@@ -9788,7 +9746,7 @@ public class JdbcTest {
         .that()
         .query("select sum(X + 1) filter (where Y) as S\n"
             + "from (values (1, TRUE), (2, TRUE)) AS t(X, Y)")
-        .explainContains("EnumerableAggregate(group=[{}], S=[SUM($0) FILTER $1])\n"
+        .explainHookContains("EnumerableAggregate(group=[{}], S=[SUM($0) FILTER $1])\n"
             + "  EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[+($t0, $t2)], $f0=[$t3], Y=[$t1])\n"
             + "    EnumerableValues(tuples=[[{ 1, true }, { 2, true }]])\n")
         .returns("S=5\n");
@@ -9798,11 +9756,11 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-2010">[CALCITE-2010]
    * Fails to plan query that is UNION ALL applied to VALUES</a>. */
   @Test void testUnionAllValues() {
-    CalciteAssert.hr()
+    HR_POOLED
         .query("select x, y from (values (1, 2)) as t(x, y)\n"
             + "union all\n"
             + "select a + b, a - b from (values (3, 4), (5, 6)) as u(a, b)")
-        .explainContains("EnumerableUnion(all=[true])\n"
+        .explainHookContains("EnumerableUnion(all=[true])\n"
             + "  EnumerableValues(tuples=[[{ 1, 2 }]])\n"
             + "  EnumerableCalc(expr#0..1=[{inputs}], expr#2=[+($t0, $t1)], expr#3=[-($t0, $t1)], EXPR$0=[$t2], EXPR$1=[$t3])\n"
             + "    EnumerableValues(tuples=[[{ 3, 4 }, { 5, 6 }]])\n")
@@ -9844,7 +9802,7 @@ public class JdbcTest {
         + "patternDefinitions=[[=(CAST(PREV(UP.$0, 0)):INTEGER NOT NULL, 100)]], "
         + "inputFields=[[empid, deptno, name, salary, commission]])\n"
         + "  LogicalTableScan(table=[[hr, emps]])\n";
-    final String plan = "PLAN="
+    final String plan = ""
         + "EnumerableMatch(partition=[[]], order=[[0 DESC]], "
         + "outputFields=[[C, EMPID, TWO]], allRows=[false], "
         + "after=[FLAG(SKIP TO NEXT ROW)], pattern=[('UP', 'S')], "
@@ -9856,7 +9814,7 @@ public class JdbcTest {
         .with(CalciteAssert.Config.REGULAR)
         .query(sql)
         .convertContains(convert)
-        .explainContains(plan)
+        .explainHookContains(plan)
         .returns("C=1000; EMPID=100; TWO=2\nC=500; EMPID=200; TWO=2\n");
   }
 
@@ -9876,7 +9834,7 @@ public class JdbcTest {
         + "patternDefinitions=[[<(PREV(UP.$4, 0), PREV(UP.$4, 1))]], "
         + "inputFields=[[empid, deptno, name, salary, commission]])\n"
         + "  LogicalTableScan(table=[[hr, emps]])\n";
-    final String plan = "PLAN="
+    final String plan = ""
         + "EnumerableMatch(partition=[[]], order=[[0 DESC]], "
         + "outputFields=[[C, EMPID]], allRows=[false], "
         + "after=[FLAG(SKIP TO NEXT ROW)], pattern=[('S', 'UP')], "
@@ -9888,7 +9846,7 @@ public class JdbcTest {
         .with(CalciteAssert.Config.REGULAR)
         .query(sql)
         .convertContains(convert)
-        .explainContains(plan)
+        .explainHookContains(plan)
         .returns("C=1000; EMPID=100\nC=500; EMPID=200\n");
   }
 
@@ -10121,8 +10079,7 @@ public class JdbcTest {
    * IndexOutOfBoundsException in FixNullabilityShuttle when using FilterIntoJoinRule</a>.
    */
   @Test void testSemiJoin() {
-    CalciteAssert.that()
-        .with(CalciteAssert.Config.JDBC_FOODMART)
+    JDBC_FOODMART_POOLED
         .query("select *\n"
             + " from \"foodmart\".\"employee\""
             + " where \"employee_id\" = 1 and \"last_name\" in"
@@ -10375,7 +10332,7 @@ public class JdbcTest {
       final String sql =
           "with cte as (select cast(100 as " + tpe.getName() + ") as empid)"
               + "select * from cte where empid = ?";
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .consumesPreparedStatement(p -> {
             p.setByte(1, (byte) 100);
@@ -10393,7 +10350,7 @@ public class JdbcTest {
           "with cte as (select cast(100 as " + tpe.getName() + ") as empid)"
               + "select * from cte where empid = ?";
 
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .consumesPreparedStatement(p -> {
             p.setString(1, "100");
@@ -10410,7 +10367,7 @@ public class JdbcTest {
 
       final SQLException e =
           assertThrows(SQLException.class,
-              () -> CalciteAssert.hr()
+              () -> HR_POOLED
                   .query(sql)
                   .consumesPreparedStatement(p -> {
                     p.setString(1, "abc");
@@ -10433,7 +10390,7 @@ public class JdbcTest {
           "with cte as (select cast(100 as " + tpe.getName() + ") as empid)"
               + "select * from cte where empid = ?";
 
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .consumesPreparedStatement(p -> {
             p.setShort(1, (short) 100);
@@ -10447,7 +10404,7 @@ public class JdbcTest {
         "with cte as (select 2500.55 as val)"
             + "select * from cte where val = ?";
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .consumesPreparedStatement(p -> {
           p.setBigDecimal(1, new BigDecimal("2500.55"));
@@ -10460,7 +10417,7 @@ public class JdbcTest {
         "with cte as (select 2500.55 as val)"
             + "select * from cte where val = ?";
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .consumesPreparedStatement(p -> {
           p.setBigDecimal(1, null);
@@ -10477,7 +10434,7 @@ public class JdbcTest {
     java.sql.SQLException t =
         assertThrows(
           java.sql.SQLException.class,
-          () -> CalciteAssert.hr()
+          () -> HR_POOLED
             .query(sql)
             .consumesPreparedStatement(p -> {
               p.setShort(1, (short) 300);
@@ -10495,7 +10452,7 @@ public class JdbcTest {
           "with cte as (select cast(100 as " + tpe.getName() + ") as empid)"
               + "select * from cte where empid = ?";
 
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .consumesPreparedStatement(p -> {
             p.setInt(1, 100);
@@ -10510,7 +10467,7 @@ public class JdbcTest {
           "with cte as (select cast(100 as " + tpe.getName() + ") as empid)"
               + "select * from cte where empid = ?";
 
-      CalciteAssert.hr()
+      HR_POOLED
           .query(sql)
           .consumesPreparedStatement(p -> {
             p.setLong(1, 100);
@@ -10524,7 +10481,7 @@ public class JdbcTest {
         "with cte as (select cast(100 as numeric(5)) as empid)"
             + "select * from cte where empid = ?";
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .consumesPreparedStatement(p -> {
           p.setLong(1, 100);
@@ -10538,7 +10495,7 @@ public class JdbcTest {
         "with cte as (select cast('a' as char(2)) as empid)"
             + "select * from cte where empid = ?";
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .consumesPreparedStatement(p -> {
           p.setString(1, value);
@@ -10552,7 +10509,7 @@ public class JdbcTest {
         "with cte as (select cast('aa' as varchar(2)) as empid)"
             + "select * from cte where empid = ?";
 
-    CalciteAssert.hr()
+    HR_POOLED
         .query(sql)
         .consumesPreparedStatement(p -> {
           p.setString(1, value);
@@ -10563,7 +10520,7 @@ public class JdbcTest {
   /** Tests top-level explicit tables ("TABLE t"), which are equivalent to
    * "SELECT * FROM t". */
   @Test void testTopLevelExplicitTable() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("table dept")
         .returnsUnordered(
             "DEPTNO=10; DNAME=ACCOUNTING; LOC=NEW YORK",
@@ -10573,7 +10530,7 @@ public class JdbcTest {
   }
 
   @Test void testTopLevelExplicitTableOrderBy() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("table dept order by deptno desc")
         .returnsOrdered(
             "DEPTNO=40; DNAME=OPERATIONS; LOC=BOSTON",
@@ -10583,7 +10540,7 @@ public class JdbcTest {
   }
 
   @Test void testTopLevelExplicitTableOrderByOffsetFetch() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("table dept order by deptno desc\n"
             + "offset 1 rows fetch next 2 rows only")
         .returnsOrdered(
@@ -10592,38 +10549,38 @@ public class JdbcTest {
   }
 
   @Test void testTopLevelExplicitTableQualified() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("table dept")
         .returnsCount(4);
   }
 
   /** Control: already worked before the fix. */
   @Test void testExplicitTableInFrom() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("select * from (table dept)")
         .returnsCount(4);
   }
 
   @Test void testTopLevelExplicitTableUnion() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("table dept union all table dept")
         .returnsCount(8);
   }
 
   @Test void testTopLevelExplicitTableInWith() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("with t as (select * from dept) table t")
         .returnsCount(4);
   }
 
   @Test void testExplainTopLevelExplicitTable() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("explain plan for table dept")
         .returnsCount(1);
   }
 
   @Test void testTopLevelExplicitTableNotFound() {
-    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+    SCOTT_POOLED
         .query("table nonexistent")
         .throws_("Object 'NONEXISTENT' not found");
   }

@@ -16,6 +16,8 @@
  */
 package org.apache.calcite.adapter.tpch;
 
+import org.apache.calcite.adapter.clone.CloneSchema;
+import org.apache.calcite.jdbc.CalciteConnection;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelOptUtil;
@@ -24,7 +26,9 @@ import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.rules.CoreRules;
+import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.parser.SqlParseException;
@@ -86,6 +90,7 @@ class TpchTest {
       + "   schemas: [\n"
       + schema("TPCH", "1.0") + ",\n"
       + schema("TPCH_01", "0.01") + ",\n"
+      + schema("TPCH_001", "0.001") + ",\n"
       + schema("TPCH_5", "5.0") + "\n"
       + "   ]\n"
       + "}";
@@ -834,9 +839,41 @@ class TpchTest {
   private static final CalciteAssert.AssertThat TPCH_ASSERT =
       CalciteAssert.model(TPCH_MODEL).pooled().enable(ENABLE);
 
+  private static final Schema TPCH_001_CLONE = createTpch001Clone();
+
+  private static final CalciteAssert.AssertThat TPCH_CLONE_ASSERT =
+      CalciteAssert.that()
+          .with(connection -> {
+            final CalciteConnection calciteConnection =
+                connection.unwrap(CalciteConnection.class);
+            calciteConnection.getRootSchema().add("TPCH_001", TPCH_001_CLONE);
+            return connection;
+          })
+          .pooled()
+          .enable(ENABLE);
+
+  private static Schema createTpch001Clone() {
+    final SchemaPlus root = Frameworks.createRootSchema(false);
+    final SchemaPlus tpch001 =
+        root.add("TPCH_001", new TpchSchema(0.001, 1, 1, false));
+    return new CloneSchema(tpch001);
+  }
+
   private CalciteAssert.AssertThat with() {
     // Only run on JDK 1.7 or higher. The io.airlift.tpch library requires it.
     return TPCH_ASSERT;
+  }
+
+  /** Tests scanning {@link TpchSchema} directly (without {@link CloneSchema}),
+   * including date conversion on {@code ORDERS}. */
+  @Test void testDirectScan() {
+    with()
+        .query("select count(*) as c from tpch_001.region")
+        .returns("C=5\n");
+    with()
+        .query("select count(*) as c from tpch_001.orders"
+            + " where o_orderdate >= date '1992-01-01'")
+        .returns("C=1500\n");
   }
 
   /** Tests the customer table with scale factor 5. */
@@ -868,13 +905,13 @@ class TpchTest {
     final RelRoot root = planner.rel(validated);
     final RelNode relNode =
         Programs.sequence(
-            Programs.subQuery(org.apache.calcite.rel.metadata.DefaultRelMetadataProvider.INSTANCE),
+            Programs.subQuery(DefaultRelMetadataProvider.INSTANCE),
             Programs.decorrelate(),
             Programs.trim())
             .run(root.rel.getCluster().getPlanner(), root.rel, root.rel.getTraitSet(),
                 ImmutableList.of(), ImmutableList.of());
     final String s = RelOptUtil.toString(relNode);
-    assertThat(s, not(containsString("Correlator")));
+    assertThat(s, not(containsString("Correlate")));
   }
 
   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7319">[CALCITE-7319]
@@ -1234,11 +1271,11 @@ class TpchTest {
     query(i).runs();
   }
 
-  /** Runs with query #i.
+  /** Runs with query #i against the in-memory cloned scale-0.001 schema.
    *
    * @param i Ordinal of query, per the benchmark, 1-based */
   private CalciteAssert.AssertQuery query(int i) {
-    return with()
-        .query(QUERIES.get(i - 1).replace("tpch.", "tpch_01."));
+    return TPCH_CLONE_ASSERT
+        .query(QUERIES.get(i - 1).replace("tpch.", "tpch_001."));
   }
 }

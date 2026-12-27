@@ -24,10 +24,13 @@ import org.apache.calcite.linq4j.Queryable;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.SchemaPlus;
+import org.apache.calcite.schema.Statistic;
+import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTableQueryable;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
 import io.prestosql.tpch.TpchColumn;
@@ -35,6 +38,7 @@ import io.prestosql.tpch.TpchEntity;
 import io.prestosql.tpch.TpchTable;
 
 import java.sql.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -81,16 +85,72 @@ public class TpchSchema extends AbstractSchema {
     return tableMap;
   }
 
+  /** Nominal TPC-H table row counts at scale factor 1.0 (NATION and REGION
+   * are fixed regardless of scale factor). */
+  private static final ImmutableMap<String, Double> SCALE1_ROW_COUNTS =
+      ImmutableMap.<String, Double>builder()
+          .put("REGION", 5.0)
+          .put("NATION", 25.0)
+          .put("SUPPLIER", 10_000.0)
+          .put("CUSTOMER", 150_000.0)
+          .put("PART", 200_000.0)
+          .put("PARTSUPP", 800_000.0)
+          .put("ORDERS", 1_500_000.0)
+          .put("LINEITEM", 6_000_000.0)
+          .build();
+
   /** Definition of a table in the TPC-H schema.
    *
    * @param <E> entity type */
   private class TpchQueryableTable<E extends TpchEntity>
       extends AbstractQueryableTable {
+    private static final int TYPE_STRING = 0;
+    private static final int TYPE_DOUBLE = 1;
+    private static final int TYPE_DATE = 2;
+    private static final int TYPE_INTEGER = 3;
+    private static final int TYPE_LONG = 4;
+
     private final TpchTable<E> tpchTable;
+    private final List<TpchColumn<E>> columns;
+    private final int[] columnKinds;
+    private final Statistic statistic;
 
     TpchQueryableTable(TpchTable<E> tpchTable) {
       super(Object[].class);
       this.tpchTable = tpchTable;
+      this.columns = ImmutableList.copyOf(tpchTable.getColumns());
+      this.columnKinds = new int[columns.size()];
+      for (int i = 0; i < columns.size(); i++) {
+        final Class<?> type = realType(columns.get(i));
+        if (type == String.class) {
+          columnKinds[i] = TYPE_STRING;
+        } else if (type == Double.class) {
+          columnKinds[i] = TYPE_DOUBLE;
+        } else if (type == Date.class) {
+          columnKinds[i] = TYPE_DATE;
+        } else if (type == Integer.class) {
+          columnKinds[i] = TYPE_INTEGER;
+        } else if (type == Long.class) {
+          columnKinds[i] = TYPE_LONG;
+        } else {
+          throw new AssertionError(type);
+        }
+      }
+      final String upperName = tpchTable.getTableName().toUpperCase(Locale.ROOT);
+      final Double baseCount = SCALE1_ROW_COUNTS.get(upperName);
+      if (baseCount != null) {
+        final double scaled =
+            ("REGION".equals(upperName) || "NATION".equals(upperName))
+                ? baseCount
+                : Math.max(1.0, baseCount * scaleFactor / Math.max(1, partCount));
+        this.statistic = Statistics.of(scaled, ImmutableList.of());
+      } else {
+        this.statistic = Statistics.UNKNOWN;
+      }
+    }
+
+    @Override public Statistic getStatistic() {
+      return statistic;
     }
 
     @Override public <T> Queryable<T> asQueryable(final QueryProvider queryProvider,
@@ -102,32 +162,37 @@ public class TpchSchema extends AbstractSchema {
           final Enumerator<E> iterator =
               Linq4j.iterableEnumerator(
                   tpchTable.createGenerator(scaleFactor, part, partCount));
+          final Map<String, Date> dateCache = new HashMap<>();
           return new Enumerator<Object[]>() {
             @Override public Object[] current() {
-              final List<TpchColumn<E>> columns = tpchTable.getColumns();
-              final Object[] objects = new Object[columns.size()];
-              int i = 0;
-              for (TpchColumn<E> column : columns) {
-                objects[i++] = value(column, iterator.current());
+              final E current = iterator.current();
+              final int count = columns.size();
+              final Object[] objects = new Object[count];
+              for (int i = 0; i < count; i++) {
+                final TpchColumn<E> column = columns.get(i);
+                switch (columnKinds[i]) {
+                case TYPE_STRING:
+                  objects[i] = column.getString(current);
+                  break;
+                case TYPE_DOUBLE:
+                  objects[i] = column.getDouble(current);
+                  break;
+                case TYPE_DATE:
+                  objects[i] =
+                      dateCache.computeIfAbsent(column.getString(current),
+                          Date::valueOf);
+                  break;
+                case TYPE_INTEGER:
+                  objects[i] = column.getInteger(current);
+                  break;
+                case TYPE_LONG:
+                  objects[i] = column.getIdentifier(current);
+                  break;
+                default:
+                  throw new AssertionError(columnKinds[i]);
+                }
               }
               return objects;
-            }
-
-            private Object value(TpchColumn<E> tpchColumn, E current) {
-              final Class<?> type = realType(tpchColumn);
-              if (type == String.class) {
-                return tpchColumn.getString(current);
-              } else if (type == Double.class) {
-                return tpchColumn.getDouble(current);
-              } else if (type == Date.class) {
-                return Date.valueOf(tpchColumn.getString(current));
-              } else if (type == Integer.class) {
-                return tpchColumn.getInteger(current);
-              } else if (type == Long.class) {
-                return tpchColumn.getIdentifier(current);
-              } else {
-                throw new AssertionError(type);
-              }
             }
 
             @Override public boolean moveNext() {

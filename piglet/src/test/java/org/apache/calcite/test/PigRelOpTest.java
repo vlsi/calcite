@@ -27,6 +27,7 @@ import com.google.common.base.Throwables;
 
 import org.hamcrest.Matcher;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -36,6 +37,7 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.apache.calcite.test.Matchers.hasTree;
@@ -155,7 +157,7 @@ class PigRelOpTest extends PigRelTestBase {
     return new Fluent(script);
   }
 
-  @Test void testLoadFromFile(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
+  @Test void testLoadFromFile(@TempDir Path tempDir) {
     final String schema = "{\"fields\":["
         + "{\"name\":\"x\",\"type\":55,\"schema\":null},"
         + "{\"name\":\"y\",\"type\":10,\"schema\":null},"

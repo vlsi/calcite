@@ -34,22 +34,25 @@ public class MaterializedViewFixture {
   public final CalciteAssert.@Nullable SchemaSpec schemaSpec;
   public final ImmutableList<Pair<String, String>> materializationList;
   public final @Nullable Predicate<String> checker;
+  public final boolean executeMaterializations;
 
   public static MaterializedViewFixture create(String query,
       MaterializedViewTester tester) {
     return new MaterializedViewFixture(tester, query, null, ImmutableList.of(),
-        null);
+        null, false);
   }
 
   private MaterializedViewFixture(MaterializedViewTester tester, String query,
       CalciteAssert.@Nullable SchemaSpec schemaSpec,
       ImmutableList<Pair<String, String>> materializationList,
-      @Nullable Predicate<String> checker) {
+      @Nullable Predicate<String> checker,
+      boolean executeMaterializations) {
     this.query = query;
     this.tester = tester;
     this.schemaSpec = schemaSpec;
     this.materializationList = materializationList;
     this.checker = checker;
+    this.executeMaterializations = executeMaterializations;
   }
 
   public void ok() {
@@ -66,7 +69,7 @@ public class MaterializedViewFixture {
       return this;
     }
     return new MaterializedViewFixture(tester, query, schemaSpec,
-        materializationList, checker);
+        materializationList, checker, executeMaterializations);
   }
 
   public MaterializedViewFixture withMaterializations(
@@ -77,7 +80,7 @@ public class MaterializedViewFixture {
       return this;
     }
     return new MaterializedViewFixture(tester, query, schemaSpec,
-        materializationList, checker);
+        materializationList, checker, executeMaterializations);
   }
 
   public MaterializedViewFixture withQuery(String query) {
@@ -85,7 +88,7 @@ public class MaterializedViewFixture {
       return this;
     }
     return new MaterializedViewFixture(tester, query, schemaSpec,
-        materializationList, checker);
+        materializationList, checker, executeMaterializations);
   }
 
   public MaterializedViewFixture withChecker(Predicate<String> checker) {
@@ -93,7 +96,18 @@ public class MaterializedViewFixture {
       return this;
     }
     return new MaterializedViewFixture(tester, query, schemaSpec,
-        materializationList, checker);
+        materializationList, checker, executeMaterializations);
+  }
+
+  /** Populates each materialized view table by executing its defining query
+   * via {@link org.apache.calcite.materialize.MaterializationService.DefaultTableFactory}
+   * instead of using a lightweight metadata-only stub. */
+  public MaterializedViewFixture withExecuteMaterializations() {
+    if (this.executeMaterializations) {
+      return this;
+    }
+    return new MaterializedViewFixture(tester, query, schemaSpec,
+        materializationList, checker, true);
   }
 
   public MaterializedViewFixture checkingThatResultContains(

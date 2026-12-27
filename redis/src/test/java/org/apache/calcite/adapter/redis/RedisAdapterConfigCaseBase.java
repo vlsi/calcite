@@ -16,20 +16,19 @@
  */
 package org.apache.calcite.adapter.redis;
 
-import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.test.CalciteAssert;
 
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests validation of invalid Redis adapter table configurations.
+ * Tests validation of Redis adapter table configurations.
  */
 public class RedisAdapterConfigCaseBase {
 
   private static String modelJson(String dataFormat, String fieldsJson) {
     return "{"
         + "  \"version\": \"1.0\","
-        + "  \"defaultSchema\": \"redis\","
+        + "  \"defaultSchema\": \"foodmart\","
         + "  \"schemas\": ["
         + "    {"
         + "      \"type\": \"custom\","
@@ -66,9 +65,17 @@ public class RedisAdapterConfigCaseBase {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
    * Redis Adapter operand config should not support empty string</a>. */
+  @Test void testValidCsvConfigConnects() throws Exception {
+    CalciteAssert.model(modelJson("csv", DEFAULT_FIELDS))
+        .connect()
+        .close();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7388">[CALCITE-7388]
+   * Redis Adapter operand config should not support empty string</a>. */
   @Test void testDataFormatEmptyException() {
     CalciteAssert.model(modelJson("", DEFAULT_FIELDS))
-        .enable(CalciteSystemProperty.TEST_REDIS.value())
         .connectThrows("dataFormat is invalid, it must be raw, csv or json");
   }
 
@@ -77,7 +84,6 @@ public class RedisAdapterConfigCaseBase {
    * Redis Adapter operand config should not support empty string</a>. */
   @Test void testDataFieldsEmptyException() {
     CalciteAssert.model(modelJson("csv", "[]"))
-        .enable(CalciteSystemProperty.TEST_REDIS.value())
         .connectThrows("fields is null");
   }
 
@@ -86,7 +92,6 @@ public class RedisAdapterConfigCaseBase {
    * Redis Adapter operand config should not support empty string</a>. */
   @Test void testDataFormatInvalidException() {
     CalciteAssert.model(modelJson("CSV", DEFAULT_FIELDS))
-        .enable(CalciteSystemProperty.TEST_REDIS.value())
         .connectThrows("dataFormat is invalid, it must be raw, csv or json");
   }
 }

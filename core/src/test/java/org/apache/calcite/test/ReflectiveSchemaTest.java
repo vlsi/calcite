@@ -49,6 +49,8 @@ import com.google.common.collect.ImmutableMap;
 
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -805,18 +807,13 @@ public class ReflectiveSchemaTest {
         .returns("C=null\n");
   }
 
-  @Test void testOp() {
+  @ParameterizedTest
+  @ValueSource(strings = {"+", "-", "*", "/"})
+  void testOp(String fn) {
     final CalciteAssert.AssertThat with =
         CalciteAssert.that()
             .withSchema("s", CATCHALL)
             .pooled();
-    checkOp(with, "+");
-    checkOp(with, "-");
-    checkOp(with, "*");
-    checkOp(with, "/");
-  }
-
-  private void checkOp(CalciteAssert.AssertThat with, String fn) {
     final List<Field> numericFields = EveryType.numericFields().toList();
     for (Field field : numericFields) {
       final String name = "\"" + field.getName() + "\"";
@@ -831,7 +828,7 @@ public class ReflectiveSchemaTest {
             .append(" as \"c").append(i).append('_').append(field2.getName()).append('"');
       }
       sql.append("\nfrom \"s\".\"everyTypes\"\nwhere ").append(name).append(" <> 0");
-      with.query(sql.toString()).returns(resultSet -> { });
+      with.query(sql.toString()).runs();
     }
   }
 

@@ -17,10 +17,15 @@
 package org.apache.calcite.rex;
 
 import org.apache.calcite.DataContext;
+import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.linq4j.function.Function1;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.runtime.Utilities;
 import org.apache.calcite.util.Pair;
+
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 
 import org.codehaus.commons.compiler.CompileException;
 import org.codehaus.janino.ClassBodyEvaluator;
@@ -35,6 +40,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 
 import static java.util.Objects.requireNonNull;
 
@@ -43,6 +49,12 @@ import static java.util.Objects.requireNonNull;
  */
 public class RexExecutable {
   private static final String GENERATED_CLASS_NAME = "Reducer";
+
+  private static final Cache<String, Function1<DataContext, @Nullable Object @Nullable []>>
+      EXECUTABLE_CACHE = CacheBuilder.newBuilder()
+          .concurrencyLevel(CalciteSystemProperty.BINDABLE_CACHE_CONCURRENCY_LEVEL.value())
+          .maximumSize(CalciteSystemProperty.BINDABLE_CACHE_MAX_SIZE.value())
+          .build();
 
   private final Function1<DataContext, @Nullable Object @Nullable []> compiledFunction;
   private final String code;
@@ -54,6 +66,22 @@ public class RexExecutable {
   }
 
   private static Function1<DataContext, @Nullable Object @Nullable []> compile(String code,
+      Object reason) {
+    if (CalciteSystemProperty.BINDABLE_CACHE_MAX_SIZE.value() != 0) {
+      try {
+        return EXECUTABLE_CACHE.get(code, () -> compileUncached(code, reason));
+      } catch (ExecutionException | UncheckedExecutionException e) {
+        final Throwable cause = e.getCause();
+        if (cause instanceof RuntimeException) {
+          throw (RuntimeException) cause;
+        }
+        throw new RuntimeException("While compiling " + reason, cause);
+      }
+    }
+    return compileUncached(code, reason);
+  }
+
+  private static Function1<DataContext, @Nullable Object @Nullable []> compileUncached(String code,
       Object reason) {
     try {
       final ClassBodyEvaluator cbe = new ClassBodyEvaluator();

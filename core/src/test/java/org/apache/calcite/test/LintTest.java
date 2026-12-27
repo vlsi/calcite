@@ -34,11 +34,13 @@ import java.io.File;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -391,6 +393,7 @@ class LintTest {
       g = program.execute(files.parallelStream().map(Sources::of), pw);
     }
 
+    g.messages.sort(Comparator.comparing(Message::toString));
     g.messages.forEach(System.out::println);
     assertThat(g.messages, empty());
   }
@@ -620,10 +623,9 @@ class LintTest {
 
   /** Internal state of the lint rules. */
   private static class GlobalState {
-    final java.util.concurrent.atomic.AtomicInteger fileCount =
-        new java.util.concurrent.atomic.AtomicInteger();
+    final AtomicInteger fileCount = new AtomicInteger();
     final List<Message> messages =
-        java.util.Collections.synchronizedList(new ArrayList<>());
+        Collections.synchronizedList(new ArrayList<>());
   }
 
   /** Internal state of the lint rules, per file. */

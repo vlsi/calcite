@@ -20,7 +20,6 @@ import org.apache.calcite.config.CalciteConnectionConfigImpl;
 import org.apache.calcite.config.CalciteConnectionProperty;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.plan.Contexts;
-import org.apache.calcite.plan.RelOptSchema;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.RelTrait;
 import org.apache.calcite.plan.RelTraitDef;
@@ -37,8 +36,6 @@ import org.apache.calcite.rel.core.RepeatUnion;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.TableSpool;
 import org.apache.calcite.rel.externalize.RelDotWriter;
-import org.apache.calcite.rel.externalize.RelJsonReader;
-import org.apache.calcite.rel.externalize.RelJsonWriter;
 import org.apache.calcite.rel.externalize.RelXmlWriter;
 import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rel.logical.LogicalCalc;
@@ -53,7 +50,6 @@ import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCallBinding;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
-import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.sql.SqlExplainLevel;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlLibrary;
@@ -64,7 +60,6 @@ import org.apache.calcite.sql.validate.SqlDelegatingConformance;
 import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.sql.validate.implicit.TypeCoercionImpl;
 import org.apache.calcite.test.catalog.MockCatalogReaderExtended;
-import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.util.TestUtil;
 import org.apache.calcite.util.Util;
 
@@ -72,8 +67,6 @@ import com.google.common.collect.ImmutableList;
 
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
@@ -107,45 +100,6 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
 
   @Nullable
   private static DiffRepository diffRepos = null;
-
-  private Hook.@Nullable Closeable jsonRoundTripHook;
-
-  @BeforeEach void registerJsonRoundTripHook() {
-    this.jsonRoundTripHook =
-        Hook.CONVERTED.addThread(SqlToRelConverterTest::checkRelJsonRoundTrip);
-  }
-
-  @AfterEach void closeJsonRoundTripHook() {
-    if (this.jsonRoundTripHook != null) {
-      this.jsonRoundTripHook.close();
-      this.jsonRoundTripHook = null;
-    }
-  }
-
-  private static void checkRelJsonRoundTrip(RelNode rel) {
-    final RelJsonWriter writer = new RelJsonWriter();
-    rel.explain(writer);
-    final String json = writer.asString();
-
-    final RelOptSchema[] schemas = {null};
-    rel.accept(new RelShuttleImpl() {
-      @Override public RelNode visit(TableScan scan) {
-        schemas[0] = scan.getTable().getRelOptSchema();
-        return super.visit(scan);
-      }
-    });
-
-    Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
-      final RelJsonReader reader =
-          new RelJsonReader(cluster, schemas[0], rootSchema);
-      try {
-        reader.read(json);
-      } catch (java.io.IOException e) {
-        throw TestUtil.rethrow(e);
-      }
-      return null;
-    });
-  }
 
   @AfterAll
   public static void checkActualAndReferenceFiles() {

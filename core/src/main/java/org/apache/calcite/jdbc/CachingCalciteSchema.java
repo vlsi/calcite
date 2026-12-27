@@ -256,21 +256,25 @@ class CachingCalciteSchema extends CalciteSchema {
    *
    * @param <T> element type */
   private abstract class AbstractCached<T> implements Cached<T> {
-    @Nullable T t;
-    boolean built = false;
+    volatile @Nullable T t;
+    volatile boolean built = false;
 
     @Override public T get(long now) {
       if (!CachingCalciteSchema.this.cache) {
         return build();
       }
       if (!built) {
-        t = build();
+        synchronized (this) {
+          if (!built) {
+            t = build();
+            built = true;
+          }
+        }
       }
-      built = true;
       return castNonNull(t);
     }
 
-    @Override public void enable(long now, boolean enabled) {
+    @Override public synchronized void enable(long now, boolean enabled) {
       if (!enabled) {
         t = null;
       }
