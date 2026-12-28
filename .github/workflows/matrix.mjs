@@ -120,11 +120,11 @@ const include = matrix.generateRows(Number(process.env.MATRIX_JOBS || 6), {
     // reports "reference not found" in RelBuilder, SqlFunctions, and
     // SqlValidatorScope.
     {
-      filter: {java_version: '8'},
+      filter: {java_version: '8', os: {value: 'ubuntu-latest'}},
       tag: row => { row.javadoc = true; },
     },
     {
-      filter: {java_version: '21'},
+      filter: {java_version: '21', os: {value: 'ubuntu-latest'}},
       tag: row => { row.javadoc = true; },
     },
     {java_version: javaVersions[javaVersions.length - 1]},
