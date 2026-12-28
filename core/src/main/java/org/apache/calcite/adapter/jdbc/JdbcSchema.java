@@ -42,6 +42,7 @@ import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.LazyReference;
+import org.apache.calcite.util.NameMap;
 import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.Util;
 
@@ -89,6 +90,8 @@ public class JdbcSchema extends JdbcBaseSchema implements Schema, Wrapper {
   public final SqlDialect dialect;
   final JdbcConvention convention;
   private final LazyReference<Lookup<Table>> tables = new LazyReference<>();
+  private final LazyReference<Pair<@Nullable String, @Nullable String>> catalogSchema =
+      new LazyReference<>();
   private final Lookup<JdbcSchema> subSchemas = Lookup.empty();
 
   @Experimental
@@ -226,6 +229,14 @@ public class JdbcSchema extends JdbcBaseSchema implements Schema, Wrapper {
           return s.map(it -> it.tableName).collect(Collectors.toSet());
         }
       }
+
+      @Override public NameMap<Table> toNameMap() {
+        final NameMap<Table> map = new NameMap<>();
+        try (Stream<MetaImpl.MetaTable> s = getMetaTableStream("%")) {
+          s.forEach(it -> map.put(it.tableName, jdbcTableMapper(it)));
+        }
+        return map;
+      }
     });
   }
 
@@ -335,6 +346,10 @@ public class JdbcSchema extends JdbcBaseSchema implements Schema, Wrapper {
 
   /** Returns a pair of (catalog, schema) for the current connection. */
   private Pair<@Nullable String, @Nullable String> getCatalogSchema() {
+    return catalogSchema.getOrCompute(this::computeCatalogSchema);
+  }
+
+  private Pair<@Nullable String, @Nullable String> computeCatalogSchema() {
     try (Connection connection = dataSource.getConnection()) {
       final DatabaseMetaData metaData = connection.getMetaData();
       final List<Integer> version41 = ImmutableList.of(4, 1); // JDBC 4.1

@@ -179,7 +179,8 @@ public class CalciteCatalogReader implements Prepare.CatalogReader {
               functionName, true);
         } else {
           boolean hasMatchedFunctionName = false;
-          for (String candidateFunctionName : schema.getFunctionNames()) {
+          for (String candidateFunctionName
+              : schema.getMatchingFunctionNames(functionName, false)) {
             if (nameMatcher.matches(functionName, candidateFunctionName)) {
               hasMatchedFunctionName = true;
               // candidateFunctionName already has canonical case from schema.

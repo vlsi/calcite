@@ -38,6 +38,7 @@ import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelHomogeneousShuttle;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.AsofJoin;
@@ -252,6 +253,9 @@ public class RelDecorrelator implements ReflectiveVisitor {
   public static RelNode decorrelateQuery(RelNode rootRel,
       RelBuilder relBuilder, @Nullable RuleSet decorrelationRules,
       @Nullable RuleSet preDecorrelateRules) {
+    if (!hasCorrelation(rootRel)) {
+      return rootRel;
+    }
     // Make sure each correlateId is used only once in the plan
     final RelNode plan = CorrelationIdRenamer.makeIdsUnique(rootRel);
     CorrelateInvariantChecker.isValid(plan, Litmus.THROW);
@@ -294,6 +298,38 @@ public class RelDecorrelator implements ReflectiveVisitor {
     // TODO: check invariant here
     // CorrelateInvariantChecker.isValid(newRootRel, Litmus.THROW);
     return newRootRel;
+  }
+
+  /** Fast pre-check for whether {@code root} contains any {@link Correlate},
+   * correlation variable declaration, or {@link RexCorrelVariable}. */
+  private static boolean hasCorrelation(RelNode root) {
+    final boolean[] found = {false};
+    final RexShuttle rexFinder = new RexShuttle() {
+      @Override public RexNode visitCorrelVariable(
+          RexCorrelVariable correlVariable) {
+        found[0] = true;
+        return correlVariable;
+      }
+    };
+    final RelVisitor visitor = new RelVisitor() {
+      @Override public void visit(RelNode node, int ordinal,
+          @Nullable RelNode parent) {
+        if (found[0]) {
+          return;
+        }
+        if (node instanceof Correlate || !node.getVariablesSet().isEmpty()) {
+          found[0] = true;
+          return;
+        }
+        node.accept(rexFinder);
+        if (found[0]) {
+          return;
+        }
+        super.visit(node, ordinal, parent);
+      }
+    };
+    visitor.go(root);
+    return found[0];
   }
 
   private void setCurrent(@Nullable RelNode root, @Nullable Correlate corRel) {

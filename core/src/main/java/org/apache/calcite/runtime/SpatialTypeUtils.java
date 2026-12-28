@@ -219,6 +219,9 @@ public class SpatialTypeUtils {
     }
   }
 
+  private static final Pattern EWKT_PATTERN =
+      Pattern.compile("^(?:srid:(\\d*);)?(.*)$", Pattern.DOTALL);
+
   /**
    * Constructs a geometry from an Extended Well-Known text (EWKT) representation.
    * EWKT representations are prefixed with the SRID.
@@ -227,8 +230,7 @@ public class SpatialTypeUtils {
    * @return a geometry
    */
   public static Geometry fromEwkt(String ewkt) {
-    Pattern pattern = Pattern.compile("^(?:srid:(\\d*);)?(.*)$", Pattern.DOTALL);
-    java.util.regex.Matcher matcher = pattern.matcher(ewkt);
+    java.util.regex.Matcher matcher = EWKT_PATTERN.matcher(ewkt);
     if (!matcher.matches()) {
       throw new RuntimeException("Unable to parse EWKT");
     }

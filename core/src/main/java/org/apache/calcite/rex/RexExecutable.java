@@ -21,6 +21,7 @@ import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.linq4j.function.Function1;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.runtime.Utilities;
+import org.apache.calcite.util.JaninoCompilerHelper;
 import org.apache.calcite.util.Pair;
 
 import com.google.common.cache.Cache;
@@ -28,13 +29,9 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 
 import org.codehaus.commons.compiler.CompileException;
-import org.codehaus.janino.ClassBodyEvaluator;
-import org.codehaus.janino.Scanner;
 import org.jspecify.annotations.Nullable;
 
-import java.io.IOException;
 import java.io.Serializable;
-import java.io.StringReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
@@ -84,18 +81,25 @@ public class RexExecutable {
   private static Function1<DataContext, @Nullable Object @Nullable []> compileUncached(String code,
       Object reason) {
     try {
-      final ClassBodyEvaluator cbe = new ClassBodyEvaluator();
-      cbe.setClassName(GENERATED_CLASS_NAME);
-      cbe.setExtendedClass(Utilities.class);
-      cbe.setImplementedInterfaces(new Class[] {Function1.class, Serializable.class});
-      cbe.setParentClassLoader(RexExecutable.class.getClassLoader());
-      cbe.cook(new Scanner(null, new StringReader(code)));
-      Class c = cbe.getClazz();
+      final ClassLoader classLoader =
+          requireNonNull(RexExecutable.class.getClassLoader(), "classLoader");
+      final String source = "public final class " + GENERATED_CLASS_NAME
+          + " extends " + Utilities.class.getCanonicalName()
+          + " implements " + Function1.class.getCanonicalName()
+          + ", " + Serializable.class.getCanonicalName()
+          + " {\n"
+          + code
+          + "\n}";
+      final ClassLoader compiledClassLoader =
+          JaninoCompilerHelper.compile(classLoader, source,
+              CalciteSystemProperty.DEBUG.value());
+      final Class<?> c = compiledClassLoader.loadClass(GENERATED_CLASS_NAME);
       //noinspection unchecked
       final Constructor<Function1<DataContext, @Nullable Object @Nullable []>> constructor =
-          c.getConstructor();
+          (Constructor<Function1<DataContext, @Nullable Object @Nullable []>>)
+              c.getConstructor();
       return constructor.newInstance();
-    } catch (CompileException | IOException | InstantiationException
+    } catch (CompileException | ClassNotFoundException | InstantiationException
         | IllegalAccessException | InvocationTargetException
         | NoSuchMethodException e) {
       throw new RuntimeException("While compiling " + reason, e);

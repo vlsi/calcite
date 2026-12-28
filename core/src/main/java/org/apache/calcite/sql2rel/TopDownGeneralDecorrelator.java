@@ -27,6 +27,7 @@ import org.apache.calcite.rel.CorrelateInvariantChecker;
 import org.apache.calcite.rel.CorrelationIdRenamer;
 import org.apache.calcite.rel.RelCollation;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Correlate;
@@ -237,6 +238,16 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
    * @return  Equivalent node without correlation
    */
   public static RelNode decorrelateQuery(RelNode rel, RelBuilder builder) {
+    final int mode = decorrelationMode(rel);
+    if (mode == 0) {
+      return rel;
+    }
+    if (mode == 1) {
+      final HepPlanner postPlanner = new HepPlanner(POST_PROGRAM);
+      postPlanner.setRoot(rel);
+      return postPlanner.findBestExp();
+    }
+
     // Code outside Calcite can give one id to two variables
     final RelNode plan = CorrelationIdRenamer.makeIdsUnique(rel);
     CorrelateInvariantChecker.isValid(plan, Litmus.THROW);
@@ -283,6 +294,51 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     final RelNode result = postPlanner.findBestExp();
     CorrelateInvariantChecker.isValid(result, Litmus.THROW);
     return result;
+  }
+
+  /**
+   * Scans {@code root} once to determine what work {@link #decorrelateQuery}
+   * must perform.
+   *
+   * <ul>
+   *   <li>{@code 0}: no correlation and no {@link JoinRelType#LEFT_MARK} join</li>
+   *   <li>{@code 1}: no correlation, but at least one {@code LEFT_MARK} join</li>
+   *   <li>{@code 2}: at least one {@link Correlate}, correlation variable
+   *       declaration, or {@link RexCorrelVariable}</li>
+   * </ul>
+   */
+  private static int decorrelationMode(RelNode root) {
+    final int[] mode = {0};
+    final RexShuttle rexFinder = new RexShuttle() {
+      @Override public RexNode visitCorrelVariable(
+          RexCorrelVariable correlVariable) {
+        mode[0] = 2;
+        return correlVariable;
+      }
+    };
+    final RelVisitor visitor = new RelVisitor() {
+      @Override public void visit(RelNode node, int ordinal,
+          @Nullable RelNode parent) {
+        if (mode[0] == 2) {
+          return;
+        }
+        if (node instanceof Correlate || !node.getVariablesSet().isEmpty()) {
+          mode[0] = 2;
+          return;
+        }
+        if (node instanceof Join
+            && ((Join) node).getJoinType() == JoinRelType.LEFT_MARK) {
+          mode[0] = 1;
+        }
+        node.accept(rexFinder);
+        if (mode[0] == 2) {
+          return;
+        }
+        super.visit(node, ordinal, parent);
+      }
+    };
+    visitor.go(root);
+    return mode[0];
   }
 
   /** Returns whether correlated Sorts in a tree have OFFSET and FETCH values

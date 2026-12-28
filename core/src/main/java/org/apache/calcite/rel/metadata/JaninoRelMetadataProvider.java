@@ -20,6 +20,7 @@ import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.interpreter.JaninoRexCompiler;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.metadata.janino.RelMetadataHandlerGeneratorUtil;
+import org.apache.calcite.util.JaninoCompilerHelper;
 import org.apache.calcite.util.Util;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -31,9 +32,6 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 
 import org.apiguardian.api.API;
 import org.codehaus.commons.compiler.CompileException;
-import org.codehaus.commons.compiler.CompilerFactoryFactory;
-import org.codehaus.commons.compiler.ICompilerFactory;
-import org.codehaus.commons.compiler.ISimpleCompiler;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Constructor;
@@ -145,31 +143,19 @@ public class JaninoRelMetadataProvider implements RelMetadataProvider, MetadataH
   static  <MH extends MetadataHandler<?>> MH compile(String className,
       String generatedCode, Class<MH> handlerClass,
       List<? extends Object> argList) throws CompileException {
-    final ICompilerFactory compilerFactory;
-    ClassLoader classLoader =
-        requireNonNull(JaninoRelMetadataProvider.class.getClassLoader(),
+    final ClassLoader classLoader =
+        requireNonNull(JaninoRexCompiler.class.getClassLoader(),
             "classLoader");
-    try {
-      compilerFactory = CompilerFactoryFactory.getDefaultCompilerFactory(classLoader);
-    } catch (Exception e) {
-      throw new IllegalStateException(
-          "Unable to instantiate java compiler", e);
-    }
-
-    final ISimpleCompiler compiler = compilerFactory.newSimpleCompiler();
-    compiler.setParentClassLoader(JaninoRexCompiler.class.getClassLoader());
-
     if (CalciteSystemProperty.DEBUG.value()) {
-      // Add line numbers to the generated janino class
-      compiler.setDebuggingInformation(true, true, true);
       System.out.println(generatedCode);
     }
-
-    compiler.cook(generatedCode);
-    final Constructor constructor;
+    final ClassLoader compiledClassLoader =
+        JaninoCompilerHelper.compile(classLoader, generatedCode,
+            CalciteSystemProperty.DEBUG.value());
+    final Constructor<?> constructor;
     final Object o;
     try {
-      constructor = compiler.getClassLoader().loadClass(className)
+      constructor = compiledClassLoader.loadClass(className)
           .getDeclaredConstructors()[0];
       o = constructor.newInstance(argList.toArray());
     } catch (InstantiationException

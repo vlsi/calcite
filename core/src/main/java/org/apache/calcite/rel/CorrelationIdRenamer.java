@@ -82,6 +82,9 @@ public class CorrelationIdRenamer {
     final CorrelationIdRenamer renamer =
         new CorrelationIdRenamer(plan.getCluster());
     renamer.freeIdsOf(plan);
+    if (renamer.idsInPlan.isEmpty()) {
+      return plan;
+    }
     return renamer.rename(plan, ImmutableMap.of());
   }
 

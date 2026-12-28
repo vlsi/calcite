@@ -32,6 +32,8 @@ import org.apache.calcite.schema.impl.StarTable;
 import org.apache.calcite.schema.lookup.LikePattern;
 import org.apache.calcite.schema.lookup.Lookup;
 import org.apache.calcite.schema.lookup.Named;
+import org.apache.calcite.sql.validate.SqlNameMatcher;
+import org.apache.calcite.sql.validate.SqlNameMatchers;
 import org.apache.calcite.util.LazyReference;
 import org.apache.calcite.util.NameMap;
 import org.apache.calcite.util.NameMultimap;
@@ -46,6 +48,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -376,6 +379,31 @@ public abstract class CalciteSchema {
     // Add implicit functions.
     addImplicitFunctionsToBuilder(builder, name, caseSensitive);
     return builder.build();
+  }
+
+  /** Returns the canonical names of functions in this schema (both explicit
+   * and implicit) that match {@code name}. */
+  public final Collection<String> getMatchingFunctionNames(String name,
+      boolean caseSensitive) {
+    final Set<String> names = new LinkedHashSet<>();
+    for (Map.Entry<String, FunctionEntry> entry
+        : functionMap.range(name, caseSensitive)) {
+      names.add(entry.getKey());
+    }
+    final ImmutableSortedSet.Builder<String> implicit =
+        new ImmutableSortedSet.Builder<>(NameSet.COMPARATOR);
+    addImplicitFuncNamesToBuilder(implicit);
+    final NavigableSet<String> implicitNames = implicit.build();
+    if (!implicitNames.isEmpty()) {
+      final SqlNameMatcher matcher =
+          SqlNameMatchers.withCaseSensitive(caseSensitive);
+      for (String candidate : implicitNames) {
+        if (matcher.matches(name, candidate)) {
+          names.add(candidate);
+        }
+      }
+    }
+    return names;
   }
 
   /** Returns the list of function names in this schema, both implicit and

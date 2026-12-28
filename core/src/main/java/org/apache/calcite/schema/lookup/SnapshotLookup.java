@@ -58,14 +58,7 @@ public class SnapshotLookup<T> implements Lookup<T> {
   }
 
   private NameMap<T> loadNameMap() {
-    NameMap<T> map = new NameMap<>();
-    for (String name : delegate.getNames(LikePattern.any())) {
-      T entry = delegate.get(name);
-      if (entry != null) {
-        map.put(name, entry);
-      }
-    }
-    return map;
+    return delegate.toNameMap();
   }
 
   public void enable(boolean enabled) {

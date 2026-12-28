@@ -41,17 +41,15 @@ import org.apache.calcite.rex.RexProgramBuilder;
 import org.apache.calcite.sql.validate.SqlConformance;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.calcite.util.BuiltInMethod;
+import org.apache.calcite.util.JaninoCompilerHelper;
 import org.apache.calcite.util.Util;
 
 import com.google.common.collect.ImmutableList;
 
 import org.codehaus.commons.compiler.CompileException;
-import org.codehaus.commons.compiler.CompilerFactoryFactory;
-import org.codehaus.commons.compiler.IClassBodyEvaluator;
-import org.codehaus.commons.compiler.ICompilerFactory;
 
 import java.io.IOException;
-import java.io.StringReader;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
@@ -201,23 +199,24 @@ public class JaninoRexCompiler implements Interpreter.ScalarCompiler {
 
   static Scalar.Producer getScalar(ClassDeclaration expr, String s)
       throws CompileException, IOException {
-    ICompilerFactory compilerFactory;
-    ClassLoader classLoader =
+    final ClassLoader classLoader =
         requireNonNull(JaninoRexCompiler.class.getClassLoader(), "classLoader");
+    final String source = "public final class " + expr.name
+        + " implements " + Scalar.Producer.class.getCanonicalName()
+        + " {\n"
+        + s
+        + "\n}";
+    final ClassLoader compiledClassLoader =
+        JaninoCompilerHelper.compile(classLoader, source,
+            CalciteSystemProperty.DEBUG.value());
     try {
-      compilerFactory = CompilerFactoryFactory.getDefaultCompilerFactory(classLoader);
-    } catch (Exception e) {
-      throw new IllegalStateException(
-          "Unable to instantiate java compiler", e);
+      return (Scalar.Producer) compiledClassLoader
+          .loadClass(expr.name)
+          .getDeclaredConstructors()[0]
+          .newInstance();
+    } catch (ClassNotFoundException | InstantiationException
+        | IllegalAccessException | InvocationTargetException e) {
+      throw new RuntimeException(e);
     }
-    IClassBodyEvaluator cbe = compilerFactory.newClassBodyEvaluator();
-    cbe.setClassName(expr.name);
-    cbe.setImplementedInterfaces(new Class[] {Scalar.Producer.class});
-    cbe.setParentClassLoader(classLoader);
-    if (CalciteSystemProperty.DEBUG.value()) {
-      // Add line numbers to the generated janino class
-      cbe.setDebuggingInformation(true, true, true);
-    }
-    return (Scalar.Producer) cbe.createInstance(new StringReader(s));
   }
 }

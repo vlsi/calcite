@@ -62,6 +62,22 @@ public interface Lookup<T> {
   }
 
   /**
+   * Returns a snapshot {@link NameMap} containing all entries in this lookup.
+   * Implementations backed by remote metadata catalogs can override this to
+   * fetch all entries in a single round trip.
+   */
+  default NameMap<T> toNameMap() {
+    final NameMap<T> map = new NameMap<>();
+    for (String name : getNames(LikePattern.any())) {
+      final T entry = get(name);
+      if (entry != null) {
+        map.put(name, entry);
+      }
+    }
+    return map;
+  }
+
+  /**
    * Helper method to call {@code Lookup.get(String)} or
    * {@code Lookup.getIgnoreCase(String)} depending on the parameter
    * caseSensitive.

@@ -16,6 +16,9 @@
  */
 package org.apache.calcite.runtime;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.CoordinateSequence;
 import org.locationtech.jts.geom.Geometry;
@@ -36,12 +39,20 @@ import org.locationtech.proj4j.CoordinateTransformFactory;
 import org.locationtech.proj4j.ProjCoordinate;
 
 import java.util.Locale;
+import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 
 /**
  * Transforms the projection of a geometry.
  */
 public class ProjectionTransformer extends GeometryTransformer {
+  private static final CRSFactory CRS_FACTORY = new CRSFactory();
+  private static final CoordinateTransformFactory CT_FACTORY =
+      new CoordinateTransformFactory();
+  private static final Cache<Long, CoordinateTransform> TRANSFORM_CACHE =
+      CacheBuilder.newBuilder()
+          .maximumSize(256)
+          .build();
 
   private final CoordinateTransform coordinateTransform;
 
@@ -52,13 +63,24 @@ public class ProjectionTransformer extends GeometryTransformer {
    * @param targetSrid the target SRID
    */
   public ProjectionTransformer(int sourceSrid, int targetSrid) {
-    CRSFactory crsFactory = new CRSFactory();
-    CoordinateReferenceSystem source = crsFactory
-        .createFromName(String.format(Locale.ROOT, "epsg:%s", sourceSrid));
-    CoordinateReferenceSystem target = crsFactory
-        .createFromName(String.format(Locale.ROOT, "epsg:%s", targetSrid));
-    CoordinateTransformFactory ctFactory = new CoordinateTransformFactory();
-    coordinateTransform = ctFactory.createTransform(source, target);
+    final long key = ((long) sourceSrid << 32) | (targetSrid & 0xffffffffL);
+    try {
+      this.coordinateTransform = TRANSFORM_CACHE.get(key, () -> {
+        synchronized (CRS_FACTORY) {
+          final CoordinateReferenceSystem source = CRS_FACTORY
+              .createFromName(String.format(Locale.ROOT, "epsg:%s", sourceSrid));
+          final CoordinateReferenceSystem target = CRS_FACTORY
+              .createFromName(String.format(Locale.ROOT, "epsg:%s", targetSrid));
+          return CT_FACTORY.createTransform(source, target);
+        }
+      });
+    } catch (ExecutionException e) {
+      final Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      throw new RuntimeException(cause);
+    }
   }
 
   @Override protected CoordinateSequence transformCoordinates(

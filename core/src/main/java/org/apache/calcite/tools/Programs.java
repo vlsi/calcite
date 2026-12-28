@@ -33,6 +33,7 @@ import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelNodes;
+import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.metadata.ChainedRelMetadataProvider;
@@ -41,6 +42,10 @@ import org.apache.calcite.rel.metadata.RelMetadataProvider;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.JoinPushThroughJoinRule;
 import org.apache.calcite.rel.rules.MeasureRules;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexOver;
+import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql2rel.RelDecorrelator;
@@ -52,6 +57,8 @@ import org.apache.calcite.util.Util;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+
+import org.jspecify.annotations.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -274,16 +281,51 @@ public class Programs {
             CoreRules.PROJECT_OVER_SUM_TO_SUM0_RULE));
     final Program newProgram = of(newBuilder.build(), true, metadataProvider);
 
-    return (planner, rel, requiredOutputTraits, materializations, lattices) -> {
-      final CalciteConnectionConfig config =
-          planner.getContext().maybeUnwrap(CalciteConnectionConfig.class)
-              .orElse(CalciteConnectionConfig.DEFAULT);
-      final Program program = config.topDownGeneralDecorrelationEnabled()
-          ? newProgram
-          : oldProgram;
-      return program.run(planner, rel, requiredOutputTraits, materializations,
-          lattices);
+    final Program subQueryDispatch =
+        (planner, rel, requiredOutputTraits, materializations, lattices) -> {
+          final CalciteConnectionConfig config =
+              planner.getContext().maybeUnwrap(CalciteConnectionConfig.class)
+                  .orElse(CalciteConnectionConfig.DEFAULT);
+          final Program program = config.topDownGeneralDecorrelationEnabled()
+              ? newProgram
+              : oldProgram;
+          return program.run(planner, rel, requiredOutputTraits, materializations,
+              lattices);
+        };
+    return conditional(Programs::containsSubQueryOrOverSum, subQueryDispatch);
+  }
+
+  private static boolean containsSubQueryOrOverSum(RelNode root) {
+    final boolean[] found = {false};
+    final RexShuttle rexFinder = new RexShuttle() {
+      @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
+        found[0] = true;
+        return subQuery;
+      }
+
+      @Override public RexNode visitOver(RexOver over) {
+        if (over.getAggOperator().kind == SqlKind.SUM) {
+          found[0] = true;
+          return over;
+        }
+        return super.visitOver(over);
+      }
     };
+    final RelVisitor visitor = new RelVisitor() {
+      @Override public void visit(RelNode node, int ordinal,
+          @Nullable RelNode parent) {
+        if (found[0]) {
+          return;
+        }
+        node.accept(rexFinder);
+        if (found[0]) {
+          return;
+        }
+        super.visit(node, ordinal, parent);
+      }
+    };
+    visitor.go(root);
+    return found[0];
   }
 
   public static Program measure(RelMetadataProvider metadataProvider) {
@@ -305,14 +347,19 @@ public class Programs {
         castNonNull(null);
   }
 
+  private static final Program DEFAULT_STANDARD_TRIM =
+      buildStandard(DefaultRelMetadataProvider.INSTANCE, true);
+  private static final Program DEFAULT_STANDARD_NO_TRIM =
+      buildStandard(DefaultRelMetadataProvider.INSTANCE, false);
+
   /** Returns the standard program used by Prepare. */
   public static Program standard() {
-    return standard(DefaultRelMetadataProvider.INSTANCE, true);
+    return DEFAULT_STANDARD_TRIM;
   }
 
   /** Returns the standard program with enableFieldTrimming config. */
   public static Program standard(Boolean enableFieldTrimming) {
-    return standard(DefaultRelMetadataProvider.INSTANCE, enableFieldTrimming);
+    return enableFieldTrimming ? DEFAULT_STANDARD_TRIM : DEFAULT_STANDARD_NO_TRIM;
   }
 
   /** Returns the standard program with user metadata provider. */
@@ -322,6 +369,14 @@ public class Programs {
 
   /** Returns the standard program with user metadata provider and enableFieldTrimming config. */
   public static Program standard(RelMetadataProvider metadataProvider,
+      boolean enableFieldTrimming) {
+    if (metadataProvider == DefaultRelMetadataProvider.INSTANCE) {
+      return enableFieldTrimming ? DEFAULT_STANDARD_TRIM : DEFAULT_STANDARD_NO_TRIM;
+    }
+    return buildStandard(metadataProvider, enableFieldTrimming);
+  }
+
+  private static Program buildStandard(RelMetadataProvider metadataProvider,
       boolean enableFieldTrimming) {
     final Program program1 =
         (planner, rel, requiredOutputTraits, materializations, lattices) -> {

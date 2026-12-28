@@ -18,6 +18,7 @@ package org.apache.calcite.adapter.enumerable;
 
 import org.apache.calcite.DataContext;
 import org.apache.calcite.avatica.Helper;
+import org.apache.calcite.avatica.util.ByteString;
 import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.interpreter.Compiler;
 import org.apache.calcite.interpreter.InterpretableConvention;
@@ -30,6 +31,7 @@ import org.apache.calcite.linq4j.AbstractEnumerable;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Enumerator;
 import org.apache.calcite.linq4j.tree.ClassDeclaration;
+import org.apache.calcite.linq4j.tree.ConstantExpression;
 import org.apache.calcite.linq4j.tree.Expressions;
 import org.apache.calcite.linq4j.tree.FieldDeclaration;
 import org.apache.calcite.linq4j.tree.VisitorImpl;
@@ -42,22 +44,24 @@ import org.apache.calcite.runtime.ArrayBindable;
 import org.apache.calcite.runtime.Bindable;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.runtime.Typed;
+import org.apache.calcite.util.JaninoCompilerHelper;
 import org.apache.calcite.util.Util;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 
 import org.codehaus.commons.compiler.CompileException;
-import org.codehaus.commons.compiler.CompilerFactoryFactory;
-import org.codehaus.commons.compiler.ICompilerFactory;
-import org.codehaus.commons.compiler.ISimpleCompiler;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
 
@@ -151,15 +155,6 @@ public class EnumerableInterpretable extends ConverterImpl
     final ClassLoader classLoader =
         requireNonNull(EnumerableInterpretable.class.getClassLoader(),
             "classLoader");
-    final ICompilerFactory compilerFactory;
-    try {
-      compilerFactory = CompilerFactoryFactory.getDefaultCompilerFactory(classLoader);
-    } catch (Exception e) {
-      throw new IllegalStateException(
-          "Unable to instantiate java compiler", e);
-    }
-    final ISimpleCompiler compiler = compilerFactory.newSimpleCompiler();
-    compiler.setParentClassLoader(classLoader);
     final String s = "public final class " + className + " implements "
         + (fieldCount == 1
           ? Bindable.class.getCanonicalName() + ", " + Typed.class.getCanonicalName()
@@ -169,27 +164,54 @@ public class EnumerableInterpretable extends ConverterImpl
         + "\n"
         + "}";
 
-    if (CalciteSystemProperty.DEBUG.value()) {
-      // Add line numbers to the generated janino class
-      compiler.setDebuggingInformation(true, true, true);
-    }
-
-    compiler.cook(s);
-    return (Bindable<?>) compiler.getClassLoader()
+    final ClassLoader compiledClassLoader =
+        JaninoCompilerHelper.compile(classLoader, s,
+            CalciteSystemProperty.DEBUG.value());
+    return (Bindable<?>) compiledClassLoader
         .loadClass(className)
         .getDeclaredConstructors()[0]
         .newInstance();
   }
 
   /**
-   * A visitor detecting if the Java AST contains static fields.
+   * A visitor detecting if the Java AST contains mutable or non-final static
+   * fields that would make caching the generated {@link Bindable} unsafe.
    */
   static class StaticFieldDetector extends VisitorImpl<Void> {
     boolean containsStaticField = false;
 
     @Override public Void visit(final FieldDeclaration fieldDeclaration) {
-      containsStaticField |= (fieldDeclaration.modifier & Modifier.STATIC) != 0;
+      if ((fieldDeclaration.modifier & Modifier.STATIC) != 0) {
+        if ((fieldDeclaration.modifier & Modifier.FINAL) == 0
+            || !isImmutableType(fieldDeclaration.parameter.type)
+            || (fieldDeclaration.initializer != null
+                && !(fieldDeclaration.initializer instanceof ConstantExpression))) {
+          containsStaticField = true;
+        }
+      }
       return containsStaticField ? null : super.visit(fieldDeclaration);
+    }
+
+    private static boolean isImmutableType(Type type) {
+      if (type instanceof Class) {
+        final Class<?> c = (Class<?>) type;
+        return c.isPrimitive()
+            || c == String.class
+            || c == Boolean.class
+            || c == Byte.class
+            || c == Short.class
+            || c == Character.class
+            || c == Integer.class
+            || c == Long.class
+            || c == Float.class
+            || c == Double.class
+            || c == BigDecimal.class
+            || c == BigInteger.class
+            || c == ByteString.class
+            || c == Pattern.class
+            || c.isEnum();
+      }
+      return false;
     }
   }
 
