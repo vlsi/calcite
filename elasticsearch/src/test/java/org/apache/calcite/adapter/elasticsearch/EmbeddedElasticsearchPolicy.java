@@ -29,6 +29,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.transport.TransportAddress;
+import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.ExtensionContext;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -78,6 +80,9 @@ class EmbeddedElasticsearchPolicy {
         new EmbeddedElasticsearchPolicy(EmbeddedElasticsearchNode.create());
   }
 
+  private static volatile boolean initialized;
+  private boolean closed;
+
   private EmbeddedElasticsearchPolicy(EmbeddedElasticsearchNode resource) {
     this.node = requireNonNull(resource, "resource");
     this.node.start();
@@ -86,6 +91,30 @@ class EmbeddedElasticsearchPolicy {
     closer.add(node);
     // initialize client
     restClient();
+    initialized = true;
+  }
+
+  /** Closes the singleton embedded Elasticsearch node and REST client if
+   * started, stopping non-daemon Netty/Lucene threads before JVM exit. */
+  static synchronized void closeIfStarted() {
+    if (initialized && !Singleton.INSTANCE.closed) {
+      Singleton.INSTANCE.closed = true;
+      Singleton.INSTANCE.closer.close();
+    }
+  }
+
+  /** JUnit 5 extension that registers a root-store {@link ExtensionContext.Store.CloseableResource}
+   * so the shared embedded Elasticsearch node is closed as soon as the test
+   * suite finishes. */
+  static final class CloseExtension implements BeforeAllCallback {
+    private static final ExtensionContext.Namespace NAMESPACE =
+        ExtensionContext.Namespace.create(EmbeddedElasticsearchPolicy.class);
+
+    @Override public void beforeAll(ExtensionContext context) {
+      final ExtensionContext.Store.CloseableResource resource =
+          EmbeddedElasticsearchPolicy::closeIfStarted;
+      context.getRoot().getStore(NAMESPACE).getOrComputeIfAbsent("close", k -> resource);
+    }
   }
 
   /**
@@ -118,7 +147,10 @@ class EmbeddedElasticsearchPolicy {
 
     ObjectNode mappings = mapper().createObjectNode();
     mappings.withObject("/settings")
-        .put("number_of_replicas", 0);
+        .put("number_of_shards", 1)
+        .put("number_of_replicas", 0)
+        .put("refresh_interval", "-1")
+        .put("index.translog.durability", "async");
 
     ObjectNode properties = mappings.withObject("/mappings")
         .withObject("/properties");

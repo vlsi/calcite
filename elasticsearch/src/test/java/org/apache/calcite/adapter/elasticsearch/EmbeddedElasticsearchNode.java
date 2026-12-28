@@ -34,8 +34,11 @@ import org.elasticsearch.transport.Netty4Plugin;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
 
@@ -100,7 +103,7 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
         // allow multiple instances to run in parallel
         .put("transport.tcp.port", 0)
         .put("http.port", 0)
-        .put("network.host", "localhost")
+        .put("network.host", "127.0.0.1")
         .build();
 
     return create(settings);
@@ -150,12 +153,19 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
 
   @Override public void close() throws Exception {
     node.close();
-    // cleanup data dirs
+    // cleanup data dirs recursively after node releases file handles
     for (String name : Arrays.asList("path.data", "path.home")) {
-      if (node.settings().get(name) != null) {
-        File file = new File(node.settings().get(name));
-        if (file.exists()) {
-          file.delete();
+      final String dir = node.settings().get(name);
+      if (dir != null) {
+        final Path path = new File(dir).toPath();
+        if (Files.exists(path)) {
+          try (Stream<Path> walk = Files.walk(path)) {
+            walk.sorted(Comparator.reverseOrder())
+                .map(Path::toFile)
+                .forEach(File::delete);
+          } catch (IOException ignored) {
+            // Best-effort cleanup on exit
+          }
         }
       }
     }

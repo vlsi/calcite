@@ -45,6 +45,7 @@ import com.google.common.io.Resources;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
@@ -71,6 +72,7 @@ import static java.util.Objects.requireNonNull;
 /**
  * Testing Elasticsearch match query.
  */
+@ExtendWith(EmbeddedElasticsearchPolicy.CloseExtension.class)
 @ResourceLock(value = "elasticsearch-scrolls", mode = ResourceAccessMode.READ)
 class MatchTest {
 

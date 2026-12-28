@@ -8386,10 +8386,13 @@ public class SqlOperatorTest {
     final SqlOperatorFixture f = fixture();
     f.setFor(SqlStdOperatorTable.RAND, VmName.EXPAND);
     f.checkFails("^rand^", "Column 'RAND' not found in any table", false);
-    for (int i = 0; i < 100; i++) {
-      // Result must always be between 0 and 1, inclusive.
-      f.checkScalarApprox("rand()", "DOUBLE NOT NULL", isWithin(0.5, 0.5));
-    }
+    // Result must always be between 0 and 1, inclusive.
+    f.checkScalarApprox("rand()", "DOUBLE NOT NULL", isWithin(0.5, 0.5));
+    f.check(
+        "select count(*) from (values 1,2,3,4,5,6,7,8,9,10) as t(x)"
+            + " cross join (values 1,2,3,4,5,6,7,8,9,10) as u(y)"
+            + " where rand() between 0 and 1",
+        "BIGINT NOT NULL", "100");
   }
 
   @Test void testRandSeedFunc() {
@@ -8402,11 +8405,14 @@ public class SqlOperatorTest {
   @Test void testRandIntegerFunc() {
     final SqlOperatorFixture f = fixture();
     f.setFor(SqlStdOperatorTable.RAND_INTEGER, VmName.EXPAND);
-    for (int i = 0; i < 100; i++) {
-      // Result must always be between 0 and 10, inclusive.
-      f.checkScalarApprox("rand_integer(11)", "INTEGER NOT NULL",
-          isWithin(5.0, 5.0));
-    }
+    // Result must always be between 0 and 10, inclusive.
+    f.checkScalarApprox("rand_integer(11)", "INTEGER NOT NULL",
+        isWithin(5.0, 5.0));
+    f.check(
+        "select count(*) from (values 1,2,3,4,5,6,7,8,9,10) as t(x)"
+            + " cross join (values 1,2,3,4,5,6,7,8,9,10) as u(y)"
+            + " where rand_integer(11) between 0 and 10",
+        "BIGINT NOT NULL", "100");
   }
 
   /** Test case for
@@ -8417,10 +8423,13 @@ public class SqlOperatorTest {
     f.setFor(SqlLibraryOperators.RANDOM, VmName.EXPAND);
     f.checkFails("^random^", "Column 'RANDOM' not found in any table", false);
     Consumer<SqlOperatorFixture> consumer = fixture -> {
-      for (int i = 0; i < 100; i++) {
-        // Result must always be between 0 and 1, inclusive.
-        fixture.checkScalarApprox("random()", "DOUBLE NOT NULL", isWithin(0.5, 0.5));
-      }
+      // Result must always be between 0 and 1, inclusive.
+      fixture.checkScalarApprox("random()", "DOUBLE NOT NULL", isWithin(0.5, 0.5));
+      fixture.check(
+          "select count(*) from (values 1,2,3,4,5,6,7,8,9,10) as t(x)"
+              + " cross join (values 1,2,3,4,5,6,7,8,9,10) as u(y)"
+              + " where random() between 0 and 1",
+          "BIGINT NOT NULL", "100");
     };
     final List<SqlLibrary> libraries =
         list(SqlLibrary.POSTGRESQL, SqlLibrary.REDSHIFT);
@@ -18843,7 +18852,7 @@ public class SqlOperatorTest {
         SqlTester.ResultChecker resultChecker) {
       super.check(factory, queryWithCarets, typeChecker, parameterChecker, resultChecker);
       final RelDataTypeSystem typeSystem =
-          factory.typeSystemTransform.apply(RelDataTypeSystem.DEFAULT);
+          factory.getTypeFactory().getTypeSystem();
       final ConnectionFactory baseFactory =
           factory.connectionFactory
               .with(CalciteConnectionProperty.TYPE_SYSTEM, uri(FIELD));

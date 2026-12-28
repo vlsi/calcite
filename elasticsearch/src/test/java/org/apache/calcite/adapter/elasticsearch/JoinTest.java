@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableMap;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
@@ -42,6 +43,7 @@ import java.util.Map;
 /**
  * Testing Elasticsearch join query.
  */
+@ExtendWith(EmbeddedElasticsearchPolicy.CloseExtension.class)
 @ResourceLock(value = "elasticsearch-scrolls", mode = ResourceAccessMode.READ)
 public class JoinTest {
 

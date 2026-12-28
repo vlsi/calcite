@@ -269,9 +269,10 @@ public abstract class ConnectionFactories {
       final int cpus = Runtime.getRuntime().availableProcessors();
       poolConfig.setMaxTotal(Math.max(8, cpus * 2));
       poolConfig.setMaxIdle(Math.max(8, cpus));
-      this.dataSource =
-          new PoolingDataSource<>(
-              new GenericObjectPool<>(connectionFactory, poolConfig));
+      final GenericObjectPool<PoolableConnection> pool =
+          new GenericObjectPool<>(connectionFactory, poolConfig);
+      connectionFactory.setPool(pool);
+      this.dataSource = new PoolingDataSource<>(pool);
     }
 
     @Override public Connection createConnection() throws SQLException {

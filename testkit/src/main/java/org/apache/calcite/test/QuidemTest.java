@@ -79,7 +79,9 @@ import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -216,7 +218,13 @@ public abstract class QuidemTest {
             () -> "parent directory of " + firstFile);
     final List<String> paths = new ArrayList<>();
     final FilenameFilter filter = new PatternFilenameFilter(".*\\.iq$");
-    for (File f : Util.first(dir.listFiles(filter), new File[0])) {
+    final File[] files = Util.first(dir.listFiles(filter), new File[0]);
+    // Schedule the largest scripts first so parallel workers do not stall on
+    // a single long-running file at the tail of the suite.
+    Arrays.sort(files,
+        Comparator.comparingLong(File::length).reversed()
+            .thenComparing(File::getName));
+    for (File f : files) {
       paths.add(n2u(f.getAbsolutePath().substring(commonPrefixLength)));
     }
     return paths;

@@ -167,9 +167,8 @@ class RelToSqlConverterTest {
 
   private void assertPostgresqlSqlValid(String sql) {
     try {
-      final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
       final SchemaPlus defaultSchema =
-          CalciteAssert.addSchema(rootSchema, CalciteAssert.SchemaSpec.JDBC_FOODMART);
+          Sql.cachedSchema(CalciteAssert.SchemaSpec.JDBC_FOODMART);
       final Planner planner =
           getPlanner(null,
               PostgresqlSqlDialect.DEFAULT.configureParser(SqlParser.config()),

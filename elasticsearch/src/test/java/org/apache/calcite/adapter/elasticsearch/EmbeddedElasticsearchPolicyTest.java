@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableMap;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
@@ -38,6 +39,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 /**
  * Tests for {@link EmbeddedElasticsearchPolicy}.
  */
+@ExtendWith(EmbeddedElasticsearchPolicy.CloseExtension.class)
 @ResourceLock(value = "elasticsearch-scrolls", mode = ResourceAccessMode.READ)
 public class EmbeddedElasticsearchPolicyTest {
 

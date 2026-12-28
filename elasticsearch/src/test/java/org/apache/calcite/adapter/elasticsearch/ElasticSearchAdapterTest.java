@@ -34,6 +34,7 @@ import com.google.common.io.Resources;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
@@ -62,6 +63,7 @@ import static java.util.Objects.requireNonNull;
  * Set of tests for ES adapter. Uses real instance via {@link EmbeddedElasticsearchPolicy}. Document
  * source is local {@code zips-mini.json} file (located in test classpath).
  */
+@ExtendWith(EmbeddedElasticsearchPolicy.CloseExtension.class)
 @ResourceLock(value = "elasticsearch-scrolls", mode = ResourceAccessMode.READ)
 class ElasticSearchAdapterTest {
 
@@ -137,9 +139,13 @@ class ElasticSearchAdapterTest {
     return connection;
   }
 
+  private static final CalciteAssert.AssertThat POOLED_ASSERT =
+      CalciteAssert.that()
+          .with(ElasticSearchAdapterTest::createConnection)
+          .pooled();
+
   private CalciteAssert.AssertThat calciteAssert() {
-    return CalciteAssert.that()
-        .with(ElasticSearchAdapterTest::createConnection);
+    return POOLED_ASSERT;
   }
 
   /** Tests using a Calcite view. */

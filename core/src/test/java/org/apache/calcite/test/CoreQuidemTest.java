@@ -18,6 +18,16 @@ package org.apache.calcite.test;
 
 import org.apache.calcite.config.CalciteConnectionProperty;
 import org.apache.calcite.config.Lex;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Correlate;
+import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rex.RexCorrelVariable;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSubQuery;
+import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.sql.fun.SqlLibrary;
 import org.apache.calcite.sql.parser.impl.SqlParserImpl;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
@@ -197,6 +207,66 @@ public class CoreQuidemTest extends QuidemTest {
         }
       }
     };
+  }
+
+  @Override protected void checkRun(String path) throws Exception {
+    if (!useTopDownGeneralDecorrelator()
+        && CoreQuidemTest2.NON_DECORRELATOR_FILES.contains(path)) {
+      final boolean[] sawDecorrelationInput = {false};
+      try (Hook.Closeable ignored =
+               Hook.CONVERTED.addThread((RelNode rel) -> {
+                 if (!sawDecorrelationInput[0] && needsDecorrelatorCheck(rel)) {
+                   sawDecorrelationInput[0] = true;
+                 }
+               })) {
+        super.checkRun(path);
+      }
+      if (sawDecorrelationInput[0]) {
+        throw new AssertionError(path
+            + " contains a subquery, correlation, or LEFT_MARK join;"
+            + " remove it from CoreQuidemTest2.NON_DECORRELATOR_FILES");
+      }
+      return;
+    }
+    super.checkRun(path);
+  }
+
+  private static boolean needsDecorrelatorCheck(RelNode root) {
+    final boolean[] found = {false};
+    final RexShuttle rexFinder = new RexShuttle() {
+      @Override public RexNode visitCorrelVariable(
+          RexCorrelVariable correlVariable) {
+        found[0] = true;
+        return correlVariable;
+      }
+
+      @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
+        found[0] = true;
+        return subQuery;
+      }
+    };
+    final RelVisitor visitor = new RelVisitor() {
+      @Override public void visit(RelNode node, int ordinal,
+          @Nullable RelNode parent) {
+        if (found[0]) {
+          return;
+        }
+        if (node instanceof Correlate
+            || !node.getVariablesSet().isEmpty()
+            || (node instanceof Join
+                && ((Join) node).getJoinType() == JoinRelType.LEFT_MARK)) {
+          found[0] = true;
+          return;
+        }
+        node.accept(rexFinder);
+        if (found[0]) {
+          return;
+        }
+        super.visit(node, ordinal, parent);
+      }
+    };
+    visitor.go(root);
+    return found[0];
   }
 
   /** Override settings for "sql/misc.iq". */
