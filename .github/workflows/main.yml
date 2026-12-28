@@ -139,7 +139,7 @@ jobs:
         with:
           job-id: test
           remote-build-cache-proxy-enabled: false
-          arguments: ${{ env.DEVELOCITY_ACCESS_KEY != '' && '--scan' || '' }} --no-daemon ${{ runner.os == 'macOS' && '--max-workers=2 -PmaxParallelTestTasks=1' || '-PmaxParallelTestTasks=2' }} -Pguava.version=${{ matrix.guava }} ${{ !matrix.style && '-PskipAutostyle -PskipCheckstyle -PskipJandex -x rat' || '' }} ${{ matrix.avatica == 'main' && '-Pcalcite.avatica.version=1.0.0-dev-main-SNAPSHOT -PenableMavenLocal' || '' }} ${{ matrix.style && 'tasks build' || 'check' }} :buildSqllineClasspath ${{ matrix.javadoc && 'javadoc' || '' }}
+          arguments: ${{ env.DEVELOCITY_ACCESS_KEY != '' && '--scan' || '' }} --no-daemon ${{ runner.os == 'macOS' && '--max-workers=2' || '' }} -Pguava.version=${{ matrix.guava }} ${{ !matrix.style && '-PskipAutostyle -PskipCheckstyle -PskipJandex -x rat' || '' }} ${{ matrix.avatica == 'main' && '-Pcalcite.avatica.version=1.0.0-dev-main-SNAPSHOT -PenableMavenLocal' || '' }} ${{ matrix.style && 'tasks build' || 'check' }} :buildSqllineClasspath ${{ matrix.javadoc && 'javadoc' || '' }}
           properties: |
             org.gradle.java.installations.auto-download=false
             org.gradle.vfs.watch=false

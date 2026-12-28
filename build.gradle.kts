@@ -164,18 +164,10 @@ abstract class TestExecutionSlotService :
     org.gradle.api.services.BuildService<org.gradle.api.services.BuildServiceParameters.None>
 
 val maxParallelTestTasks = props.int("maxParallelTestTasks", default = 1)
-val testSlotA =
-    gradle.sharedServices.registerIfAbsent("testSlotA", TestExecutionSlotService::class.java) {
-        maxParallelUsages.set(1)
+val testExecutionSlot =
+    gradle.sharedServices.registerIfAbsent("testExecutionSlot", TestExecutionSlotService::class.java) {
+        maxParallelUsages.set(maxParallelTestTasks)
     }
-val testSlotB =
-    gradle.sharedServices.registerIfAbsent("testSlotB", TestExecutionSlotService::class.java) {
-        maxParallelUsages.set(1)
-    }
-val testSlotAModules = setOf(
-    ":plus", ":file", ":innodb", ":mongodb",
-    ":piglet", ":redis", ":druid", ":kafka", ":example:csv"
-)
 
 val lastEditYear by extra(lastEditYear())
 
@@ -1123,16 +1115,7 @@ allprojects {
                 excludeIntellijGenerated()
             }
             configureEach<Test> {
-                if (maxParallelTestTasks <= 1) {
-                    usesService(testSlotA)
-                } else if (project.path == ":core") {
-                    usesService(testSlotA)
-                    usesService(testSlotB)
-                } else if (project.path in testSlotAModules) {
-                    usesService(testSlotA)
-                } else {
-                    usesService(testSlotB)
-                }
+                usesService(testExecutionSlot)
                 outputs.cacheIf("test results depend on the database configuration, so we shouldn't cache it") {
                     false
                 }
@@ -1156,10 +1139,6 @@ allprojects {
                 passProperty("java.awt.headless")
                 passProperty("junit.jupiter.execution.parallel.enabled", "true")
                 passProperty("junit.jupiter.execution.parallel.mode.default", "concurrent")
-                if (maxParallelTestTasks >= 2 && project.path != ":core") {
-                    passProperty("junit.jupiter.execution.parallel.config.strategy", "fixed")
-                    passProperty("junit.jupiter.execution.parallel.config.fixed.parallelism", "2")
-                }
                 passProperty("junit.jupiter.execution.timeout.default", "5 m")
                 passProperty("user.language", "TR")
                 passProperty("user.country", "tr")

@@ -93,6 +93,10 @@ import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.extension.AfterEachCallback;
+import org.junit.jupiter.api.extension.BeforeEachCallback;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -102,10 +106,15 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.text.SimpleDateFormat;
@@ -126,6 +135,7 @@ import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import static org.apache.calcite.linq4j.Nullness.castNonNull;
 import static org.apache.calcite.linq4j.tree.Expressions.list;
 import static org.apache.calcite.rel.type.RelDataTypeImpl.NON_NULLABLE_SUFFIX;
 import static org.apache.calcite.sql.fun.SqlStdOperatorTable.PI;
@@ -219,6 +229,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * </ul>
  */
 @Execution(ExecutionMode.CONCURRENT)
+@ExtendWith(SqlOperatorTest.BatchFlushExtension.class)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @SuppressWarnings("MethodCanBeStatic")
 public class SqlOperatorTest {
@@ -18821,6 +18832,26 @@ public class SqlOperatorTest {
   }
 
   /**
+   * JUnit 5 extension that enables per-thread multi-column batching of scalar
+   * queries inside {@link SqlOperatorTest} and flushes pending batches at the
+   * end of each test method.
+   */
+  public static class BatchFlushExtension
+      implements BeforeEachCallback, AfterEachCallback {
+    @Override public void beforeEach(ExtensionContext context) {
+      TesterImpl.beginBatch();
+    }
+
+    @Override public void afterEach(ExtensionContext context) {
+      if (context.getExecutionException().isPresent()) {
+        TesterImpl.clearBatch();
+      } else {
+        TesterImpl.flushAndClearBatch();
+      }
+    }
+  }
+
+  /**
    * Implementation of {@link org.apache.calcite.sql.test.SqlTester} based on a
    * JDBC connection.
    */
@@ -18831,6 +18862,21 @@ public class SqlOperatorTest {
      * system. */
     public static final TryThreadLocal<RelDataTypeSystem> THREAD_TYPE_SYSTEM =
         TryThreadLocal.of(RelDataTypeSystem.DEFAULT);
+
+    private static final ThreadLocal<@Nullable ScalarBatch> ACTIVE_BATCH =
+        new ThreadLocal<>();
+
+    private static final int MAX_BATCH_SIZE = 48;
+    private static final int MAX_BATCH_PARAMS = 128;
+    private static final int MAX_BATCH_SQL_LENGTH = 12288;
+    private static final int MAX_SINGLE_SQL_LENGTH = 2048;
+
+    /** Expressions containing subqueries or quantified collection operators
+     * expand into joins/correlates, so batching them would create wide join
+     * trees in VolcanoPlanner. Seeded {@code RAND}/{@code RAND_INTEGER}
+     * functions share per-query RNG state. */
+    private static final Pattern UNBATCHABLE_EXPR_PATTERN =
+        Pattern.compile("(?i)\\b(select|some|any|all|exists|rand|rand_integer)\\b");
 
     private static final Field FIELD =
         Types.lookupField(TesterImpl.class, "THREAD_TYPE_SYSTEM");
@@ -18849,6 +18895,22 @@ public class SqlOperatorTest {
     public TesterImpl() {
     }
 
+    static void beginBatch() {
+      ACTIVE_BATCH.set(new ScalarBatch());
+    }
+
+    static void flushAndClearBatch() {
+      final ScalarBatch batch = ACTIVE_BATCH.get();
+      ACTIVE_BATCH.remove();
+      if (batch != null) {
+        batch.flushAll();
+      }
+    }
+
+    static void clearBatch() {
+      ACTIVE_BATCH.remove();
+    }
+
     protected void checkValidationOnly(SqlTestFactory factory, String queryWithCarets,
         SqlTester.TypeChecker typeChecker,
         SqlTester.ParameterChecker parameterChecker,
@@ -18861,28 +18923,582 @@ public class SqlOperatorTest {
         SqlTester.ParameterChecker parameterChecker,
         SqlTester.ResultChecker resultChecker) {
       super.check(factory, queryWithCarets, typeChecker, parameterChecker, resultChecker);
-      final RelDataTypeSystem typeSystem =
-          factory.getTypeFactory().getTypeSystem();
+      final StringAndPos sap = StringAndPos.of(queryWithCarets);
+      final ScalarBatch batch = ACTIVE_BATCH.get();
+      if (batch != null
+          && !hasAnyHookHandlers()
+          && resultChecker != SqlTests.ANY_RESULT_CHECKER
+          && !(resultChecker instanceof ValueOrExceptionResultChecker)
+          && batch.tryAdd(factory, queryWithCarets, sap.sql, resultChecker)) {
+        return;
+      }
+      executeSingle(factory, queryWithCarets, sap.sql, resultChecker);
+    }
+
+    private static boolean hasAnyHookHandlers() {
+      for (Hook hook : Hook.values()) {
+        if (hook.hasHandlers()) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private static ConnectionFactory connectionFactoryFor(
+        SqlTestFactory factory, RelDataTypeSystem typeSystem) {
       final ConnectionFactory baseFactory =
           factory.connectionFactory
               .with(CalciteConnectionProperty.TYPE_SYSTEM, uri(FIELD));
-      final ConnectionFactory connectionFactory;
       try {
-        connectionFactory =
-            CONNECTION_POOLS.get(Pair.of(baseFactory, typeSystem),
-                () -> ConnectionFactories.pool(baseFactory));
+        return CONNECTION_POOLS.get(Pair.of(baseFactory, typeSystem),
+            () -> ConnectionFactories.pool(baseFactory));
       } catch (ExecutionException e) {
         throw TestUtil.rethrow(e);
       }
+    }
+
+    private static void executeSingle(SqlTestFactory factory,
+        String queryWithCarets, String sql,
+        SqlTester.ResultChecker resultChecker) {
+      final RelDataTypeSystem typeSystem =
+          factory.getTypeFactory().getTypeSystem();
+      final ConnectionFactory connectionFactory =
+          connectionFactoryFor(factory, typeSystem);
       try (TryThreadLocal.Memo ignore = THREAD_TYPE_SYSTEM.push(typeSystem);
            Connection connection = connectionFactory.createConnection();
-           Statement statement = connection.createStatement()) {
-        final StringAndPos sap = StringAndPos.of(queryWithCarets);
-        final ResultSet resultSet =
-            statement.executeQuery(sap.sql);
+           Statement statement = connection.createStatement();
+           ResultSet resultSet = statement.executeQuery(sql)) {
         resultChecker.checkResult(queryWithCarets, resultSet);
       } catch (Exception e) {
         throw TestUtil.rethrow(e);
+      }
+    }
+
+    /** Per-thread accumulator that batches single-row scalar queries into
+     * multi-column queries for the same {@link SqlTestFactory}. Any exception
+     * or assertion failure during batched execution falls back to individual
+     * execution so failure diagnostics stay exact. */
+    private static final class ScalarBatch {
+      private @Nullable SqlTestFactory factory;
+      private final List<ValuesEntry> valuesEntries = new ArrayList<>();
+      private int valuesSqlLength;
+      private final List<SelectEntry> selectEntries = new ArrayList<>();
+      private int selectSqlLength;
+      private int selectParamCount;
+
+      boolean tryAdd(SqlTestFactory factory, String queryWithCarets, String sql,
+          SqlTester.ResultChecker resultChecker) {
+        if (sql.length() > MAX_SINGLE_SQL_LENGTH
+            || sql.contains("--")
+            || sql.contains("/*")) {
+          return false;
+        }
+        final String valuesExpr = extractValuesExpr(sql);
+        if (valuesExpr != null
+            && !UNBATCHABLE_EXPR_PATTERN.matcher(valuesExpr).find()) {
+          if (this.factory != null && this.factory != factory) {
+            flushAll();
+          }
+          this.factory = factory;
+          if (!valuesEntries.isEmpty()
+              && (valuesEntries.size() >= MAX_BATCH_SIZE
+                  || valuesSqlLength + valuesExpr.length() > MAX_BATCH_SQL_LENGTH)) {
+            flushValues();
+          }
+          valuesEntries.add(
+              new ValuesEntry(queryWithCarets, sql, valuesExpr, resultChecker));
+          valuesSqlLength += valuesExpr.length() + 2;
+          return true;
+        }
+        final ParsedSelect parsed = extractSelectFromValues(sql);
+        if (parsed != null
+            && !UNBATCHABLE_EXPR_PATTERN.matcher(parsed.selectExpr).find()) {
+          if (this.factory != null && this.factory != factory) {
+            flushAll();
+          }
+          this.factory = factory;
+          if (!selectEntries.isEmpty()
+              && (selectEntries.size() >= MAX_BATCH_SIZE
+                  || selectParamCount + parsed.paramCount > MAX_BATCH_PARAMS
+                  || selectSqlLength + sql.length() > MAX_BATCH_SQL_LENGTH)) {
+            flushSelect();
+          }
+          selectEntries.add(
+              new SelectEntry(queryWithCarets, sql, parsed, resultChecker));
+          selectSqlLength += sql.length();
+          selectParamCount += parsed.paramCount;
+          return true;
+        }
+        return false;
+      }
+
+      void flushAll() {
+        flushValues();
+        flushSelect();
+        factory = null;
+      }
+
+      private void flushValues() {
+        final SqlTestFactory f = this.factory;
+        if (f == null || valuesEntries.isEmpty()) {
+          valuesEntries.clear();
+          valuesSqlLength = 0;
+          return;
+        }
+        final List<ValuesEntry> batch = new ArrayList<>(valuesEntries);
+        valuesEntries.clear();
+        valuesSqlLength = 0;
+        if (batch.size() == 1) {
+          final ValuesEntry e = batch.get(0);
+          executeSingle(f, e.queryWithCarets, e.sql, e.resultChecker);
+          return;
+        }
+        final StringBuilder sb = new StringBuilder(valuesSqlLength + 16);
+        sb.append("values (");
+        for (int i = 0; i < batch.size(); i++) {
+          if (i > 0) {
+            sb.append(", ");
+          }
+          sb.append(batch.get(i).expr);
+        }
+        sb.append(')');
+        executeBatch(f, sb.toString(), batch);
+      }
+
+      private void flushSelect() {
+        final SqlTestFactory f = this.factory;
+        if (f == null || selectEntries.isEmpty()) {
+          selectEntries.clear();
+          selectSqlLength = 0;
+          selectParamCount = 0;
+          return;
+        }
+        final List<SelectEntry> batch = new ArrayList<>(selectEntries);
+        selectEntries.clear();
+        selectSqlLength = 0;
+        selectParamCount = 0;
+        if (batch.size() == 1) {
+          final SelectEntry e = batch.get(0);
+          executeSingle(f, e.queryWithCarets, e.sql, e.resultChecker);
+          return;
+        }
+        final StringBuilder selectClause = new StringBuilder();
+        final StringBuilder valuesClause = new StringBuilder();
+        final StringBuilder aliasClause = new StringBuilder();
+        for (int i = 0; i < batch.size(); i++) {
+          final ParsedSelect p = batch.get(i).parsed;
+          final String renamed = renameParams(p.selectExpr, p.paramCount, i);
+          if (renamed == null) {
+            for (SelectEntry entry : batch) {
+              executeSingle(f, entry.queryWithCarets, entry.sql,
+                  entry.resultChecker);
+            }
+            return;
+          }
+          if (i > 0) {
+            selectClause.append(", ");
+            valuesClause.append(", ");
+            aliasClause.append(", ");
+          }
+          selectClause.append(renamed);
+          valuesClause.append(p.valuesList);
+          for (int k = 0; k < p.paramCount; k++) {
+            if (k > 0) {
+              aliasClause.append(", ");
+            }
+            aliasClause.append('q').append(i).append("_p").append(k);
+          }
+        }
+        final String combinedSql = "select " + selectClause
+            + " from (values (" + valuesClause + ")) as t(" + aliasClause + ")";
+        executeBatch(f, combinedSql, batch);
+      }
+
+      private static void executeBatch(SqlTestFactory factory,
+          String combinedSql, List<? extends BatchEntry> batch) {
+        final RelDataTypeSystem typeSystem =
+            factory.getTypeFactory().getTypeSystem();
+        final ConnectionFactory connectionFactory =
+            connectionFactoryFor(factory, typeSystem);
+        try (TryThreadLocal.Memo ignore = THREAD_TYPE_SYSTEM.push(typeSystem);
+             Connection connection = connectionFactory.createConnection();
+             Statement statement = connection.createStatement();
+             ResultSet rs = statement.executeQuery(combinedSql)) {
+          if (!rs.next()) {
+            throw new IllegalStateException("Batched query returned 0 rows");
+          }
+          final SingleColumnResultSetHandler rsHandler =
+              new SingleColumnResultSetHandler(rs, rs.getMetaData());
+          final ResultSet proxyRs =
+              (ResultSet) Proxy.newProxyInstance(
+                  ResultSet.class.getClassLoader(),
+                  new Class<?>[] {ResultSet.class},
+                  rsHandler);
+          for (int i = 0; i < batch.size(); i++) {
+            final BatchEntry entry = batch.get(i);
+            rsHandler.reset(i + 1);
+            entry.resultChecker.checkResult(entry.queryWithCarets, proxyRs);
+          }
+          if (rs.next()) {
+            throw new IllegalStateException("Batched query returned >1 rows");
+          }
+        } catch (Throwable t) {
+          for (BatchEntry entry : batch) {
+            executeSingle(factory, entry.queryWithCarets, entry.sql,
+                entry.resultChecker);
+          }
+        }
+      }
+    }
+
+    /** Base class for queued scalar queries. */
+    private abstract static class BatchEntry {
+      final String queryWithCarets;
+      final String sql;
+      final SqlTester.ResultChecker resultChecker;
+
+      BatchEntry(String queryWithCarets, String sql,
+          SqlTester.ResultChecker resultChecker) {
+        this.queryWithCarets = queryWithCarets;
+        this.sql = sql;
+        this.resultChecker = resultChecker;
+      }
+    }
+
+    /** Queued {@code values (<expr>)} query. */
+    private static final class ValuesEntry extends BatchEntry {
+      final String expr;
+
+      ValuesEntry(String queryWithCarets, String sql, String expr,
+          SqlTester.ResultChecker resultChecker) {
+        super(queryWithCarets, sql, resultChecker);
+        this.expr = expr;
+      }
+    }
+
+    /** Parsed {@code select <expr> from (values (<vals>)) as t(p0, ...)} query. */
+    private static final class ParsedSelect {
+      final String selectExpr;
+      final String valuesList;
+      final int paramCount;
+
+      ParsedSelect(String selectExpr, String valuesList, int paramCount) {
+        this.selectExpr = selectExpr;
+        this.valuesList = valuesList;
+        this.paramCount = paramCount;
+      }
+    }
+
+    /** Queued {@code select ... from (values (...)) as t(p0, ...)} query. */
+    private static final class SelectEntry extends BatchEntry {
+      final ParsedSelect parsed;
+
+      SelectEntry(String queryWithCarets, String sql, ParsedSelect parsed,
+          SqlTester.ResultChecker resultChecker) {
+        super(queryWithCarets, sql, resultChecker);
+        this.parsed = parsed;
+      }
+    }
+
+    private static @Nullable String extractValuesExpr(String sql) {
+      if (!sql.startsWith("values (") || !sql.endsWith(")")) {
+        return null;
+      }
+      if (!isSingleBalancedParens(sql, 7, sql.length() - 1)) {
+        return null;
+      }
+      return sql.substring(8, sql.length() - 1);
+    }
+
+    private static @Nullable ParsedSelect extractSelectFromValues(String sql) {
+      if (!sql.startsWith("select ") || !sql.endsWith(")")) {
+        return null;
+      }
+      final String asToken = ")) as t(";
+      final int asIdx = sql.lastIndexOf(asToken);
+      if (asIdx < 0) {
+        return null;
+      }
+      final String aliasPart =
+          sql.substring(asIdx + asToken.length(), sql.length() - 1);
+      final int paramCount = parseSequentialParamCount(aliasPart);
+      if (paramCount <= 0) {
+        return null;
+      }
+      final String fromToken = " from (values (";
+      final int fromIdx = findTopLevelToken(sql, 7, asIdx, fromToken);
+      if (fromIdx < 0) {
+        return null;
+      }
+      final int openParen = fromIdx + fromToken.length() - 1;
+      if (!isSingleBalancedParens(sql, openParen, asIdx)) {
+        return null;
+      }
+      final String selectExpr = sql.substring(7, fromIdx);
+      if (selectExpr.contains("\"p") || selectExpr.contains("`p")) {
+        return null;
+      }
+      final String valuesList =
+          sql.substring(fromIdx + fromToken.length(), asIdx);
+      return new ParsedSelect(selectExpr, valuesList, paramCount);
+    }
+
+    private static int parseSequentialParamCount(String aliasPart) {
+      int count = 0;
+      int pos = 0;
+      final int len = aliasPart.length();
+      while (pos < len) {
+        final String expected = "p" + count;
+        if (!aliasPart.startsWith(expected, pos)) {
+          return -1;
+        }
+        pos += expected.length();
+        count++;
+        if (pos == len) {
+          return count;
+        }
+        if (!aliasPart.startsWith(", ", pos)) {
+          return -1;
+        }
+        pos += 2;
+      }
+      return -1;
+    }
+
+    private static boolean isSingleBalancedParens(
+        String sql, int openIdx, int closeIdx) {
+      int depth = 0;
+      char quote = 0;
+      for (int i = openIdx; i <= closeIdx; i++) {
+        final char c = sql.charAt(i);
+        if (quote != 0) {
+          if (c == quote) {
+            if (i + 1 <= closeIdx && sql.charAt(i + 1) == quote) {
+              i++;
+            } else {
+              quote = 0;
+            }
+          }
+          continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+          quote = c;
+        } else if (c == '(') {
+          depth++;
+        } else if (c == ')') {
+          depth--;
+          if (depth == 0) {
+            return i == closeIdx;
+          }
+          if (depth < 0) {
+            return false;
+          }
+        }
+      }
+      return false;
+    }
+
+    private static int findTopLevelToken(
+        String sql, int start, int end, String token) {
+      int depth = 0;
+      char quote = 0;
+      for (int i = start; i < end; i++) {
+        final char c = sql.charAt(i);
+        if (quote != 0) {
+          if (c == quote) {
+            if (i + 1 < end && sql.charAt(i + 1) == quote) {
+              i++;
+            } else {
+              quote = 0;
+            }
+          }
+          continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+          quote = c;
+        } else if (c == '(') {
+          depth++;
+        } else if (c == ')') {
+          depth--;
+          if (depth < 0) {
+            return -1;
+          }
+        } else if (depth == 0) {
+          if (c == ',') {
+            return -1;
+          }
+          if (sql.startsWith(token, i)) {
+            return i;
+          }
+        }
+      }
+      return -1;
+    }
+
+    private static @Nullable String renameParams(
+        String expr, int paramCount, int itemIdx) {
+      final StringBuilder out = new StringBuilder(expr.length() + 16);
+      final int len = expr.length();
+      char quote = 0;
+      int i = 0;
+      while (i < len) {
+        final char c = expr.charAt(i);
+        if (quote != 0) {
+          out.append(c);
+          if (c == quote) {
+            if (i + 1 < len && expr.charAt(i + 1) == quote) {
+              out.append(expr.charAt(i + 1));
+              i++;
+            } else {
+              quote = 0;
+            }
+          }
+          i++;
+          continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+          quote = c;
+          out.append(c);
+          i++;
+          continue;
+        }
+        if (isIdentStart(c)) {
+          final int start = i;
+          i++;
+          while (i < len && isIdentPart(expr.charAt(i))) {
+            i++;
+          }
+          final String ident = expr.substring(start, i);
+          final boolean precededByDot = start > 0 && expr.charAt(start - 1) == '.';
+          if (!precededByDot) {
+            if ((ident.equals("t") || ident.equals("T"))
+                && i < len && expr.charAt(i) == '.') {
+              return null;
+            }
+            if (ident.length() >= 4
+                && (ident.charAt(0) == 'q' || ident.charAt(0) == 'Q')
+                && ident.contains("_p")) {
+              return null;
+            }
+            if (ident.length() >= 2 && ident.charAt(0) == 'p') {
+              final int num = parseNonNegativeInt(ident, 1);
+              if (num >= 0 && num < paramCount
+                  && (i >= len || expr.charAt(i) != '(')) {
+                out.append('q').append(itemIdx).append("_p").append(num);
+                continue;
+              }
+            }
+          }
+          out.append(ident);
+          continue;
+        }
+        out.append(c);
+        i++;
+      }
+      return out.toString();
+    }
+
+    private static boolean isIdentStart(char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
+
+    private static boolean isIdentPart(char c) {
+      return isIdentStart(c) || (c >= '0' && c <= '9');
+    }
+
+    private static int parseNonNegativeInt(String s, int offset) {
+      int value = 0;
+      for (int i = offset; i < s.length(); i++) {
+        final char c = s.charAt(i);
+        if (c < '0' || c > '9') {
+          return -1;
+        }
+        value = value * 10 + (c - '0');
+        if (value > 10000) {
+          return -1;
+        }
+      }
+      return value;
+    }
+
+    /** Presents column {@code colIndex} of a single-row {@link ResultSet} as
+     * an independent 1-column, 1-row {@link ResultSet}. */
+    private static final class SingleColumnResultSetHandler
+        implements InvocationHandler {
+      private final ResultSet delegate;
+      private final ResultSetMetaData proxyMetaData;
+      private int colIndex;
+      private boolean rowConsumed;
+
+      SingleColumnResultSetHandler(ResultSet delegate,
+          ResultSetMetaData metaData) {
+        this.delegate = delegate;
+        this.proxyMetaData =
+            (ResultSetMetaData) Proxy.newProxyInstance(
+                ResultSetMetaData.class.getClassLoader(),
+                new Class<?>[] {ResultSetMetaData.class},
+                (proxy, method, args) -> invokeMetaData(metaData, method, args));
+      }
+
+      void reset(int colIndex) {
+        this.colIndex = colIndex;
+        this.rowConsumed = false;
+      }
+
+      private @Nullable Object invokeMetaData(ResultSetMetaData metaData,
+          Method method, @Nullable Object @Nullable [] args) throws Throwable {
+        if ("getColumnCount".equals(method.getName())) {
+          return 1;
+        }
+        final Class<?>[] params = method.getParameterTypes();
+        if (args != null && params.length == 1 && params[0] == int.class) {
+          if (!Integer.valueOf(1).equals(args[0])) {
+            throw new IllegalStateException(
+                "Unexpected column index: " + args[0]);
+          }
+          final @Nullable Object[] mapped = new @Nullable Object[] {colIndex};
+          return invokeUnwrapped(method, metaData, mapped);
+        }
+        return invokeUnwrapped(method, metaData, args);
+      }
+
+      @Override public @Nullable Object invoke(Object proxy, Method method,
+          @Nullable Object @Nullable [] args) throws Throwable {
+        final String name = method.getName();
+        if ("next".equals(name)) {
+          if (!rowConsumed) {
+            rowConsumed = true;
+            return Boolean.TRUE;
+          }
+          return Boolean.FALSE;
+        }
+        if ("close".equals(name)) {
+          return castNonNull(null);
+        }
+        if ("getMetaData".equals(name)) {
+          return proxyMetaData;
+        }
+        final Class<?>[] params = method.getParameterTypes();
+        if (args != null && name.startsWith("get")
+            && params.length >= 1 && params[0] == int.class) {
+          if (!Integer.valueOf(1).equals(args[0])) {
+            throw new IllegalStateException(
+                "Unexpected column index: " + args[0]);
+          }
+          final @Nullable Object[] mapped = args.clone();
+          mapped[0] = colIndex;
+          return invokeUnwrapped(method, delegate, mapped);
+        }
+        return invokeUnwrapped(method, delegate, args);
+      }
+
+      private static @Nullable Object invokeUnwrapped(Method method,
+          Object target, @Nullable Object @Nullable [] args) throws Throwable {
+        try {
+          return method.invoke(target, args);
+        } catch (InvocationTargetException e) {
+          throw e.getTargetException();
+        }
       }
     }
   }

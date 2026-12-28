@@ -113,6 +113,31 @@ public class FixtureTest {
         "Query: values (1 + 2)", "\"DATE\"", "\"INTEGER NOT NULL\"");
   }
 
+  /** Verifies that {@link SqlOperatorTest.BatchFlushExtension} batches valid
+   * scalar checks and still reports the exact failing query on mismatch. */
+  @Test void testOperatorFixtureBatchedFailureAttribution() {
+    final SqlOperatorFixture f = Fixtures.forOperators(true);
+    SqlOperatorTest.TesterImpl.beginBatch();
+    try {
+      f.checkScalarExact("1 + 2", "INTEGER NOT NULL", "3");
+      f.checkBoolean("2 < 5", true);
+      f.checkNull("cast(null as integer)");
+    } finally {
+      SqlOperatorTest.TesterImpl.flushAndClearBatch();
+    }
+
+    SqlOperatorTest.TesterImpl.beginBatch();
+    try {
+      f.checkScalarExact("1 + 2", "INTEGER NOT NULL", "3");
+      f.checkScalarExact("2 + 2", "INTEGER NOT NULL", "5");
+      f.checkBoolean("3 < 5", true);
+      assertFails(SqlOperatorTest.TesterImpl::flushAndClearBatch,
+          "Query: values (2 + 2)", "\"5\"", "\"4\"");
+    } finally {
+      SqlOperatorTest.TesterImpl.clearBatch();
+    }
+  }
+
   static void assertFails(Runnable runnable, String msg, String expected, String actual) {
     try {
       runnable.run();
