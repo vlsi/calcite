@@ -681,8 +681,11 @@ public class CalciteMetaImpl extends MetaImpl {
    * {@link Hook#STRING_TO_QUERY} hook chance to override. */
   private static CalcitePrepare.Query<Object> toQuery(
           Context context, String sql) {
-    final Holder<CalcitePrepare.Query<Object>> queryHolder =
-        Holder.of(CalcitePrepare.Query.of(sql));
+    final CalcitePrepare.Query<Object> query = CalcitePrepare.Query.of(sql);
+    if (!Hook.STRING_TO_QUERY.hasHandlers()) {
+      return query;
+    }
+    final Holder<CalcitePrepare.Query<Object>> queryHolder = Holder.of(query);
     final FrameworkConfig config = Frameworks.newConfigBuilder()
         .parserConfig(SqlParser.Config.DEFAULT)
         .defaultSchema(context.getRootSchema().plus())

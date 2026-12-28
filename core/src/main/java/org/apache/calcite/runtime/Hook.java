@@ -206,6 +206,12 @@ public enum Hook {
     };
   }
 
+  /** Returns whether any global or thread-local handlers are registered for
+   * this Hook. */
+  public boolean hasHandlers() {
+    return !handlers.isEmpty() || !threadHandlers.get().isEmpty();
+  }
+
   /** Runs all handlers registered for this Hook, with the given argument. */
   public void run(Object arg) {
     for (Consumer<Object> handler : handlers) {

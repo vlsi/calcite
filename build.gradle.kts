@@ -173,10 +173,9 @@ val testSlotB =
         maxParallelUsages.set(1)
     }
 val testSlotAModules = setOf(
-    ":plus", ":babel", ":file", ":innodb", ":mongodb",
+    ":plus", ":file", ":innodb", ":mongodb",
     ":piglet", ":redis", ":druid", ":kafka", ":example:csv"
 )
-val jitHeavyTestModules = setOf(":core", ":plus", ":babel", ":elasticsearch")
 
 val lastEditYear by extra(lastEditYear())
 
@@ -1148,9 +1147,6 @@ allprojects {
                 }
                 exclude("**/*Suite*")
                 jvmArgs("-Xmx1536m", "-XX:+UseParallelGC")
-                if (project.path !in jitHeavyTestModules) {
-                    jvmArgs("-XX:TieredStopAtLevel=1")
-                }
                 jvmArgs("-Djdk.net.URLClassPath.disableClassPathURLCheck=true")
                 // Pass the property to tests
                 fun passProperty(name: String, default: String? = null) {

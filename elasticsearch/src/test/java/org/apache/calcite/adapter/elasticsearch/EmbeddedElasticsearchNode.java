@@ -53,10 +53,14 @@ import static java.util.Objects.requireNonNull;
 class EmbeddedElasticsearchNode implements AutoCloseable {
 
   private final Node node;
+  private final Path dataDir;
+  private final Path homeDir;
   private volatile boolean isStarted;
 
-  private EmbeddedElasticsearchNode(Node node) {
+  private EmbeddedElasticsearchNode(Node node, Path dataDir, Path homeDir) {
     this.node = requireNonNull(node, "node");
+    this.dataDir = requireNonNull(dataDir, "dataDir");
+    this.homeDir = requireNonNull(homeDir, "homeDir");
   }
 
   /**
@@ -67,10 +71,11 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
    * @return instance that needs to be explicitly started (using
    * {@link #start()})
    */
-  private static EmbeddedElasticsearchNode create(Settings settings) {
+  private static EmbeddedElasticsearchNode create(Settings settings,
+      Path dataDir, Path homeDir) {
     // ensure PainlessPlugin is installed or otherwise scripted fields would not work
     Node node = new LocalNode(settings, Arrays.asList(Netty4Plugin.class, PainlessPlugin.class));
-    return new EmbeddedElasticsearchNode(node);
+    return new EmbeddedElasticsearchNode(node, dataDir, homeDir);
   }
 
   /**
@@ -83,21 +88,21 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
    * @return instance; needs to be explicitly started using {@link #start()}
    */
   public static synchronized EmbeddedElasticsearchNode create() {
-    File data;
-    File home;
+    Path data;
+    Path home;
     try {
-      data = Files.createTempDirectory("es-data").toFile();
-      data.deleteOnExit();
-      home = Files.createTempDirectory("es-home").toFile();
-      home.deleteOnExit();
+      data = Files.createTempDirectory("es-data");
+      data.toFile().deleteOnExit();
+      home = Files.createTempDirectory("es-home");
+      home.toFile().deleteOnExit();
     } catch (IOException e) {
       throw TestUtil.rethrow(e);
     }
 
     Settings settings = Settings.builder()
         .put("node.name", "fake-elastic")
-        .put("path.home", home.getAbsolutePath())
-        .put("path.data", data.getAbsolutePath())
+        .put("path.home", home.toAbsolutePath().toString())
+        .put("path.data", data.toAbsolutePath().toString())
         .put("http.type", "netty4")
         .put("discovery.type", "single-node")
         // allow multiple instances to run in parallel
@@ -106,7 +111,7 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
         .put("network.host", "127.0.0.1")
         .build();
 
-    return create(settings);
+    return create(settings, data, home);
   }
 
   /** Starts the current node. */
@@ -154,18 +159,14 @@ class EmbeddedElasticsearchNode implements AutoCloseable {
   @Override public void close() throws Exception {
     node.close();
     // cleanup data dirs recursively after node releases file handles
-    for (String name : Arrays.asList("path.data", "path.home")) {
-      final String dir = node.settings().get(name);
-      if (dir != null) {
-        final Path path = new File(dir).toPath();
-        if (Files.exists(path)) {
-          try (Stream<Path> walk = Files.walk(path)) {
-            walk.sorted(Comparator.reverseOrder())
-                .map(Path::toFile)
-                .forEach(File::delete);
-          } catch (IOException ignored) {
-            // Best-effort cleanup on exit
-          }
+    for (Path path : Arrays.asList(dataDir, homeDir)) {
+      if (Files.exists(path)) {
+        try (Stream<Path> walk = Files.walk(path)) {
+          walk.sorted(Comparator.reverseOrder())
+              .map(Path::toFile)
+              .forEach(File::delete);
+        } catch (IOException ignored) {
+          // Best-effort cleanup on exit
         }
       }
     }

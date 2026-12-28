@@ -3391,29 +3391,39 @@ public class SqlOperatorTest {
    * <p>Tests OVERLAP and similar period operators CONTAINS, EQUALS, PRECEDES,
    * SUCCEEDS, IMMEDIATELY PRECEDES, IMMEDIATELY SUCCEEDS for DATE, TIME and
    * TIMESTAMP values. */
-  @Test void testPeriodOperators() {
-    String[] times = {
-        "TIME '01:00:00'",
-        "TIME '02:00:00'",
-        "TIME '03:00:00'",
-        "TIME '04:00:00'",
-    };
-    String[] dates = {
-        "DATE '1970-01-01'",
-        "DATE '1970-02-01'",
-        "DATE '1970-03-01'",
-        "DATE '1970-04-01'",
-    };
-    String[] timestamps = {
-        "TIMESTAMP '1970-01-01 00:00:00'",
-        "TIMESTAMP '1970-02-01 00:00:00'",
-        "TIMESTAMP '1970-03-01 00:00:00'",
-        "TIMESTAMP '1970-04-01 00:00:00'",
-    };
-    final SqlOperatorFixture f = fixture();
-    checkOverlaps(new OverlapChecker(f, times));
-    checkOverlaps(new OverlapChecker(f, dates));
-    checkOverlaps(new OverlapChecker(f, timestamps));
+  @ParameterizedTest
+  @ValueSource(strings = {"TIME", "DATE", "TIMESTAMP"})
+  void testPeriodOperators(String kind) {
+    final String[] values;
+    switch (kind) {
+    case "TIME":
+      values = new String[] {
+          "TIME '01:00:00'",
+          "TIME '02:00:00'",
+          "TIME '03:00:00'",
+          "TIME '04:00:00'",
+      };
+      break;
+    case "DATE":
+      values = new String[] {
+          "DATE '1970-01-01'",
+          "DATE '1970-02-01'",
+          "DATE '1970-03-01'",
+          "DATE '1970-04-01'",
+      };
+      break;
+    case "TIMESTAMP":
+      values = new String[] {
+          "TIMESTAMP '1970-01-01 00:00:00'",
+          "TIMESTAMP '1970-02-01 00:00:00'",
+          "TIMESTAMP '1970-03-01 00:00:00'",
+          "TIMESTAMP '1970-04-01 00:00:00'",
+      };
+      break;
+    default:
+      throw new AssertionError("unexpected kind: " + kind);
+    }
+    checkOverlaps(new OverlapChecker(fixture(), values));
   }
 
   static void checkOverlaps(OverlapChecker c) {

@@ -17,6 +17,9 @@
 package org.apache.calcite.prepare;
 
 import org.apache.calcite.DataContext;
+import org.apache.calcite.adapter.enumerable.EnumerableCalc;
+import org.apache.calcite.adapter.enumerable.EnumerableConvention;
+import org.apache.calcite.adapter.enumerable.EnumerableValues;
 import org.apache.calcite.adapter.java.JavaTypeFactory;
 import org.apache.calcite.annotations.MonotonicNonNull;
 import org.apache.calcite.avatica.Meta;
@@ -24,6 +27,7 @@ import org.apache.calcite.jdbc.CalcitePrepare;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.jdbc.CalciteSchema.LatticeEntry;
 import org.apache.calcite.plan.Convention;
+import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptLattice;
 import org.apache.calcite.plan.RelOptMaterialization;
 import org.apache.calcite.plan.RelOptPlanner;
@@ -35,9 +39,18 @@ import org.apache.calcite.rel.RelCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.core.TableModify;
+import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexCorrelVariable;
 import org.apache.calcite.rex.RexExecutorImpl;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexOver;
+import org.apache.calcite.rex.RexProgram;
+import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.runtime.Bindable;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.runtime.Typed;
@@ -185,6 +198,94 @@ public abstract class Prepare {
     return root.withRel(rootRel4);
   }
 
+  /**
+   * Fast-path for simple table-free {@link LogicalValues} or
+   * {@link LogicalProject}({@link LogicalValues}) queries when targeting
+   * {@link EnumerableConvention} with no collation, materializations, lattices,
+   * or planner-observing hooks. Avoids running VolcanoPlanner, expression
+   * reduction, and HepPlanner just to produce {@link EnumerableValues} or
+   * {@link EnumerableCalc}({@link EnumerableValues}).
+   */
+  private @Nullable RelNode tryOptimizeTrivialValues(RelRoot root) {
+    if (resultConvention != EnumerableConvention.INSTANCE
+        || !root.collation.getFieldCollations().isEmpty()
+        || !getMaterializations().isEmpty()
+        || !getLattices().isEmpty()
+        || Hook.PROGRAM.hasHandlers()
+        || Hook.PLANNER.hasHandlers()
+        || Hook.SUB.hasHandlers()
+        || Hook.EXPRESSION_REDUCER.hasHandlers()
+        || Hook.QUERY_PLAN.hasHandlers()
+        || Hook.PLAN_BEFORE_IMPLEMENTATION.hasHandlers()
+        || Hook.JAVA_PLAN.hasHandlers()) {
+      return null;
+    }
+    final RelNode rel = root.rel;
+    final RelOptCluster cluster = rel.getCluster();
+    if (rel instanceof LogicalValues) {
+      final LogicalValues values = (LogicalValues) rel;
+      return EnumerableValues.create(cluster, values.getRowType(),
+          values.getTuples());
+    }
+    if (rel instanceof LogicalProject) {
+      final LogicalProject project = (LogicalProject) rel;
+      if (project.getInput() instanceof LogicalValues
+          && project.getVariablesSet().isEmpty()
+          && project.getHints().isEmpty()
+          && isSimpleScalarProjects(project.getProjects())) {
+        final LogicalValues values = (LogicalValues) project.getInput();
+        final EnumerableValues enumValues =
+            EnumerableValues.create(cluster, values.getRowType(),
+                values.getTuples());
+        final RexProgram rexProgram =
+            RexProgram.create(values.getRowType(), project.getProjects(), null,
+                project.getRowType(), cluster.getRexBuilder());
+        return EnumerableCalc.create(enumValues, rexProgram);
+      }
+    }
+    return null;
+  }
+
+  private static boolean isSimpleScalarProjects(List<RexNode> projects) {
+    final boolean[] complex = {false};
+    final RexShuttle checker = new RexShuttle() {
+      @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
+        complex[0] = true;
+        return subQuery;
+      }
+
+      @Override public RexNode visitOver(RexOver over) {
+        complex[0] = true;
+        return over;
+      }
+
+      @Override public RexNode visitCorrelVariable(
+          RexCorrelVariable correlVariable) {
+        complex[0] = true;
+        return correlVariable;
+      }
+
+      @Override public RexNode visitCall(RexCall call) {
+        if (complex[0]) {
+          return call;
+        }
+        final SqlKind kind = call.getKind();
+        if (kind == SqlKind.M2V || kind == SqlKind.AGG_M2V) {
+          complex[0] = true;
+          return call;
+        }
+        return super.visitCall(call);
+      }
+    };
+    for (RexNode expr : projects) {
+      expr.accept(checker);
+      if (complex[0]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   protected Program getProgram() {
     // Allow a test to override the default program.
     final Holder<@Nullable Program> holder = Holder.empty();
@@ -325,7 +426,12 @@ public abstract class Prepare {
       }
     }
 
-    root = optimize(root, getMaterializations(), getLattices());
+    final RelNode fastPath = tryOptimizeTrivialValues(root);
+    if (fastPath != null) {
+      root = root.withRel(fastPath);
+    } else {
+      root = optimize(root, getMaterializations(), getLattices());
+    }
 
     if (timingTracer != null) {
       timingTracer.traceTime("end optimization");
