@@ -41,8 +41,8 @@ Unpack the source distribution `.tar.gz` file,
 then build using Gradle:
 
 {% highlight bash %}
-$ tar xvfz apache-calcite-1.42.0-src.tar.gz
-$ cd apache-calcite-1.42.0-src
+$ tar xvfz apache-calcite-1.43.0-src.tar.gz
+$ cd apache-calcite-1.43.0-src
 $ gradle build
 {% endhighlight %}
 
@@ -119,6 +119,26 @@ cause a version mismatch.
 For more information about Gradle, check the following links:
 [Gradle five things](https://docs.gradle.org/current/userguide/what_is_gradle.html#five_things);
 [Gradle multi-project builds](https://docs.gradle.org/current/userguide/intro_multi_project_builds.html).
+
+## Override dependency versions for a build
+
+The defaults for the internal BOM, build tools, and external Gradle plugins
+are in `gradle/libs.versions.toml`.
+To try a different version for one build, pass
+`-PcatalogVersion.<key>=<version>`. Use a key from the catalog's
+`[versions]` section. An unknown key stops the build.
+
+For example, to run the core tests with Guava 21.0:
+
+{% highlight bash %}
+./gradlew -PcatalogVersion.guava=21.0 :core:test
+{% endhighlight %}
+
+An override applies to every catalog entry that uses that key. For example,
+the `asm` key controls the ASM libraries in the main build and in `buildSrc`.
+Existing flags such as `-Pguava.version`, `-Pcalcite.avatica.version`,
+`-Pjandex.version`, and `-Porg.sonarqube.version` also work. If both forms
+set the same key, the `catalogVersion` override wins.
 
 ## Upgrade Gradle and the Gradle Wrapper
 
