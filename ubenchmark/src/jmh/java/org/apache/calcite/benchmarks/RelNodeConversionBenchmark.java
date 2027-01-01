@@ -48,6 +48,7 @@ import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.profile.GCProfiler;
@@ -62,44 +63,49 @@ import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Benchmarks Conversion of Sql To RelNode and conversion of SqlNode to RelNode.
+ * Benchmarks SQL parsing, validation, and SQL-to-{@link RelNode} conversion
+ * as cleanly isolated stages.
+ *
+ * <p>Note: {@link #validate} and {@link #convertToRel} prepare a fresh
+ * {@link Planner} in {@code @Setup(Level.Invocation)}. When running with JMH's
+ * {@code -prof gc}, allocations from {@code Level.Invocation} setup are
+ * included in {@code gc.alloc.rate.norm}.
  */
 @Fork(value = 1, jvmArgsPrepend = "-Xmx2048m")
-@Measurement(iterations = 10, time = 100, timeUnit = TimeUnit.MILLISECONDS)
-@Warmup(iterations = 10, time = 100, timeUnit = TimeUnit.MILLISECONDS)
+@Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
-@State(Scope.Benchmark)
 @Threads(1)
-@SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
 public class RelNodeConversionBenchmark {
 
   /**
-   * A common state needed for this benchmark.
+   * Common trial state holding the generated SQL string and
+   * {@link FrameworkConfig}.
    */
-  public abstract static class RelNodeConversionBenchmarkState {
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
+  public abstract static class BaseState {
     String sql;
-    Planner p;
+    SqlParser.Config parserConfig;
+    FrameworkConfig config;
 
-    public void setup(int length, int columnLength) {
-      // Create Sql
+    protected void initTrial(int length, int columnLength) {
       StringBuilder sb = new StringBuilder();
       sb.append("select 1 ");
-      Random rnd = new Random();
-      rnd.setSeed(424242);
+      Random rnd = new Random(424242L);
       for (int i = 0; i < length; i++) {
         sb.append(", ");
         sb.append(
-            String.format(Locale.ROOT, "c%s / CASE WHEN c%s > %d THEN c%s ELSE c%s END ",
-                String.valueOf(rnd.nextInt(columnLength)), String.valueOf(i % columnLength),
-                rnd.nextInt(columnLength), String.valueOf(rnd.nextInt(columnLength)),
-                String.valueOf(rnd.nextInt(columnLength))));
+            String.format(Locale.ROOT,
+                "c%d / CASE WHEN c%d > %d THEN c%d ELSE c%d END ",
+                rnd.nextInt(columnLength), i % columnLength,
+                rnd.nextInt(columnLength), rnd.nextInt(columnLength),
+                rnd.nextInt(columnLength)));
       }
       sb.append(" FROM test1");
       sql = sb.toString();
 
-      // Create Schema and Table
-
+      final int cols = columnLength;
       AbstractTable t = new AbstractQueryableTable(Integer.class) {
         final List<Integer> items = ImmutableList.of();
         final Enumerable<Integer> enumerable = Linq4j.asEnumerable(items);
@@ -111,91 +117,126 @@ public class RelNodeConversionBenchmark {
 
         @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
           RelDataTypeFactory.Builder builder = typeFactory.builder();
-          for (int i = 0; i < columnLength; i++) {
+          for (int i = 0; i < cols; i++) {
             builder.add(String.format(Locale.ROOT, "c%d", i), SqlTypeName.INTEGER);
           }
           return builder.build();
         }
       };
 
-      // Create Planner
       final SchemaPlus schema = Frameworks.createRootSchema(true);
       schema.add("test1", t);
 
-      final FrameworkConfig config = Frameworks.newConfigBuilder()
-          .parserConfig(SqlParser.config().withLex(Lex.MYSQL))
+      parserConfig = SqlParser.config().withLex(Lex.MYSQL);
+      config = Frameworks.newConfigBuilder()
+          .parserConfig(parserConfig)
           .defaultSchema(schema)
           .programs(Programs.ofRules(Programs.RULE_SET))
           .build();
-      p = Frameworks.getPlanner(config);
     }
   }
 
-  /**
-   * A state holding information needed to parse.
-   */
+  /** State for the isolated {@link #parse} stage. */
   @State(Scope.Thread)
-  public static class SqlToRelNodeBenchmarkState extends RelNodeConversionBenchmarkState {
-    @Param({"10000"})
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
+  public static class ParseState extends BaseState {
+    @Param({"100", "1000"})
     int length;
 
-    @Param({"10", "100", "1000"})
+    @Param({"10", "100"})
     int columnLength;
 
-    @Setup(Level.Iteration)
-    public void setUp() {
-      super.setup(length, columnLength);
+    @Setup(Level.Trial)
+    public void setUpTrial() {
+      initTrial(length, columnLength);
     }
-
-    public RelNode parse() throws Exception {
-      SqlNode n = p.parse(sql);
-      n = p.validate(n);
-      RelNode rel = p.rel(n).project();
-      p.close();
-      p.reset();
-      return rel;
-    }
-  }
-
-  @Benchmark
-  public RelNode parse(SqlToRelNodeBenchmarkState state) throws Exception {
-    return state.parse();
   }
 
   /**
-   * A state holding information needed to convert To Rel.
+   * State for the isolated {@link #validate} stage. Prepares a fresh
+   * {@link Planner} in {@code PARSED} state before each invocation and closes
+   * it afterwards so no planner or AST mutation leaks across invocations.
    */
   @State(Scope.Thread)
   @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
-  public static class SqlNodeToRelNodeBenchmarkState extends RelNodeConversionBenchmarkState {
-    @Param({"10000"})
+  public static class ValidateState extends BaseState {
+    @Param({"100", "1000"})
     int length;
 
-    @Param({"10", "100", "1000"})
+    @Param({"10", "100"})
     int columnLength;
-    SqlNode sqlNode;
 
-    @Setup(Level.Invocation)
-    public void setUp() {
-      super.setup(length, columnLength);
-      try {
-        sqlNode = p.validate(p.parse(sql));
-      } catch (Exception e) {
-        throw new RuntimeException("while parsing " + sql, e);
-      }
+    Planner planner;
+    SqlNode parsedNode;
+
+    @Setup(Level.Trial)
+    public void setUpTrial() {
+      initTrial(length, columnLength);
     }
 
-    public RelNode convertToRel() throws Exception {
-      RelNode rel = p.rel(sqlNode).project();
-      p.close();
-      p.reset();
-      return rel;
+    @Setup(Level.Invocation)
+    public void prepareInvocation() throws Exception {
+      planner = Frameworks.getPlanner(config);
+      parsedNode = planner.parse(sql);
+    }
+
+    @TearDown(Level.Invocation)
+    public void tearDownInvocation() {
+      planner.close();
     }
   }
 
+  /**
+   * State for the isolated {@link #convertToRel} stage. Prepares a fresh
+   * {@link Planner} in {@code VALIDATED} state before each invocation and
+   * closes it afterwards so {@code Planner.rel} always starts cleanly.
+   */
+  @State(Scope.Thread)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
+  public static class ConvertToRelState extends BaseState {
+    @Param({"100", "1000"})
+    int length;
+
+    @Param({"10", "100"})
+    int columnLength;
+
+    Planner planner;
+    SqlNode validatedNode;
+
+    @Setup(Level.Trial)
+    public void setUpTrial() {
+      initTrial(length, columnLength);
+    }
+
+    @Setup(Level.Invocation)
+    public void prepareInvocation() throws Exception {
+      planner = Frameworks.getPlanner(config);
+      validatedNode = planner.validate(planner.parse(sql));
+    }
+
+    @TearDown(Level.Invocation)
+    public void tearDownInvocation() {
+      planner.close();
+    }
+  }
+
+  /**
+   * Benchmarks pure SQL parsing via {@link SqlParser}, isolated from
+   * {@link Planner} and rule-set initialization.
+   */
   @Benchmark
-  public RelNode convertToRel(SqlNodeToRelNodeBenchmarkState state) throws Exception {
-    return state.convertToRel();
+  public SqlNode parse(ParseState state) throws Exception {
+    return SqlParser.create(state.sql, state.parserConfig).parseQuery();
+  }
+
+  @Benchmark
+  public SqlNode validate(ValidateState state) throws Exception {
+    return state.planner.validate(state.parsedNode);
+  }
+
+  @Benchmark
+  public RelNode convertToRel(ConvertToRelState state) throws Exception {
+    return state.planner.rel(state.validatedNode).project();
   }
 
   public static void main(String[] args) throws RunnerException {
@@ -207,5 +248,4 @@ public class RelNodeConversionBenchmark {
 
     new Runner(opt).run();
   }
-
 }

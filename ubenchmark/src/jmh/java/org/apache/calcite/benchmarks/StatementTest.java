@@ -23,11 +23,18 @@ import org.apache.calcite.schema.SchemaPlus;
 import org.jspecify.annotations.Nullable;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
 import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
+import org.openjdk.jmh.annotations.Threads;
+import org.openjdk.jmh.annotations.Warmup;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -35,94 +42,97 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.Arrays;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
-import java.util.Random;
-
-import static org.apache.calcite.linq4j.Nullness.castNonNull;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Compares {@link java.sql.Statement} vs {@link java.sql.PreparedStatement}.
+ * Compares {@link java.sql.Statement} vs {@link java.sql.PreparedStatement}
+ * across configurable table sizes.
  *
- * <p>This package contains micro-benchmarks to test calcite performance.
- *
- * <p>To run this and other benchmarks:
- *
- * <blockquote>
- *   <code>mvn package &amp;&amp;
- *   java -jar ./target/ubenchmarks.jar -wi 5 -i 5 -f 1</code>
- * </blockquote>
- *
- * <p>To run with profiling:
- *
- * <blockquote>
- *   <code>java -Djmh.stack.lines=10 -jar ./target/ubenchmarks.jar
- *     -prof hs_comp,hs_gc,stack -f 1 -wi 5</code>
- * </blockquote>
+ * <p>Each query targets the deterministic middle row ({@code rowCount / 2}) so
+ * linear-scan work is repeatable across iterations without inter-iteration
+ * row-position variance.
  */
+@Fork(1)
+@Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@Threads(1)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
 public class StatementTest {
 
   /**
    * Connection to be used during tests.
    */
   @State(Scope.Thread)
-  @BenchmarkMode(Mode.AverageTime)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
   public static class HrConnection {
-    final Connection con;
+    @Param({"10", "1000"})
+    int rowCount;
+
+    Connection con;
+    HrSchema hr;
     int id;
-    final HrSchema hr = new HrSchema();
-    final Random rnd = new Random();
-    {
+
+    @Setup(Level.Trial)
+    public void setupConnection() throws SQLException {
+      hr = new HrSchema(rowCount);
       try {
         Class.forName("org.apache.calcite.jdbc.Driver");
       } catch (ClassNotFoundException e) {
         throw new IllegalStateException(e);
       }
-      Connection connection;
 
-      try {
-        Properties info = new Properties();
-        info.put("lex", "JAVA");
-        info.put("quoting", "DOUBLE_QUOTE");
-        connection = DriverManager.getConnection("jdbc:calcite:", info);
-      } catch (SQLException e) {
-        throw new IllegalStateException(e);
-      }
-      CalciteConnection calciteConnection;
-      try {
-        calciteConnection = connection.unwrap(CalciteConnection.class);
-      } catch (SQLException e) {
-        throw new IllegalStateException(e);
-      }
+      Properties info = new Properties();
+      info.put("lex", "JAVA");
+      info.put("quoting", "DOUBLE_QUOTE");
+      con = DriverManager.getConnection("jdbc:calcite:", info);
+      CalciteConnection calciteConnection = con.unwrap(CalciteConnection.class);
       final SchemaPlus rootSchema = calciteConnection.getRootSchema();
-      rootSchema.add("hr", new ReflectiveSchema(new HrSchema()));
-      try {
-        calciteConnection.setSchema("hr");
-      } catch (SQLException e) {
-        throw new IllegalStateException(e);
-      }
-      con = connection;
+      rootSchema.add("hr", new ReflectiveSchema(hr));
+      calciteConnection.setSchema("hr");
+      id = hr.emps[rowCount / 2].empid;
     }
 
-    @Setup(Level.Iteration)
-    public void pickEmployee() {
-      id = hr.emps[rnd.nextInt(4)].empid;
+    @TearDown(Level.Trial)
+    public void tearDownConnection() {
+      closeResources();
+      if (con != null) {
+        try {
+          con.close();
+        } catch (SQLException e) {
+          // ignore
+        }
+      }
+    }
+
+    /** Hook for subclasses to close statement resources before the connection closes. */
+    protected void closeResources() {
     }
   }
 
   /**
    * Tests performance of reused execution of prepared statement.
+   *
+   * <p>Uses a separately named {@code @Setup(Level.Trial)} method so JMH runs
+   * {@link #setupConnection()} once before {@link #setupPreparedStatement()},
+   * and overrides {@link #closeResources()} so {@link #ps} is closed once
+   * before {@link #con} in {@link #tearDownConnection()}.
    */
+  @State(Scope.Thread)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
   public static class HrPreparedStatement extends HrConnection {
-    final PreparedStatement ps;
-    {
-      try {
-        ps = con.prepareStatement("select name from emps where empid = ?");
-      } catch (SQLException e) {
-        throw new IllegalStateException(e);
-      }
+    PreparedStatement ps;
+
+    @Setup(Level.Trial)
+    public void setupPreparedStatement() throws SQLException {
+      ps = con.prepareStatement("select name from emps where empid = ?");
+    }
+
+    @Override protected void closeResources() {
+      close(null, ps);
     }
   }
 
@@ -180,17 +190,6 @@ public class StatementTest {
     return ename;
   }
 
-  @Benchmark
-  public @Nullable String forEach(HrConnection state) {
-    final Employee[] emps = state.hr.emps;
-    for (Employee emp : emps) {
-      if (emp.empid == state.id) {
-        return emp.name;
-      }
-    }
-    return null;
-  }
-
   private static void close(@Nullable ResultSet rs, @Nullable Statement st) {
     if (rs != null) {
       try {
@@ -210,21 +209,39 @@ public class StatementTest {
 
   /** Pojo schema containing "emps" and "depts" tables. */
   public static class HrSchema {
+    public final Employee[] emps;
+    public final Department[] depts;
+
+    public HrSchema(int rowCount) {
+      this.emps = new Employee[rowCount];
+      List<Employee> sales = new ArrayList<>();
+      List<Employee> marketing = new ArrayList<>();
+      List<Employee> hrDept = new ArrayList<>();
+      for (int i = 0; i < rowCount; i++) {
+        int deptno = ((i % 3) + 1) * 10;
+        Integer commission = (i % 4 == 0) ? null : 250 * (i % 4);
+        Employee emp =
+            new Employee(100 + i * 10, deptno, "Emp" + i,
+                5000f + (i % 50) * 100f, commission);
+        emps[i] = emp;
+        if (deptno == 10) {
+          sales.add(emp);
+        } else if (deptno == 20) {
+          marketing.add(emp);
+        } else {
+          hrDept.add(emp);
+        }
+      }
+      this.depts = new Department[]{
+          new Department(10, "Sales", sales),
+          new Department(20, "Marketing", marketing),
+          new Department(30, "HR", hrDept),
+      };
+    }
+
     @Override public String toString() {
       return "HrSchema";
     }
-
-    public final Employee[] emps = {
-        new Employee(100, 10, "Bill", 10000, 1000),
-        new Employee(200, 20, "Eric", 8000, 500),
-        new Employee(150, 10, "Sebastian", 7000, castNonNull(null)),
-        new Employee(110, 10, "Theodore", 11500, 250),
-    };
-    public final Department[] depts = {
-        new Department(10, "Sales", Arrays.asList(emps[0], emps[2])),
-        new Department(30, "Marketing", Collections.<Employee>emptyList()),
-        new Department(40, "HR", Collections.singletonList(emps[1])),
-    };
   }
 
   /** Employee record. */
@@ -233,10 +250,10 @@ public class StatementTest {
     public final int deptno;
     public final String name;
     public final float salary;
-    public final Integer commission;
+    public final @Nullable Integer commission;
 
     public Employee(int empid, int deptno, String name, float salary,
-        Integer commission) {
+        @Nullable Integer commission) {
       this.empid = empid;
       this.deptno = deptno;
       this.name = name;
@@ -263,11 +280,9 @@ public class StatementTest {
       this.employees = employees;
     }
 
-
     @Override public String toString() {
       return "Department [deptno: " + deptno + ", name: " + name
           + ", employees: " + employees + "]";
     }
   }
-
 }

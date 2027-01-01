@@ -28,21 +28,12 @@ import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
-import org.apache.calcite.runtime.ArrayBindable;
 import org.apache.calcite.runtime.Bindable;
-import org.apache.calcite.runtime.Typed;
-import org.apache.calcite.runtime.Utilities;
 import org.apache.calcite.tools.RelBuilder;
 
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
-
-import org.codehaus.commons.compiler.CompileException;
-import org.codehaus.commons.compiler.CompilerFactoryFactory;
-import org.codehaus.commons.compiler.IClassBodyEvaluator;
-import org.codehaus.commons.compiler.ICompilerFactory;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -62,31 +53,31 @@ import org.openjdk.jmh.runner.RunnerException;
 import org.openjdk.jmh.runner.options.Options;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
-import java.io.IOException;
-import java.io.StringReader;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A benchmark of the main methods that are dynamically generating and compiling
- * Java code at runtime.
+ * Benchmarks Calcite's enumerable code generation and Janino compilation
+ * pipeline.
  *
- * <p>The benchmark examines the behavior of existing methods and evaluates the
- * potential of adding a caching layer on top.
+ * <p>Measures {@link EnumerableRelImplementor#implementRoot} (RelNode to
+ * linq4j {@link ClassDeclaration} and Java source) separately from
+ * {@link EnumerableInterpretable#getBindable} (cache hit vs cache miss) and
+ * end-to-end {@link EnumerableInterpretable#toBindable}.
  */
 @Fork(value = 1, jvmArgsPrepend = "-Xmx1024m")
-@Measurement(iterations = 10, time = 1)
-@Warmup(iterations = 0)
+@Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @Threads(1)
-@OutputTimeUnit(TimeUnit.SECONDS)
-@BenchmarkMode(Mode.Throughput)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@BenchmarkMode(Mode.AverageTime)
 public class CodeGenerationBenchmark {
 
   /**
-   * State holding the generated queries/plans and additional information
-   * exploited by the embedded compiler in order to dynamically build a Java class.
+   * State holding pre-planned {@link EnumerableRel} trees and their generated
+   * linq4j {@link ClassDeclaration} / Java source strings.
    */
   @State(Scope.Thread)
   @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
@@ -94,37 +85,32 @@ public class CodeGenerationBenchmark {
     /**
      * The number of distinct queries to be generated.
      */
-    @Param({"1", "10", "100", "1000"})
+    @Param({"1", "10"})
     int queries;
 
     /**
      * The number of joins for each generated query.
      */
-    @Param({"1", "10", "20"})
+    @Param({"1", "5", "10"})
     int joins;
 
     /**
      * The number of disjunctions for each generated query.
      */
-    @Param({"1", "10", "100"})
+    @Param({"1", "10"})
     int whereClauseDisjunctions;
 
-    /**
-     * The necessary plan information for every generated query.
-     */
-    /** Set by the {@code @Setup} method that JMH calls before the trial. */
-    @SuppressWarnings("NullAway.Init")
     PlanInfo[] planInfos;
 
-    /** Set by the {@code @Setup} method that JMH calls before the trial. */
-    @SuppressWarnings("NullAway.Init")
-    ICompilerFactory compilerFactory;
-
-    private int currentPlan = 0;
+    private int currentPlan;
+    private long missCounter;
 
     @Setup(Level.Trial)
     public void setup() {
       planInfos = new PlanInfo[queries];
+      currentPlan = 0;
+      missCounter = 0L;
+
       VolcanoPlanner planner = new VolcanoPlanner();
       planner.addRelTraitDef(ConventionTraitDef.INSTANCE);
       planner.addRule(CoreRules.FILTER_TO_CALC);
@@ -134,7 +120,7 @@ public class CodeGenerationBenchmark {
       planner.addRule(EnumerableRules.ENUMERABLE_VALUES_RULE);
 
       RelDataTypeFactory typeFactory =
-          new JavaTypeFactoryImpl(org.apache.calcite.rel.type.RelDataTypeSystem.DEFAULT);
+          new JavaTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
       RelOptCluster cluster = RelOptCluster.create(planner, new RexBuilder(typeFactory));
       RelTraitSet desiredTraits =
           cluster.traitSet().replace(EnumerableConvention.INSTANCE);
@@ -143,20 +129,11 @@ public class CodeGenerationBenchmark {
       // Generates queries of the following form depending on the configuration parameters.
       // SELECT `t`.`name`
       // FROM (VALUES (1, 'Value0')) AS `t` (`id`, `name`)
-      // INNER JOIN (VALUES (1, 'Value1')) AS `t` (`id`, `name`) AS `t0` ON `t`.`id` = `t0`.`id`
-      // INNER JOIN (VALUES (2, 'Value2')) AS `t` (`id`, `name`) AS `t1` ON `t`.`id` = `t1`.`id`
-      // INNER JOIN (VALUES (3, 'Value3')) AS `t` (`id`, `name`) AS `t2` ON `t`.`id` = `t2`.`id`
-      // INNER JOIN ...
-      // WHERE
-      //  `t`.`name` = 'name0' OR
-      //  `t`.`name` = 'name1' OR
-      //  `t`.`name` = 'name2' OR
-      //  ...
-      //  OR `t`.`id` = 0
-      // The last disjunction (i.e, t.id = $i) is what makes the queries different from one another
-      // by assigning a different constant literal.
+      // INNER JOIN (VALUES (1, 'Value1')) AS `t0` (`id`, `name`) ON `t`.`id` = `t0`.`id`
+      // ...
+      // WHERE `t`.`name` = 'name0' OR ... OR `t`.`id` = i
       for (int i = 0; i < queries; i++) {
-        relBuilder.values(new String[]{"id", "name"}, 1, "Value" + 0);
+        relBuilder.values(new String[]{"id", "name"}, 1, "Value0");
         for (int j = 1; j <= joins; j++) {
           relBuilder
               .values(new String[]{"id", "name"}, j, "Value" + j)
@@ -183,115 +160,112 @@ public class CodeGenerationBenchmark {
         RelNode query0 = planner.changeTraits(query, desiredTraits);
         planner.setRoot(query0);
 
-        PlanInfo info = new PlanInfo();
         EnumerableRel plan = (EnumerableRel) planner.findBestExp();
-
         EnumerableRelImplementor relImplementor =
-            new EnumerableRelImplementor(plan.getCluster().getRexBuilder(), new HashMap<>());
-        info.classExpr = relImplementor.implementRoot(plan, EnumerableRel.Prefer.ARRAY);
-        info.javaCode =
-            Expressions.toString(info.classExpr.memberDeclarations, "\n", false);
-        info.plan = plan;
-        planInfos[i] = info;
+            new EnumerableRelImplementor(plan.getCluster().getRexBuilder(),
+                Collections.emptyMap());
+        ClassDeclaration classExpr =
+            relImplementor.implementRoot(plan, EnumerableRel.Prefer.ARRAY);
+        String javaCode =
+            Expressions.toString(classExpr.memberDeclarations, "\n", false);
+        planInfos[i] =
+            new PlanInfo(plan, classExpr, javaCode, plan.getRowType().getFieldCount());
       }
-
-      try {
-        compilerFactory =
-            CompilerFactoryFactory.getDefaultCompilerFactory(
-                CodeGenerationBenchmark.class.getClassLoader());
-      } catch (Exception e) {
-        throw new IllegalStateException(
-            "Unable to instantiate java compiler", e);
-      }
-
     }
 
-    Bindable compile(EnumerableRel plan, String className, String code)
-        throws CompileException, IOException {
-      final StringReader stringReader = new StringReader(code);
-      IClassBodyEvaluator cbe = compilerFactory.newClassBodyEvaluator();
-      cbe.setClassName(className);
-      cbe.setExtendedClass(Utilities.class);
-      cbe.setImplementedInterfaces(
-          plan.getRowType().getFieldCount() == 1
-              ? new Class[]{Bindable.class, Typed.class}
-              : new Class[]{ArrayBindable.class});
-      cbe.setParentClassLoader(EnumerableInterpretable.class.getClassLoader());
-      return (Bindable) cbe.createInstance(stringReader);
-    }
-
-    int nextPlan() {
-      int ret = currentPlan;
+    PlanInfo nextPlan() {
+      PlanInfo info = planInfos[currentPlan];
       currentPlan = (currentPlan + 1) % queries;
-      return ret;
+      return info;
+    }
+
+    long nextMissId() {
+      return missCounter++;
     }
   }
 
-  /** Plan information.
+  /** Precomputed plan and generated Java source for a single query. */
+  private static final class PlanInfo {
+    final EnumerableRel plan;
+    final ClassDeclaration classExpr;
+    final String javaCode;
+    final int fieldCount;
+
+    PlanInfo(EnumerableRel plan, ClassDeclaration classExpr, String javaCode,
+        int fieldCount) {
+      this.plan = plan;
+      this.classExpr = classExpr;
+      this.javaCode = javaCode;
+      this.fieldCount = fieldCount;
+    }
+  }
+
+  /**
+   * Benchmarks {@link EnumerableRelImplementor#implementRoot} and Java source
+   * rendering from an {@link EnumerableRel} plan without invoking Janino.
+   */
+  @Benchmark
+  public String implementRoot(QueryState state) {
+    PlanInfo info = state.nextPlan();
+    EnumerableRelImplementor relImplementor =
+        new EnumerableRelImplementor(info.plan.getCluster().getRexBuilder(),
+            Collections.emptyMap());
+    ClassDeclaration expr =
+        relImplementor.implementRoot(info.plan, EnumerableRel.Prefer.ARRAY);
+    return Expressions.toString(expr.memberDeclarations, "\n", false);
+  }
+
+  /**
+   * Benchmarks {@link EnumerableInterpretable#getBindable} with Calcite's
+   * {@code BINDABLE_CACHE} enabled and warmed up (cache hit path).
    *
-   * <p>Every field is filled in as the plan is built, which is why they are
-   * not initialized here. */
-  @SuppressWarnings("NullAway.Init")
-  private static class PlanInfo {
-    ClassDeclaration classExpr;
-    EnumerableRel plan;
-    String javaCode;
-  }
-
-  /**
-   * State holding a cache that is initialized
-   * once at the beginning of each iteration.
-   */
-  @State(Scope.Thread)
-  public static class CacheState {
-    @Param({"10", "100", "1000"})
-    int cacheSize;
-
-    /** Set by the {@code @Setup} method that JMH calls before each
-     * iteration. */
-    @SuppressWarnings("NullAway.Init")
-    Cache<String, Bindable> cache;
-
-    @Setup(Level.Iteration)
-    public void setup() {
-      cache = CacheBuilder.newBuilder().maximumSize(cacheSize).concurrencyLevel(1).build();
-    }
-
-  }
-
-
-  /**
-   * Benchmarks the part creating Bindable instances from
-   * {@link EnumerableInterpretable#getBindable(ClassDeclaration, String, int)}
-   * method without any additional caching layer.
+   * <p>Measures the full production {@code getBindable} cache-hit path,
+   * including Janino compiler instantiation, class source concatenation,
+   * {@link EnumerableInterpretable.StaticFieldDetector} AST scan, and
+   * {@code BINDABLE_CACHE} lookup.
    */
   @Benchmark
-  public Bindable<?> getBindableNoCache(QueryState state) throws Exception {
-    PlanInfo info = state.planInfos[state.nextPlan()];
-    return state.compile(info.plan, info.classExpr.name, info.javaCode);
+  @Fork(value = 1, jvmArgsPrepend = {
+      "-Xmx1024m",
+      "-Dcalcite.bindable.cache.maxSize=1000"
+  })
+  public Bindable<?> getBindableCacheHit(QueryState state) throws Exception {
+    PlanInfo info = state.nextPlan();
+    return EnumerableInterpretable.getBindable(info.classExpr, info.javaCode,
+        info.fieldCount);
   }
 
   /**
-   * Benchmarks the part of creating Bindable instances from
-   * {@link EnumerableInterpretable#getBindable(ClassDeclaration, String, int)}
-   * method with an additional cache layer.
+   * Benchmarks {@link EnumerableInterpretable#getBindable} with Calcite's
+   * {@code BINDABLE_CACHE} enabled on guaranteed cache misses (full Janino
+   * compilation + classloading + cache insertion).
    */
   @Benchmark
-  public Bindable<?> getBindableWithCache(
-      QueryState jState,
-      CacheState chState) throws Exception {
-    PlanInfo info = jState.planInfos[jState.nextPlan()];
-    Cache<String, Bindable> cache = chState.cache;
+  @Fork(value = 1, jvmArgsPrepend = {
+      "-Xmx1024m",
+      "-Dcalcite.bindable.cache.maxSize=1000"
+  })
+  public Bindable<?> getBindableCacheMiss(QueryState state) throws Exception {
+    PlanInfo info = state.nextPlan();
+    String uniqueBody = info.javaCode + "\n// miss-" + state.nextMissId();
+    return EnumerableInterpretable.getBindable(info.classExpr, uniqueBody,
+        info.fieldCount);
+  }
 
-    EnumerableInterpretable.StaticFieldDetector detector =
-        new EnumerableInterpretable.StaticFieldDetector();
-    info.classExpr.accept(detector);
-    if (!detector.containsStaticField) {
-      return cache.get(
-          info.javaCode,
-          () -> jState.compile(info.plan, info.classExpr.name, info.javaCode));
-    }
-    throw new IllegalStateException("Benchmark queries should not arrive here");
+  /**
+   * Benchmarks Calcite's full end-to-end
+   * {@link EnumerableInterpretable#toBindable} pipeline (implementRoot +
+   * source rendering + Janino compilation) with default uncached settings.
+   */
+  @Benchmark
+  @Fork(value = 1, jvmArgsPrepend = {
+      "-Xmx1024m",
+      "-Dcalcite.bindable.cache.maxSize=0"
+  })
+  public Bindable<?> toBindable(QueryState state) {
+    PlanInfo info = state.nextPlan();
+    return EnumerableInterpretable.toBindable(Collections.emptyMap(), null,
+        info.plan, EnumerableRel.Prefer.ARRAY);
   }
 
   public static void main(String[] args) throws RunnerException {

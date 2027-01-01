@@ -67,14 +67,13 @@ import static java.util.Objects.requireNonNull;
  * It also simulates a multiphase optimization flow by running multiple HepPrograms sequentially.
  *
  * <p>Each UNION input branch contains layers of Projects and Filters that are intentionally
- *  simplifiable, so that typical planner rules (e.g., Project/Filter simplification)
- *  are repeatedly applicable.
+ * simplifiable, so that typical planner rules (e.g., Project/Filter simplification)
+ * are repeatedly applicable.
  */
-
 @Fork(value = 1, jvmArgsPrepend = {"-Xss200m",
     "-Dcalcite.disable.generate.rel.data.type.digest.string=true"})
-@Measurement(iterations = 1, time = 1, timeUnit = TimeUnit.SECONDS)
-@Warmup(iterations = 1, time = 1, timeUnit = TimeUnit.SECONDS)
+@Warmup(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @State(Scope.Thread)
@@ -82,25 +81,27 @@ import static java.util.Objects.requireNonNull;
 @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
 public class LargePlanBenchmark {
 
-  @Param({"100", "1000", "10000", "100000"})
-  int unionNum;
+  @Param({"100", "1000", "10000"})
+  int unionNum = 100;
 
   // For large plans, "DEPTH_FIRST", "BOTTOM_UP", and "TOP_DOWN" are slower than ARBITRARY
   @Param({"ARBITRARY"})
-  @SuppressWarnings("NullAway.Init") // set by JMH from the @Param values
-  String matchOrder;
+  String matchOrder = "ARBITRARY";
 
   // The set operator used to combine the branches into the plan tree.
   @Param({"UNION", "INTERSECT"})
-  String setOp;
+  String setOp = "UNION";
 
   // Enable validation mode to verify rule application counts across different orders.
   boolean enableValidation = false;
 
   boolean isLargePlanMode = true; // false is very slow in 10000 unions
   boolean isEnableFiredRulesCache = true;
-  @SuppressWarnings("NullAway.Init") // set by the @Setup method
-  private static RelBuilder builder;
+
+  private RelBuilder builder;
+  private RelNode prebuiltRoot;
+  private HepProgram filterReduceProgram;
+  private HepProgram projectReduceProgram;
 
   // All available match orders for validation
   private static final String[] ALL_MATCH_ORDERS = {
@@ -112,6 +113,20 @@ public class LargePlanBenchmark {
 
   @Setup(Level.Trial)
   public void setup() {
+    initBuilder();
+    prebuiltRoot = makeUnionTree(unionNum);
+    HepMatchOrder hepMatchOrder = HepMatchOrder.valueOf(matchOrder);
+    filterReduceProgram = HepProgram.builder()
+        .addMatchOrder(hepMatchOrder)
+        .addRuleInstance(CoreRules.FILTER_REDUCE_EXPRESSIONS)
+        .build();
+    projectReduceProgram = HepProgram.builder()
+        .addMatchOrder(hepMatchOrder)
+        .addRuleInstance(CoreRules.PROJECT_REDUCE_EXPRESSIONS)
+        .build();
+  }
+
+  private void initBuilder() {
     SchemaPlus rootSchema = Frameworks.createRootSchema(true);
     rootSchema.add("EMP", new AbstractTable() {
       @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
@@ -180,9 +195,23 @@ public class LargePlanBenchmark {
     return LogicalUnion.create(inputs, true);
   }
 
+  /**
+   * Benchmarks {@link HepPlanner} optimization of the pre-built union/intersect
+   * plan without including tree construction cost.
+   */
   @Benchmark
-  public void testLargeUnionPlan() {
-    testLargeUnionPlan(unionNum, matchOrder, false);
+  public RelNode testLargeUnionPlan() {
+    return optimizePlan(prebuiltRoot, filterReduceProgram, projectReduceProgram,
+        false, null);
+  }
+
+  /**
+   * Benchmarks constructing the large union/intersect {@link RelNode} tree via
+   * {@link RelBuilder}.
+   */
+  @Benchmark
+  public RelNode buildLargeUnionTree() {
+    return makeUnionTree(unionNum);
   }
 
   /**
@@ -210,7 +239,14 @@ public class LargePlanBenchmark {
         .build();
 
     Map<String, Map<String, Pair<Long, Long>>> stats = new HashMap<>();
+    optimizePlan(root, filterReduce, projectReduce, collectStats, stats);
+    return stats;
+  }
 
+  private RelNode optimizePlan(RelNode initialRoot, HepProgram filterReduce,
+      HepProgram projectReduce, boolean collectStats,
+      @Nullable Map<String, Map<String, Pair<Long, Long>>> stats) {
+    RelNode root = initialRoot;
     if (!isLargePlanMode) {
       // Phase 1
       HepPlanner planner = new HepPlanner(filterReduce);
@@ -220,7 +256,7 @@ public class LargePlanBenchmark {
       planner.setRoot(root);
       planner.setEnableFiredRulesCache(isEnableFiredRulesCache);
       root = planner.findBestExp();
-      if (collectStats) {
+      if (collectStats && stats != null) {
         stats.put("FILTER", snapshotRuleAttempts(planner));
       }
 
@@ -232,7 +268,7 @@ public class LargePlanBenchmark {
       planner.setEnableFiredRulesCache(isEnableFiredRulesCache);
       planner.setRoot(root);
       root = planner.findBestExp();
-      if (collectStats) {
+      if (collectStats && stats != null) {
         stats.put("PROJECT", snapshotRuleAttempts(planner));
       }
     } else {
@@ -248,7 +284,7 @@ public class LargePlanBenchmark {
       Map<String, Pair<Long, Long>> beforeFilter =
           collectStats ? snapshotRuleAttempts(planner) : null;
       planner.executeProgram(filterReduce);
-      if (collectStats) {
+      if (collectStats && stats != null) {
         stats.put("FILTER",
             subtractRuleAttempts(snapshotRuleAttempts(planner),
                 requireNonNull(beforeFilter, "beforeFilter")));
@@ -259,7 +295,7 @@ public class LargePlanBenchmark {
       Map<String, Pair<Long, Long>> beforeProject =
           collectStats ? snapshotRuleAttempts(planner) : null;
       planner.executeProgram(projectReduce);
-      if (collectStats) {
+      if (collectStats && stats != null) {
         stats.put("PROJECT",
             subtractRuleAttempts(snapshotRuleAttempts(planner),
                 requireNonNull(beforeProject, "beforeProject")));
@@ -269,7 +305,7 @@ public class LargePlanBenchmark {
       root = planner.buildFinalPlan();
     }
 
-    return stats;
+    return root;
   }
 
   /**
@@ -360,7 +396,7 @@ public class LargePlanBenchmark {
    * Validates that the rule statistics for a specific size match between
    * the baseline (ARBITRARY) and the test order.
    */
-  private boolean validateSizeStats(String order, int size,
+  private static boolean validateSizeStats(String order, int size,
       Map<String, Map<String, Pair<Long, Long>>> baseline,
       Map<String, Map<String, Pair<Long, Long>>> test) {
 
@@ -389,7 +425,7 @@ public class LargePlanBenchmark {
     return passed;
   }
 
-  private boolean comparePhaseStats(String phase,
+  private static boolean comparePhaseStats(String phase,
       @Nullable Map<String, Pair<Long, Long>> baseline,
       @Nullable Map<String, Pair<Long, Long>> test,
       StringBuilder sb) {
@@ -527,7 +563,7 @@ public class LargePlanBenchmark {
 
   public static void main(String[] args) throws RunnerException {
     LargePlanBenchmark benchmark = new LargePlanBenchmark();
-    benchmark.setup();
+    benchmark.initBuilder();
     benchmark.isLargePlanMode = true;
     benchmark.isEnableFiredRulesCache = true;
 
