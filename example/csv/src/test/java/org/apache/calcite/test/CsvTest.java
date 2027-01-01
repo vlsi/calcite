@@ -28,8 +28,9 @@ import org.apache.calcite.util.Util;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Ordering;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -75,6 +76,7 @@ import static java.util.Objects.requireNonNull;
 /**
  * Unit test of the Calcite adapter for CSV.
  */
+@Tag("modelClassLoading")
 class CsvTest {
   private void close(@Nullable Connection connection,
       @Nullable Statement statement) {

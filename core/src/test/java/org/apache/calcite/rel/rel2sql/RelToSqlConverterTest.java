@@ -59,6 +59,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexSubQuery;
+import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.runtime.FlatLists;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.schema.SchemaPlus;
@@ -83,6 +84,7 @@ import org.apache.calcite.sql.dialect.PhoenixSqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 import org.apache.calcite.sql.dialect.PrestoSqlDialect;
 import org.apache.calcite.sql.dialect.SqliteSqlDialect;
+import org.apache.calcite.sql.dialect.StarRocksSqlDialect;
 import org.apache.calcite.sql.fun.SqlBetweenOperator;
 import org.apache.calcite.sql.fun.SqlLibrary;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -117,7 +119,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.opentest4j.TestAbortedException;
 
@@ -662,13 +664,13 @@ class RelToSqlConverterTest {
         + "match_condition \"employee\".\"department_id\" <= \"product\".\"product_id\"\n"
         + "on \"employee\".\"salary\" = \"product\".\"gross_weight\"";
     final String expected = "SELECT \"t\".\"full_name\"\nFROM "
-        + "((SELECT \"employee_id\", \"full_name\", \"first_name\", \"last_name\", \"position_id\", "
+        + "(SELECT \"employee_id\", \"full_name\", \"first_name\", \"last_name\", \"position_id\", "
         + "\"position_title\", \"store_id\", \"department_id\", \"birth_date\", \"hire_date\", "
         + "\"end_date\", \"salary\", \"supervisor_id\", \"education_level\", \"marital_status\", "
         + "\"gender\", \"management_role\", CAST(\"salary\" AS DOUBLE) AS \"salary0\"\n"
-        + "FROM \"foodmart\".\"employee\") AS \"t\" ASOF JOIN \"foodmart\".\"product\" "
+        + "FROM \"foodmart\".\"employee\") AS \"t\"\nASOF JOIN \"foodmart\".\"product\" "
         + "MATCH_CONDITION \"t\".\"department_id\" <= \"product\".\"product_id\" ON "
-        + "\"t\".\"salary0\" = \"product\".\"gross_weight\")";
+        + "\"t\".\"salary0\" = \"product\".\"gross_weight\"";
     sql(sql).ok(expected);
   }
 
@@ -2203,6 +2205,33 @@ class RelToSqlConverterTest {
   }
 
   /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8082">[CALCITE-8082]
+   * ProjectOverSumToSum0Rule incorrectly converts nullable windowed SUM
+   * calls to SUM0</a>.
+   *
+   * <p>Only the last SUM is guaranteed to see a non-null value.
+   * The first may see a null, and the second has an empty frame. */
+  @Test void testNullableWindowedSum() {
+    final Function<RelBuilder, RelNode> relFn = b -> {
+      b.values(new String[]{"x"}, null, 5);
+      final RelBuilder.OverCall sumOne =
+          b.sum(b.literal(1)).over().rowsBetween(b.currentRow(), b.currentRow());
+      return b.project(
+          b.sum(b.field("x")).over().rowsBetween(b.currentRow(), b.currentRow()).as("s"),
+          sumOne.exclude(RexWindowExclusion.EXCLUDE_CURRENT_ROW).as("e"),
+          sumOne.as("n")).build();
+    };
+    final String expected =
+        "SELECT SUM(\"x\") OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS \"s\", "
+        + "SUM(1) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW) AS \"e\", "
+        + "COALESCE(SUM(1) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW), 0) AS \"n\"\n"
+        + "FROM (VALUES (NULL),\n(5)) AS \"t\" (\"x\")";
+    relFn(relFn).withPostgresql()
+        .optimize(RuleSets.ofList(CoreRules.PROJECT_OVER_SUM_TO_SUM0_RULE), null)
+        .ok(expected);
+  }
+
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6436">[CALCITE-6436]
    * JDBC adapter generates SQL missing parentheses when comparing 3 values with
    * the same precedence like (a=b)=c</a>. */
@@ -2393,6 +2422,64 @@ class RelToSqlConverterTest {
     relFn(relFn).withOracle().ok(expectedOracle);
   }
 
+  /** Tests that RelToSqlConverter keeps a sub-query when the FILTER or the
+   * WITHIN GROUP sort key of an aggregate call is a column that contains a
+   * windowed aggregate. If the converter writes the expression of that column
+   * in place of the column, the generated query has a window function in the
+   * FILTER or in the sort key, which is not valid. */
+  @Test void testAggregateFilterAndSortOnWindowFunction() {
+    // Equivalent SQL:
+    //   SELECT COUNT(*) FILTER (WHERE f) AS c
+    //   FROM (SELECT ROW_NUMBER() OVER (ORDER BY sal) > 1 AS f
+    //     FROM emp) AS t
+    final Function<RelBuilder, RelNode> filterFn = b -> b
+        .scan("EMP")
+        .project(
+            b.alias(
+                b.greaterThan(
+                    b.aggregateCall(SqlStdOperatorTable.ROW_NUMBER)
+                        .over()
+                        .orderBy(b.field("SAL"))
+                        .toRex(),
+                    b.literal(1)),
+                "F"))
+        .aggregate(b.groupKey(), b.count().filter(b.field("F")).as("C"))
+        .build();
+    // PostgreSQL does not allow a window function in FILTER.
+    // The expected query was run on PostgreSQL 14, with "scott"."EMP"
+    // changed to a table emp, and gives 13.
+    final String expectedPostgresql = "SELECT COUNT(*) FILTER (WHERE \"F\") AS \"C\"\n"
+        + "FROM (SELECT (ROW_NUMBER() OVER (ORDER BY \"SAL\")) > 1 AS \"F\"\n"
+        + "FROM \"scott\".\"EMP\") AS \"t\"";
+    relFn(filterFn).withPostgresql().ok(expectedPostgresql);
+
+    // Equivalent SQL:
+    //   SELECT LISTAGG(ename) WITHIN GROUP (ORDER BY r DESC) AS l
+    //   FROM (SELECT ename, ROW_NUMBER() OVER (ORDER BY sal) AS r
+    //     FROM emp) AS t
+    final Function<RelBuilder, RelNode> sortFn = b -> b
+        .scan("EMP")
+        .project(b.field("ENAME"),
+            b.alias(
+                b.aggregateCall(SqlStdOperatorTable.ROW_NUMBER)
+                    .over()
+                    .orderBy(b.field("SAL"))
+                    .toRex(),
+                "R"))
+        .aggregate(b.groupKey(),
+            b.aggregateCall(SqlStdOperatorTable.LISTAGG, b.field("ENAME"))
+                .sort(b.desc(b.field("R")))
+                .as("L"))
+        .build();
+    // MySQL does not allow a window function in an aggregate function.
+    final String expectedMysql = "SELECT GROUP_CONCAT(`ENAME` "
+        + "ORDER BY `R` IS NULL DESC, `R` DESC) AS `L`\n"
+        + "FROM (SELECT `ENAME`, "
+        + "ROW_NUMBER() OVER (ORDER BY `SAL` IS NULL, `SAL`) AS `R`\n"
+        + "FROM `scott`.`EMP`) AS `t`";
+    relFn(sortFn).withMysql().ok(expectedMysql);
+  }
+
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7655">[CALCITE-7655]
    * RelToSqlConverter incorrectly removes a subquery when grouping by a window function
@@ -2506,13 +2593,13 @@ class RelToSqlConverterTest {
         + "    \"foodmart\".\"department\",\n"
         + "    UNNEST(SPLIT (\"department_description\", ',')) AS UNNESTVALUES";
 
-    final String expected = "SELECT \"$cor0\".\"department_id\", "
-        + "SPLIT(\"$cor0\".\"department_description\", ','), \"t10\".\"col_0\" AS \"UNNESTALIAS\"\n"
+    final String expected = "SELECT \"$cor1\".\"department_id\", "
+        + "SPLIT(\"$cor1\".\"department_description\", ','), \"t10\".\"$f2\" AS \"UNNESTALIAS\"\n"
         + "FROM (SELECT \"department_id\", \"department_description\", "
         + "SPLIT(\"department_description\", ',') AS \"$f2\"\n"
-        + "FROM \"foodmart\".\"department\") AS \"$cor0\",\n"
-        + "LATERAL UNNEST((SELECT \"$cor0\".\"$f2\"\n"
-        + "FROM (VALUES (0)) AS \"t\" (\"ZERO\"))) AS \"t10\" (\"col_0\")";
+        + "FROM \"foodmart\".\"department\") AS \"$cor1\",\n"
+        + "LATERAL UNNEST((SELECT \"$cor1\".\"$f2\"\n"
+        + "FROM (VALUES (0)) AS \"t\" (\"ZERO\"))) AS \"t10\" (\"$f2\")";
     sql(sql).withLibrary(SqlLibrary.BIG_QUERY).ok(expected);
   }
 
@@ -3637,7 +3724,7 @@ class RelToSqlConverterTest {
         "SELECT FORMAT_DATE('%b-%d-%Y', DATE '2012-02-03')\n"
             + "FROM foodmart.product";
     final String expectedBqFormatTimestamp =
-        "SELECT FORMAT_TIMESTAMP('%b-%d-%Y', TIMESTAMP_WITH_LOCAL_TIME_ZONE '2012-02-03 12:30:40')\n"
+        "SELECT FORMAT_TIMESTAMP('%b-%d-%Y', TIMESTAMP WITH LOCAL TIME ZONE '2012-02-03 12:30:40')\n"
             + "FROM foodmart.product";
     final String expectedBqFormatDatetime =
         "SELECT FORMAT_DATETIME('%R', TIMESTAMP '2012-02-03 12:34:34')\n"
@@ -3685,6 +3772,70 @@ class RelToSqlConverterTest {
         + "FROM [foodmart].[product]";
 
     sql(query).withLibrary(SqlLibrary.BIG_QUERY).withMssql().ok(expected);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8040">[CALCITE-8040]
+   * MysqlSqlDialect throws ClassCastException when unparsing a parsed EXTRACT
+   * call</a>.
+   *
+   * <p>A parsed EXTRACT call has a
+   * {@link org.apache.calcite.sql.SqlIntervalQualifier}, rather than a literal,
+   * as its first operand. */
+  @Test void testMysqlExtractFromParsedSql() throws Exception {
+    final SqlDialect dialect = MysqlSqlDialect.DEFAULT;
+    final String date = "CAST('2000-01-01' AS DATE)";
+    final String timestamp = "CAST('2000-01-01 00:00:00' AS TIMESTAMP)";
+    checkParsedExtract(dialect, "DAY", date,
+        "SELECT EXTRACT(DAY FROM CAST('2000-01-01' AS DATE))");
+    checkParsedExtract(dialect, "HOUR", timestamp,
+        "SELECT EXTRACT(HOUR FROM CAST('2000-01-01 00:00:00' AS TIMESTAMP))");
+    checkParsedExtract(dialect, "DOW", date,
+        "SELECT DAYOFWEEK(CAST('2000-01-01' AS DATE))");
+    checkParsedExtract(dialect, "DOY", date,
+        "SELECT DAYOFYEAR(CAST('2000-01-01' AS DATE))");
+  }
+
+  /** As {@link #testMysqlExtractFromParsedSql()}, but for ClickHouse. */
+  @Test void testClickHouseExtractFromParsedSql() throws Exception {
+    final SqlDialect dialect = ClickHouseSqlDialect.DEFAULT;
+    final String date = "DATE '2000-01-01'";
+    checkParsedExtract(dialect, "DAY", date,
+        "SELECT EXTRACT(DAY FROM DATE '2000-01-01')");
+    checkParsedExtract(dialect, "DOW", date,
+        "SELECT DAYOFWEEK(DATE '2000-01-01')");
+    checkParsedExtract(dialect, "DOY", date,
+        "SELECT DAYOFYEAR(DATE '2000-01-01')");
+    checkParsedExtract(dialect, "WEEK", date,
+        "SELECT toWeek(DATE '2000-01-01')");
+  }
+
+  /** As {@link #testMysqlExtractFromParsedSql()}, but for StarRocks. */
+  @Test void testStarRocksExtractFromParsedSql() throws Exception {
+    final SqlDialect dialect = StarRocksSqlDialect.DEFAULT;
+    final String date = "DATE '2000-01-01'";
+    checkParsedExtract(dialect, "DAY", date,
+        "SELECT EXTRACT(DAY FROM '2000-01-01')");
+    checkParsedExtract(dialect, "DOW", date,
+        "SELECT EXTRACT(DAYOFWEEK FROM '2000-01-01')");
+    checkParsedExtract(dialect, "DOY", date,
+        "SELECT EXTRACT(DAYOFYEAR FROM '2000-01-01')");
+    // The second operand need not be a literal
+    checkParsedExtract(dialect, "DAY", "D",
+        "SELECT EXTRACT(DAY FROM `D`)");
+    checkParsedExtract(dialect, "DOW", "D",
+        "SELECT EXTRACT(DAYOFWEEK FROM `D`)");
+  }
+
+  /** Parses {@code SELECT EXTRACT(<unit> FROM <operand>)} and checks
+   * how it unparses in a given dialect. */
+  private static void checkParsedExtract(SqlDialect dialect, String unit,
+      String operand, String expected) throws Exception {
+    final SqlParser.Config config = dialect.configureParser(SqlParser.config());
+    final SqlNode node =
+        SqlParser.create("SELECT EXTRACT(" + unit + " FROM " + operand + ")",
+            config).parseQuery();
+    assertThat(node.toSqlString(dialect).getSql(), is(expected));
   }
 
   /** Test case for
@@ -8786,6 +8937,39 @@ class RelToSqlConverterTest {
   }
 
   /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7905">[CALCITE-7905]
+   * AnsiSqlDialect does not check hint names and options for block-comment delimiters</a>. */
+  @Test void testTableScanHintsWithCommentDelimiter() {
+    final RelBuilder builder = relBuilder();
+    builder.getCluster().setHintStrategies(HintStrategyTable.builder()
+        .hintStrategy("PLACEHOLDER", HintPredicates.TABLE_SCAN)
+        .build());
+    // Each entry maps the text expected in the error message to a hint that contains it
+    final Map<String, RelHint> hints = ImmutableMap.<String, RelHint>builder()
+        // hint name, no options
+        .put("PLACE*/HOLDER", RelHint.builder("PLACE*/HOLDER").build())
+        // key-value options, in the value and in the key
+        .put("f */ g", RelHint.builder("PLACEHOLDER").hintOption("a", "f */ g").build())
+        .put("h /* i", RelHint.builder("PLACEHOLDER").hintOption("h /* i", "b").build())
+        // list options
+        .put("b */ c", RelHint.builder("PLACEHOLDER").hintOption("b */ c").build())
+        .put("d /* e", RelHint.builder("PLACEHOLDER").hintOption("a").hintOption("d /* e").build())
+        .build();
+    for (Map.Entry<String, RelHint> entry : hints.entrySet()) {
+      final RelNode root = builder
+          .scan("orders")
+          .hints(entry.getValue())
+          .project(builder.field("PRODUCT"))
+          .build();
+
+      final IllegalArgumentException e =
+          assertThrows(IllegalArgumentException.class, () ->
+              toSql(root, new AnsiSqlDialect(SqlDialect.EMPTY_CONTEXT)));
+      assertThat(e.getMessage(), containsString(entry.getKey()));
+    }
+  }
+
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-2118">[CALCITE-2118]
    * RelToSqlConverter should only generate "*" if field names match</a>. */
   @Test void testPreserveAlias() {
@@ -8921,12 +9105,112 @@ class RelToSqlConverterTest {
         withHsqldb().ok(expectedHsqldb);
   }
 
+  /** Tests that a generalized {@link org.apache.calcite.rel.core.Uncollect}
+   * (pass-through fields) converts to SQL via {@code LATERAL UNNEST}. */
+  @Test void testGeneralizedUncollect() {
+    final Function<RelBuilder, RelNode> relFn = b -> b
+        .scan("EMP")
+        .project(b.field("DEPTNO"),
+            b.call(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
+                b.field("ENAME")))
+        .uncollect(ImmutableBitSet.of(0), ImmutableBitSet.of(1), false, true, false)
+        .build();
+    final String expected = "SELECT \"$cor0\".\"DEPTNO\", \"t10\".\"$f1\"\n"
+        + "FROM (SELECT \"DEPTNO\", ARRAY[\"ENAME\"] AS \"$f1\"\n"
+        + "FROM \"scott\".\"EMP\") AS \"$cor0\",\n"
+        + "LATERAL UNNEST((SELECT \"$cor0\".\"$f1\"\n"
+        + "FROM (VALUES (0)) AS \"t\" (\"ZERO\"))) AS \"t10\" (\"$f1\")";
+    relFn(relFn).ok(expected);
+  }
+
+  /** As {@link #testGeneralizedUncollect()}, with outer (LEFT JOIN)
+   * semantics. */
+  @Test void testGeneralizedUncollectOuter() {
+    final Function<RelBuilder, RelNode> relFn = b -> b
+        .scan("EMP")
+        .project(b.field("DEPTNO"),
+            b.call(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
+                b.field("ENAME")))
+        .uncollect(ImmutableBitSet.of(0), ImmutableBitSet.of(1), false, true, true)
+        .build();
+    final String expected = "SELECT \"$cor0\".\"DEPTNO\", \"t10\".\"$f1\"\n"
+        + "FROM (SELECT \"DEPTNO\", ARRAY[\"ENAME\"] AS \"$f1\"\n"
+        + "FROM \"scott\".\"EMP\") AS \"$cor0\"\n"
+        + "LEFT JOIN LATERAL UNNEST((SELECT \"$cor0\".\"$f1\"\n"
+        + "FROM (VALUES (0)) AS \"t\" (\"ZERO\"))) AS \"t10\" (\"$f1\") ON TRUE";
+    relFn(relFn).ok(expected);
+  }
+
+  /** As {@link #testGeneralizedUncollect()}, with ORDINALITY, using PRESTO conformance. */
+  @Test void testGeneralizedUncollectUnexpandedStruct() {
+    final Function<RelBuilder, RelNode> relFn = b -> b
+        .scan("EMP")
+        .project(b.field("DEPTNO"),
+            b.call(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
+                b.call(SqlStdOperatorTable.ROW, b.field("EMPNO"),
+                    b.field("ENAME"))))
+        .uncollect(ImmutableBitSet.of(0), ImmutableBitSet.of(1), true, false, false)
+        .build();
+    final String expected = "SELECT \"$cor0\".\"DEPTNO\", \"t10\".\"$f1\","
+        + " \"t10\".\"ORDINALITY\"\n"
+        + "FROM (SELECT \"DEPTNO\", ARRAY[ROW(\"EMPNO\", \"ENAME\")] AS \"$f1\"\n"
+        + "FROM \"scott\".\"EMP\") AS \"$cor0\",\n"
+        + "LATERAL UNNEST((SELECT \"$cor0\".\"$f1\"\n"
+        + "FROM (VALUES (0)) AS \"t\" (\"ZERO\"))) WITH ORDINALITY"
+        + " AS \"t10\" (\"$f1\", \"ORDINALITY\")";
+    relFn(relFn).ok(expected);
+    // Validation fails if the alias list does not have exactly 2 columns
+    sql(expected)
+        .schema(CalciteAssert.SchemaSpec.SCOTT_WITH_TEMPORAL)
+        .parserConfig(
+            SqlParser.config().withConformance(SqlConformanceEnum.PRESTO))
+        .exec();
+  }
+
   @Test void testWithinGroup1() {
     final String query = "select \"product_class_id\", collect(\"net_weight\") "
         + "within group (order by \"net_weight\" desc) "
         + "from \"product\" group by \"product_class_id\"";
     final String expected = "SELECT \"product_class_id\", COLLECT(\"net_weight\") "
         + "WITHIN GROUP (ORDER BY \"net_weight\" DESC)\n"
+        + "FROM \"foodmart\".\"product\"\n"
+        + "GROUP BY \"product_class_id\"";
+    sql(query).ok(expected);
+  }
+
+  /** RelToSqlConverter writes a WITHIN GROUP sort key that is an expression
+   * as an ordinal, so the generated query sorts by a constant. */
+  @Test void testWithinGroupExpression() {
+    final String query = "select \"product_class_id\", collect(\"net_weight\") "
+        + "within group (order by \"net_weight\" + 1) "
+        + "from \"product\" group by \"product_class_id\"";
+    final String expected = "SELECT \"product_class_id\", COLLECT(\"net_weight\") "
+        + "WITHIN GROUP (ORDER BY \"net_weight\" + 1)\n"
+        + "FROM \"foodmart\".\"product\"\n"
+        + "GROUP BY \"product_class_id\"";
+    sql(query).ok(expected);
+  }
+
+  /** RelToSqlConverter drops WITHIN DISTINCT. */
+  @Test void testWithinDistinct() {
+    final String query = "select \"product_class_id\", sum(\"net_weight\") "
+        + "within distinct (\"brand_name\") "
+        + "from \"product\" group by \"product_class_id\"";
+    final String expected = "SELECT \"product_class_id\", SUM(\"net_weight\") "
+        + "WITHIN DISTINCT (\"brand_name\")\n"
+        + "FROM \"foodmart\".\"product\"\n"
+        + "GROUP BY \"product_class_id\"";
+    sql(query).ok(expected);
+  }
+
+  /** As {@link #testWithinDistinct()}, with a FILTER. FILTER must be outside
+   * WITHIN DISTINCT, so that the parser can read the query back. */
+  @Test void testWithinDistinctFilter() {
+    final String query = "select \"product_class_id\", sum(\"net_weight\") "
+        + "within distinct (\"brand_name\") filter (where \"low_fat\") "
+        + "from \"product\" group by \"product_class_id\"";
+    final String expected = "SELECT \"product_class_id\", SUM(\"net_weight\") "
+        + "WITHIN DISTINCT (\"brand_name\") FILTER (WHERE \"low_fat\" IS TRUE)\n"
         + "FROM \"foodmart\".\"product\"\n"
         + "GROUP BY \"product_class_id\"";
     sql(query).ok(expected);
@@ -13413,10 +13697,10 @@ class RelToSqlConverterTest {
     assertThat(
         generated, isLinux("SELECT \"product1\".\"product_id\"\n"
         + "FROM (SELECT \"$cor0\".\"product_id\", \"t1\".\"EXPR$0\" AS \"mx\"\n"
-        + "FROM \"foodmart\".\"product\" AS \"$cor0\",\n"
-        + "LATERAL (SELECT MAX(\"product_id\") AS \"EXPR$0\"\n"
+        + "FROM \"foodmart\".\"product\" AS \"$cor0\"\n"
+        + "LEFT JOIN LATERAL (SELECT MAX(\"product_id\") AS \"EXPR$0\"\n"
         + "FROM \"foodmart\".\"product\"\n"
-        + "WHERE \"product_id\" = \"$cor0\".\"product_id\") AS \"t1\") AS \"t2\"\n"
+        + "WHERE \"product_id\" = \"$cor0\".\"product_id\") AS \"t1\" ON TRUE) AS \"t2\"\n"
         + "RIGHT JOIN \"foodmart\".\"product\" AS \"product1\""
         + " ON \"t2\".\"product_id\" = \"product1\".\"product_id\"\n"
         + "WHERE EXISTS (SELECT 1\n"
@@ -13434,10 +13718,10 @@ class RelToSqlConverterTest {
         isLinux("SELECT COALESCE(\"t2\".\"product_id\","
             + " \"product1\".\"product_id\") AS \"product_id\"\n"
             + "FROM (SELECT \"$cor0\".\"product_id\", \"t1\".\"EXPR$0\" AS \"mx\"\n"
-            + "FROM \"foodmart\".\"product\" AS \"$cor0\",\n"
-            + "LATERAL (SELECT MAX(\"product_id\") AS \"EXPR$0\"\n"
+            + "FROM \"foodmart\".\"product\" AS \"$cor0\"\n"
+            + "LEFT JOIN LATERAL (SELECT MAX(\"product_id\") AS \"EXPR$0\"\n"
             + "FROM \"foodmart\".\"product\"\n"
-            + "WHERE \"product_id\" = \"$cor0\".\"product_id\") AS \"t1\") AS \"t2\"\n"
+            + "WHERE \"product_id\" = \"$cor0\".\"product_id\") AS \"t1\" ON TRUE) AS \"t2\"\n"
             + "FULL JOIN \"foodmart\".\"product\" AS \"product1\""
             + " ON \"t2\".\"product_id\" = \"product1\".\"product_id\"\n"
             + "WHERE EXISTS (SELECT 1\n"
@@ -13456,10 +13740,10 @@ class RelToSqlConverterTest {
     assertThat(
         generated, isLinux("SELECT \"t2\".\"product_id\"\n"
         + "FROM (SELECT \"$cor0\".\"product_id\", \"t1\".\"EXPR$0\" AS \"mx\"\n"
-        + "FROM \"foodmart\".\"product\" AS \"$cor0\",\n"
-        + "LATERAL (SELECT MAX(\"product_id\") AS \"EXPR$0\"\n"
+        + "FROM \"foodmart\".\"product\" AS \"$cor0\"\n"
+        + "LEFT JOIN LATERAL (SELECT MAX(\"product_id\") AS \"EXPR$0\"\n"
         + "FROM \"foodmart\".\"product\"\n"
-        + "WHERE \"product_id\" = \"$cor0\".\"product_id\") AS \"t1\") AS \"t2\"\n"
+        + "WHERE \"product_id\" = \"$cor0\".\"product_id\") AS \"t1\" ON TRUE) AS \"t2\"\n"
         + "FULL JOIN \"foodmart\".\"product\" AS \"product1\""
         + " ON \"t2\".\"product_id\" = \"product1\".\"product_id\"\n"
         + "WHERE EXISTS (SELECT 1\n"
@@ -13710,5 +13994,49 @@ class RelToSqlConverterTest {
     String expected = "SELECT CAST((DATE '2029-05-07' - DATE '2029-05-06') AS INTEGER)\n"
         + "FROM (VALUES (0)) AS \"t\" (\"ZERO\")";
     sql(query).ok(expected);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7883">[CALCITE-7883]
+   * RelToSqlConverter strips outer alias in semi/anti join condition,
+   * so unqualified column binds to the inner relation</a>. */
+  @Test void testIntersectToSemiJoinKeepsOuterQualifier() {
+    final String query = "select \"department_id\", \"supervisor_id\" from \"employee\"\n"
+        + "intersect\n"
+        + "select \"department_id\", \"department_id\" from \"department\"";
+
+    final String expected = "SELECT \"department_id\", CAST(\"supervisor_id\" AS INTEGER) "
+        + "AS \"supervisor_id\"\n"
+        + "FROM \"foodmart\".\"employee\" AS \"t0\"\n"
+        + "WHERE EXISTS (SELECT 1\n"
+        + "FROM (SELECT \"department_id\", \"department_id\" AS \"department_id0\"\n"
+        + "FROM \"foodmart\".\"department\") AS \"t1\"\n"
+        + "WHERE \"t0\".\"department_id\" IS NOT DISTINCT FROM \"t1\".\"department_id\" "
+        + "AND CAST(\"t0\".\"supervisor_id\" AS INTEGER) IS NOT DISTINCT FROM \"t1\".\"department_id0\")\n"
+        + "GROUP BY \"department_id\", CAST(\"supervisor_id\" AS INTEGER)";
+    sql(query)
+        .optimize(RuleSets.ofList(CoreRules.INTERSECT_TO_SEMI_JOIN), null)
+        .ok(expected);
+  }
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7883">[CALCITE-7883]
+   * RelToSqlConverter strips the outer alias in an anti-join condition,
+   * so an unqualified column is captured by the inner relation</a>. */
+  @Test void testExceptToAntiJoinKeepsOuterQualifier() {
+    final String query = "select \"department_id\", \"supervisor_id\" from \"employee\"\n"
+        + "except\n"
+        + "select \"department_id\", \"department_id\" from \"department\"";
+    // condition qualifies the outer columns with the outer alias.
+    final String expected = "SELECT \"department_id\", \"supervisor_id\"\n"
+        + "FROM \"foodmart\".\"employee\" AS \"t\"\n"
+        + "WHERE NOT EXISTS (SELECT 1\n"
+        + "FROM (SELECT \"department_id\", \"department_id\" AS \"department_id0\"\n"
+        + "FROM \"foodmart\".\"department\") AS \"t0\"\n"
+        + "WHERE \"t\".\"department_id\" = \"t0\".\"department_id\" "
+        + "AND \"t\".\"supervisor_id\" = \"t0\".\"department_id0\")\n"
+        + "GROUP BY \"department_id\", \"supervisor_id\"";
+    sql(query)
+        .optimize(RuleSets.ofList(CoreRules.MINUS_TO_ANTI_JOIN), null)
+        .ok(expected);
   }
 }

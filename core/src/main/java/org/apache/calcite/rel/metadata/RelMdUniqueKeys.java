@@ -28,6 +28,7 @@ import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Intersect;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinInfo;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Minus;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.Sort;
@@ -49,7 +50,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -60,6 +61,8 @@ import java.util.stream.Collectors;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.PASSTHROUGH_AGGREGATIONS;
+import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.canCombineFullJoinKeys;
+import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.canPassThroughKey;
 import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.getConstantColumnSet;
 
 /**
@@ -245,26 +248,15 @@ public class RelMdUniqueKeys
 
     final Set<ImmutableBitSet> retSet = new HashSet<>();
     final Set<ImmutableBitSet> leftSet = mq.getUniqueKeys(left, ignoreNulls);
-    Set<ImmutableBitSet> rightSet = null;
-
-    final Set<ImmutableBitSet> tmpRightSet = mq.getUniqueKeys(right, ignoreNulls);
-    int nFieldsOnLeft = left.getRowType().getFieldCount();
-
-    if (tmpRightSet != null) {
-      rightSet = new HashSet<>();
-      for (ImmutableBitSet colMask : tmpRightSet) {
-        ImmutableBitSet.Builder tmpMask = ImmutableBitSet.builder();
-        for (int bit : colMask) {
-          tmpMask.set(bit + nFieldsOnLeft);
-        }
-        rightSet.add(tmpMask.build());
-      }
-
-      if (leftSet != null) {
-        for (ImmutableBitSet colMaskRight : rightSet) {
-          for (ImmutableBitSet colMaskLeft : leftSet) {
-            retSet.add(colMaskLeft.union(colMaskRight));
-          }
+    final Set<ImmutableBitSet> rightSet = new HashSet<>();
+    final int nFieldsOnLeft = left.getRowType().getFieldCount();
+    for (ImmutableBitSet rightKey : Util.orEmpty(mq.getUniqueKeys(right, ignoreNulls))) {
+      final ImmutableBitSet shiftedRightKey = rightKey.shift(nFieldsOnLeft);
+      rightSet.add(shiftedRightKey);
+      for (ImmutableBitSet leftKey : Util.orEmpty(leftSet)) {
+        if (rel.getJoinType() != JoinRelType.FULL
+            || canCombineFullJoinKeys(rel, leftKey, rightKey, ignoreNulls)) {
+          retSet.add(leftKey.union(shiftedRightKey));
         }
       }
     }
@@ -286,8 +278,10 @@ public class RelMdUniqueKeys
         && rightUnique
         && (leftSet != null)
         && !rel.getJoinType().generatesNullsOnLeft()) {
-      ImmutableBitSet leftConstants =
-          getConstantJoinKeys(joinInfo.leftKeys, joinInfo.rightKeys, right, mq);
+      // For unmatched rows, the join column can differ from the constant in the other input.
+      ImmutableBitSet leftConstants = rel.getJoinType().isOuterJoin()
+          ? ImmutableBitSet.of()
+          : getConstantJoinKeys(joinInfo.leftKeys, joinInfo.rightKeys, right, mq);
       leftSet.stream()
           .map(set -> set.except(leftConstants))
           .forEach(retSet::add);
@@ -296,10 +290,13 @@ public class RelMdUniqueKeys
     // same as above except left and right are reversed
     if ((leftUnique != null)
         && leftUnique
-        && (rightSet != null)
+        && !rightSet.isEmpty()
         && !rel.getJoinType().generatesNullsOnRight()) {
-      ImmutableBitSet rightConstants =
-          getConstantJoinKeys(joinInfo.rightKeys, joinInfo.leftKeys, left, mq);
+      // rightSet uses join output positions, where the left input columns come first.
+      ImmutableBitSet rightConstants = rel.getJoinType().isOuterJoin()
+          ? ImmutableBitSet.of()
+          : getConstantJoinKeys(joinInfo.rightKeys, joinInfo.leftKeys, left, mq)
+              .shift(nFieldsOnLeft);
       rightSet.stream()
           .map(set -> set.except(rightConstants))
           .forEach(retSet::add);
@@ -337,29 +334,47 @@ public class RelMdUniqueKeys
     if (Aggregate.isSimple(rel)) {
       final ImmutableBitSet groupKeys = rel.getGroupSet();
       RelOptPredicateList pulledUpPredicates = mq.getPulledUpPredicates(rel);
-      ImmutableBitSet reducedGroupKeys =
-          groupKeys.except(getConstantColumnSet(pulledUpPredicates));
+      final ImmutableBitSet reducedOutputGroupKeys =
+          ImmutableBitSet.range(rel.getGroupCount())
+              .except(getConstantColumnSet(pulledUpPredicates));
+      final ImmutableBitSet.Builder inputGroupKeys = ImmutableBitSet.builder();
+      for (int outputKey : reducedOutputGroupKeys) {
+        inputGroupKeys.set(groupKeys.nth(outputKey));
+      }
+      final ImmutableBitSet reducedInputGroupKeys = inputGroupKeys.build();
 
       final Set<ImmutableBitSet> preciseUniqueKeys;
       final Set<ImmutableBitSet> inputUniqueKeys =
           mq.getUniqueKeys(rel.getInput(), ignoreNulls);
       if (inputUniqueKeys == null) {
-        preciseUniqueKeys = ImmutableSet.of(reducedGroupKeys);
+        preciseUniqueKeys = ImmutableSet.of(reducedOutputGroupKeys);
       } else {
         // Try to find more precise unique keys.
         final Set<ImmutableBitSet> keysInGroupBy = inputUniqueKeys.stream()
-            .filter(reducedGroupKeys::contains).collect(Collectors.toSet());
+            .filter(reducedInputGroupKeys::contains)
+            .map(inputKey -> {
+              ImmutableBitSet.Builder outputKey = ImmutableBitSet.builder();
+              for (int inputColumn : inputKey) {
+                outputKey.set(groupKeys.indexOf(inputColumn));
+              }
+              return outputKey.build();
+            })
+            .collect(Collectors.toSet());
         preciseUniqueKeys = keysInGroupBy.isEmpty()
-            ? ImmutableSet.of(reducedGroupKeys)
+            ? ImmutableSet.of(reducedOutputGroupKeys)
             : keysInGroupBy;
       }
 
-      // If an input's unique column(s) value is returned (passed through) by an aggregation
-      // function, then the result of the function(s) is also unique.
+      // If each group returns the key of one of its input rows, that key is
+      // unique across groups. For example, MIN(x) and MAX(y) may take values
+      // from different rows, so their pair can repeat even if (x, y) is unique.
       Set<ImmutableBitSet> keysBuilder = new HashSet<>();
       if (inputUniqueKeys != null) {
         outerLoop:
         for (ImmutableBitSet inputKey : inputUniqueKeys) {
+          if (!canPassThroughKey(rel, mq, inputKey.except(groupKeys))) {
+            continue;
+          }
           Iterable<List<Integer>> product =
               Linq4j.product(Util.transform(inputKey, i -> getPassedThroughCols(i, rel)));
           for (List<Integer> passKey : product) {
@@ -374,7 +389,7 @@ public class RelMdUniqueKeys
       return filterSupersets(Sets.union(preciseUniqueKeys, keysBuilder), limit);
     } else if (ignoreNulls && limit > 0) {
       // group by keys form a unique key
-      return ImmutableSet.of(rel.getGroupSet());
+      return ImmutableSet.of(ImmutableBitSet.range(rel.getGroupCount()));
     } else {
       // If the aggregate has grouping sets, all group by keys might be null which means group by
       // keys do not form a unique key.
@@ -415,13 +430,15 @@ public class RelMdUniqueKeys
       Aggregate rel) {
     checkArgument(Aggregate.isSimple(rel));
     final ImmutableBitSet.Builder builder = ImmutableBitSet.builder();
-    if (rel.getGroupSet().get(inputColumn)) {
-      builder.set(inputColumn);
+    final int groupKey = rel.getGroupSet().indexOf(inputColumn);
+    if (groupKey >= 0) {
+      builder.set(groupKey);
     }
-    final int aggCallsOffset = rel.getGroupSet().length();
+    final int aggCallsOffset = rel.getGroupCount();
     for (int i = 0, size = rel.getAggCallList().size(); i < size; i++) {
       AggregateCall call = rel.getAggCallList().get(i);
       if (PASSTHROUGH_AGGREGATIONS.contains(call.getAggregation().getKind())
+          && !call.hasFilter()
           && call.getArgList().get(0).equals(inputColumn)) {
         builder.set(i + aggCallsOffset);
       }

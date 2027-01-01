@@ -49,6 +49,19 @@ other software versions as specified in gradle.properties.
 #### Breaking Changes
 {: #breaking-1-43-0}
 
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7988">CALCITE-7988</a>]
+`AsofJoin` has a new abstract method
+`copy(RelTraitSet traitSet, RexNode condition, RexNode matchCondition, RelNode left, RelNode right)`,
+which subclasses of `AsofJoin` must implement. `AsofJoin.accept(RexShuttle)` uses it,
+and now rewrites the match condition as well as the join condition.
+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7907">CALCITE-7907</a>]
+  Extend `UnionToDistinctRule` to match `Union` instead of `LogicalUnion`.
+  The default configuration of `UnionToDistinctRule` (`CoreRules.UNION_TO_DISTINCT`)
+  has changed: the rule's matching scope has increased. Projects that need the
+  previous behavior can use
+  `UnionToDistinctRule.Config.DEFAULT.withOperandFor(LogicalUnion.class)`.
+
 * [<a href="https://issues.apache.org/jira/browse/CALCITE-7580">CALCITE-7580</a>]
   Remove Gandiva dependency from Arrow adapter. Arrow adapter projection and
   filter evaluation now run in Java, and the `arrow-gandiva` dependency is no
@@ -77,7 +90,9 @@ operator-supplied.
 * [<a href="https://issues.apache.org/jira/browse/CALCITE-7713">CALCITE-7713</a>]
 Class loading from model files has been disabled by default. Any attempt to load
 classes from model files will lead to `SecurityException` unless an appropriate
-pattern is set in `calcite.model.classes.allowed` system property.
+pattern is set in `calcite.model.classes.allowed` system property. This also applies
+to the JDBC driver that `DriverManager` chooses for `jdbcUrl` when a JDBC schema
+does not specify `jdbcDriver`.
 
 * [<a href="https://issues.apache.org/jira/browse/CALCITE-7716">CALCITE-7716</a>]
 `UUID` values are now ordered as unsigned 128-bit values, as SQL requires.
@@ -114,6 +129,13 @@ check the width of each group, and turned `1-2-3-4-5` into
 requires exactly 16 bytes; a longer value used to be truncated. Blanks are not
 trimmed.
 
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7860">CALCITE-7860</a>]
+The file adapter now dereferences only local `file:` sources by default. Table
+`url` operands naming remote URLs (`http`, `https`, `ftp`, ...; including `file://localhost/`,
+and `jar:` even when it wraps a local file) are rejected with `IllegalArgumentException`
+unless they match the new `calcite.file.urls.allowed` system property. See
+[Enabling remote fetches]({{ site.baseurl }}/docs/file_adapter.html#enabling-remote-fetches).
+
 * [<a href="https://issues.apache.org/jira/browse/CALCITE-7760">CALCITE-7760</a>]
 The Spark engine now requires the operator-level opt-in system property
 `-Dcalcite.enable.spark=true`. The `spark` connection property alone no longer
@@ -133,6 +155,38 @@ The Geode schema operand `pdxSerializablePackagePath` (honored by `GeodeSchemaFa
 and `GeodeSimpleSchemaFactory`) now requires the operator-level opt-in system property
 `-Dcalcite.geode.pdxSerializablePackagePath.allowed=true`. A model that sets the operand
 without the opt-in will fail. Java callers of `GeodeUtils.createClientCache` are unaffected.
+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7791">CALCITE-7791</a>]
+Under the default conformance, `select *` over an aliased UNNEST of single-field
+ROW values (plain, `WITH ORDINALITY`, sub-query operand, or MULTISET) now returns
+the declared field name instead of the alias: `select * from unnest(cast(array[row(1)]
+as row(a integer) array)) as d` returns column `A`, not `D`. `NATURAL JOIN` matches
+the field name, and `USING` accepts either the field name or the alias; the alias
+still qualifies the field (`d.a`). When the field name is generated (for example
+`ROW(1)`), the alias still names the column, as before. Conformances where
+`allowAliasUnnestItems` is true, such as `PRESTO` and `BIG_QUERY`, are unaffected.
+To keep the alias as the output column name, write `AS d (d)`; a `USING (d)`
+join can still refer to the column by the alias, but its output keeps the field name.
+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7906">CALCITE-7906</a>]
+`LikePattern`, which handles the patterns passed to JDBC `DatabaseMetaData` methods such as
+`getTables` and `getColumns` and to `Lookup.getNames`, now supports the `_` wildcard (any single
+character) as well as `%`, as the JDBC specification requires. Previously `_` matched only itself.
+For example, the pattern `EMP_DEPT` now also matches `EMPXDEPT`. To match a literal `_`, escape it
+as `\_`. The public method `LikePattern.likeToRegex` has been removed as part of this improvement.
+
+* [<a href="https://issues.apache.org/jira/browse/CALCITE-7736">CALCITE-7736</a>]
+Calcite annotates nullness with [JSpecify](https://jspecify.dev/) instead of the Checker Framework.
+Published modules no longer depend on `org.checkerframework:checker-qual`; they depend on
+`org.jspecify:jspecify`, and `calcite-core` and `calcite-linq4j` also depend on the new
+`calcite-annotations` artifact. Code that imports `org.checkerframework` annotations and got
+`checker-qual` only through Calcite must declare that dependency itself.
+Kotlin 2.1 and later read JSpecify annotations strictly by default, so Kotlin code that passes `null` to a
+parameter Calcite does not declare `@Nullable`, or assigns a result Calcite declares `@Nullable` to a
+non-null type, no longer compiles; `-Xjspecify-annotations=warn` turns these errors into warnings.
+A class that overrides `ExtendedEnumerable.correlateJoin` must declare the parameter as
+`Function2<TSource, ? super @Nullable TInner, TResult>`.
+Erased method descriptors are unchanged, so code compiled against 1.42.0 still links.
 
 #### New features
 {: #new-features-1-43-0}

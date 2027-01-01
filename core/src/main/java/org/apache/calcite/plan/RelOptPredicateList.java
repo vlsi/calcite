@@ -20,6 +20,7 @@ import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.util.Litmus;
@@ -27,7 +28,7 @@ import org.apache.calcite.util.Litmus;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Collection;
 import java.util.List;
@@ -266,6 +267,15 @@ public class RelOptPredicateList {
       return true;
     }
     for (RexNode p : pulledUpPredicates) {
+      // A true null-propagating comparison, such as x = 1, implies that
+      // each operand is NOT NULL. IS NOT DISTINCT FROM is not included,
+      // because it can be true when its operands are null.
+      if ((p.getKind() == SqlKind.EQUALS
+          || p.getKind() == SqlKind.NOT_EQUALS
+          || SqlKind.ORDER_COMPARISON.contains(p.getKind()))
+          && ((RexCall) p).getOperands().contains(e)) {
+        return true;
+      }
       if (p.getKind() == SqlKind.IS_NOT_NULL) {
         // if e IS NOT NULL and e is TINYINT then cast(e as INTEGER) IS NOT NULL
         if (RexUtil.isLosslessCast(e)) {
@@ -278,7 +288,16 @@ public class RelOptPredicateList {
         }
       }
     }
+    if (e.getKind() == SqlKind.SEARCH) {
+      return isEffectivelyNotNull(((RexCall) e).getOperands().get(0));
+    }
     if (SqlKind.COMPARISON.contains(e.getKind())) {
+      if (e instanceof RexSubQuery
+          && ((RexSubQuery) e).rel.getRowType().getFieldList().stream()
+              .anyMatch(field -> field.getType().isNullable())) {
+        // "x IN (sub-query)" can be UNKNOWN if the sub-query returns a NULL
+        return false;
+      }
       List<RexNode> operands = ((RexCall) e).getOperands();
       for (RexNode operand : operands) {
         if (!isEffectivelyNotNull(operand)) {

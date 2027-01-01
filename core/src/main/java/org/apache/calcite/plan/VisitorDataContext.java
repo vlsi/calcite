@@ -22,6 +22,7 @@ import org.apache.calcite.linq4j.QueryProvider;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactoryImpl;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
@@ -35,7 +36,7 @@ import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.apache.calcite.util.trace.CalciteLogger;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
@@ -99,7 +100,7 @@ public class VisitorDataContext implements DataContext {
       List<? extends Pair<RexInputRef, ? extends @Nullable RexNode>> usageList) {
     final int size = rowType.getFieldList().size();
     final @Nullable Object[] values = new Object[size];
-    for (Pair<RexInputRef, ? extends @Nullable RexNode> elem : usageList) {
+    for (Pair<RexInputRef, ? extends RexNode> elem : usageList) {
       Pair<Integer, ?> value = getValue(elem.getKey(), elem.getValue());
       if (value == null) {
         LOGGER.warn("{} is not handled for {} for checking implication",
@@ -228,7 +229,13 @@ public class VisitorDataContext implements DataContext {
         }
         break;
       case CHAR:
-        return Pair.of(index, rexLiteral.getValueAs(Character.class));
+        // SQL CHAR(n) uses String. Only a Java char or Character input
+        // requires a single character; never truncate a longer bound.
+        final String s = rexLiteral.getValueAs(String.class);
+        if (RelDataTypeFactoryImpl.isJavaType(type)) {
+          return s != null && s.length() == 1 ? Pair.of(index, s.charAt(0)) : null;
+        }
+        return Pair.of(index, s);
       case VARCHAR:
         return Pair.of(index, rexLiteral.getValueAs(String.class));
       default:
@@ -239,7 +246,7 @@ public class VisitorDataContext implements DataContext {
         if (value instanceof NlsString) {
           return Pair.of(index, ((NlsString) value).getValue());
         } else {
-          return Pair.of(index, value);
+          return Pair.<Integer, @Nullable Comparable>of(index, value);
         }
       }
     }

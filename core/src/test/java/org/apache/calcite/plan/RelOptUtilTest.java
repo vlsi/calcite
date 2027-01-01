@@ -30,6 +30,9 @@ import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
+import org.apache.calcite.rel.logical.LogicalFilter;
+import org.apache.calcite.rel.logical.LogicalUnion;
+import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
@@ -49,6 +52,7 @@ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql2rel.RexRewritingRelShuttle;
 import org.apache.calcite.test.CalciteAssert;
+import org.apache.calcite.test.SmallStack;
 import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.Pair;
@@ -71,6 +75,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.calcite.test.Matchers.isListOf;
 
@@ -80,6 +85,7 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.hasToString;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
@@ -1120,6 +1126,118 @@ class RelOptUtilTest {
     RexCorrelVariable secondVar = (RexCorrelVariable) secondFieldAccess.getReferenceExpr();
     assertThat(secondVar.id, is(middleCorrelationId));
     assertThat(secondVar.getType(), is(empRow));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5845">[CALCITE-5845]
+   * StackOverflowError when SQL has a very large predicate with many ANDs</a>.
+   *
+   * <p>Verifies that {@link RelOptUtil#conjunctions} computes a deeply nested
+   * binary AND tree on a small-stack thread; the previous recursive
+   * implementation overflows. */
+  @Test void testConjunctionsDeeplyNested() {
+    final RexBuilder rexBuilder = relBuilder.getCluster().getRexBuilder();
+    final RelDataType booleanType =
+        relBuilder.getTypeFactory().createSqlType(SqlTypeName.BOOLEAN);
+    final int depth = 20_000;
+    // Build AND(AND(AND(..., $1), $2), $3, ...) as a left-deep binary tree,
+    // iteratively.
+    RexNode node = rexBuilder.makeInputRef(booleanType, 0);
+    for (int i = 1; i < depth; i++) {
+      node =
+          rexBuilder.makeCall(SqlStdOperatorTable.AND, node,
+              rexBuilder.makeInputRef(booleanType, i));
+    }
+    final RexNode deepTree = node;
+    final List<RexNode> conjunctions =
+        SmallStack.run(() -> RelOptUtil.conjunctions(deepTree));
+    assertThat(conjunctions, hasSize(depth));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5845">[CALCITE-5845]
+   * StackOverflowError when SQL has a very large predicate with many ANDs</a>.
+   *
+   * <p>Verifies that {@link RelOptUtil#decomposeConjunction(RexNode, List, List)}
+   * computes a deeply nested binary AND tree on a small-stack thread; the
+   * previous recursive implementation overflows. */
+  @Test void testDecomposeConjunctionNotDeeplyNested() {
+    final RexBuilder rexBuilder = relBuilder.getCluster().getRexBuilder();
+    final RelDataType booleanType =
+        relBuilder.getTypeFactory().createSqlType(SqlTypeName.BOOLEAN);
+    final int depth = 20_000;
+    RexNode node = rexBuilder.makeInputRef(booleanType, 0);
+    for (int i = 1; i < depth; i++) {
+      node =
+          rexBuilder.makeCall(SqlStdOperatorTable.AND, node,
+              rexBuilder.makeInputRef(booleanType, i));
+    }
+    final RexNode deepTree = node;
+    final List<RexNode> rexList = new ArrayList<>();
+    final List<RexNode> notList = new ArrayList<>();
+    SmallStack.run(() -> {
+      RelOptUtil.decomposeConjunction(deepTree, rexList, notList);
+      return null;
+    });
+    assertThat(rexList, hasSize(depth));
+    assertThat(notList, hasSize(0));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5845">[CALCITE-5845]
+   * StackOverflowError when SQL has a very large predicate with many ANDs</a>.
+   *
+   * <p>Verifies that {@link RelOptUtil#disjunctions} computes a deeply nested
+   * binary OR tree on a small-stack thread; the previous recursive
+   * implementation overflows. */
+  @Test void testDisjunctionsDeeplyNested() {
+    final RexBuilder rexBuilder = relBuilder.getCluster().getRexBuilder();
+    final RelDataType booleanType =
+        relBuilder.getTypeFactory().createSqlType(SqlTypeName.BOOLEAN);
+    final int depth = 20_000;
+    // Build OR(OR(OR(..., $1), $2), $3, ...) as a left-deep binary tree,
+    // iteratively.
+    RexNode node = rexBuilder.makeInputRef(booleanType, 0);
+    for (int i = 1; i < depth; i++) {
+      node =
+          rexBuilder.makeCall(SqlStdOperatorTable.OR, node,
+              rexBuilder.makeInputRef(booleanType, i));
+    }
+    final RexNode deepTree = node;
+    final List<RexNode> disjunctions =
+        SmallStack.run(() -> RelOptUtil.disjunctions(deepTree));
+    assertThat(disjunctions, hasSize(depth));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8022">[CALCITE-8022]
+   * Rewrite window aggregates over entire partitions as aggregates and joins</a>.
+   * The repeatability check visits a shared input at most once. */
+  @Test void testIsRepeatableSharedInput() {
+    final AtomicInteger visits = new AtomicInteger();
+    final RelNode shared =
+        new LogicalValues(empScan.getCluster(), empScan.getTraitSet(), ImmutableList.of(),
+            empRow, ImmutableList.of()) {
+          @Override public List<RelNode> getInputs() {
+            visits.incrementAndGet();
+            return super.getInputs();
+          }
+        };
+    final RelNode union = LogicalUnion.create(ImmutableList.of(shared, shared), true);
+    assertThat(RelOptUtil.isRepeatable(union), is(true));
+    assertThat(visits.get(), lessThanOrEqualTo(1));
+  }
+
+  /** Tests that a cycle cannot make a volatile input appear repeatable. */
+  @Test void testIsRepeatableCyclicSubset() {
+    final RelBuilder b = relBuilder;
+    final RelNode input = b.push(empScan)
+        .filter(b.lessThan(b.call(SqlStdOperatorTable.RAND), b.literal(0.5)))
+        .build();
+    final RelOptPlanner planner = b.getCluster().getPlanner();
+    final RelNode subset = planner.ensureRegistered(input, null);
+    planner.ensureRegistered(LogicalFilter.create(subset, b.literal(true)), subset);
+    assertThat(RelOptUtil.isRepeatable(subset), is(false));
   }
 
   /** Dummy sub-class of ConverterRule, to check whether generated descriptions

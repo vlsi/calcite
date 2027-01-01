@@ -79,8 +79,8 @@ import org.apache.calcite.util.ImmutableIntList;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -324,6 +324,12 @@ public class Bindables {
     /** Called from the Config. */
     protected BindableFilterRule(Config config) {
       super(config);
+    }
+
+    @Override public boolean matches(RelOptRuleCall call) {
+      final LogicalFilter filter = call.rel(0);
+      // This rule does not preserve correlation variables; see guideline 6 in RelRule
+      return filter.getVariablesSet().isEmpty();
     }
 
     @Override public RelNode convert(RelNode rel) {

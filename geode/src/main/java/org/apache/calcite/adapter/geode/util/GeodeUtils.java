@@ -34,7 +34,7 @@ import org.apache.geode.cache.query.Struct;
 import org.apache.geode.pdx.PdxInstance;
 import org.apache.geode.pdx.ReflectionBasedAutoSerializer;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -98,11 +98,12 @@ public class GeodeUtils {
    *
    * @param locatorHost               Locator's host address
    * @param locatorPort               Locator's port
-   * @param autoSerializerPackagePath package name of the Domain classes loaded in the regions
+   * @param autoSerializerPackagePath package name of the Domain classes loaded in the regions,
+   *                                  or null to register no class pattern
    * @return Returns a Geode {@link ClientCache} instance connected to Geode cluster
    */
   public static synchronized ClientCache createClientCache(String locatorHost,
-      int locatorPort, String autoSerializerPackagePath,
+      int locatorPort, @Nullable String autoSerializerPackagePath,
       boolean readSerialized) {
     if (locatorPort != currentLocatorPort
         || !equalsIgnoreCase(currentLocatorHost, locatorHost)) {
@@ -124,7 +125,10 @@ public class GeodeUtils {
 
     return new ClientCacheFactory()
         .addPoolLocator(locatorHost, locatorPort)
-        .setPdxSerializer(new ReflectionBasedAutoSerializer(autoSerializerPackagePath))
+        .setPdxSerializer(
+            autoSerializerPackagePath == null
+                ? new ReflectionBasedAutoSerializer()
+                : new ReflectionBasedAutoSerializer(autoSerializerPackagePath))
         .setPdxReadSerialized(readSerialized)
         .create();
   }
@@ -193,12 +197,12 @@ public class GeodeUtils {
     return values;
   }
 
-  private static Object handleStructEntry(
+  private static @Nullable Object handleStructEntry(
       List<RelDataTypeField> relDataTypeFields, Object obj) {
 
     Struct struct = (Struct) obj;
 
-    Object[] values = new Object[relDataTypeFields.size()];
+    @Nullable Object[] values = new Object[relDataTypeFields.size()];
 
     int index = 0;
     for (RelDataTypeField relDataTypeField : relDataTypeFields) {
@@ -221,12 +225,12 @@ public class GeodeUtils {
     return values;
   }
 
-  private static Object handlePdxInstanceEntry(
+  private static @Nullable Object handlePdxInstanceEntry(
       List<RelDataTypeField> relDataTypeFields, Object obj) {
 
     PdxInstance pdxEntry = (PdxInstance) obj;
 
-    Object[] values = new Object[relDataTypeFields.size()];
+    @Nullable Object[] values = new Object[relDataTypeFields.size()];
 
     int index = 0;
     for (RelDataTypeField relDataTypeField : relDataTypeFields) {
@@ -258,7 +262,7 @@ public class GeodeUtils {
       return null;
     }
 
-    Object[] values = new Object[relDataTypeFields.size()];
+    @Nullable Object[] values = new Object[relDataTypeFields.size()];
 
     int index = 0;
     for (RelDataTypeField relDataTypeField : relDataTypeFields) {
@@ -274,7 +278,7 @@ public class GeodeUtils {
   }
 
   @SuppressWarnings("JavaUtilDate")
-  private static Object convert(Object o, Class clazz) {
+  private static @Nullable Object convert(@Nullable Object o, Class clazz) {
     if (o == null) {
       return null;
     }
@@ -311,7 +315,8 @@ public class GeodeUtils {
    * @param region existing region
    * @return derived data type.
    */
-  public static RelDataType autodetectRelTypeFromRegion(Region<?, ?> region) {
+  public static RelDataType autodetectRelTypeFromRegion(
+      Region<? extends Object, ? extends Object> region) {
     requireNonNull(region, "region");
 
     // try to detect type using value constraints (if they exists)
@@ -335,7 +340,9 @@ public class GeodeUtils {
       throw new IllegalStateException(message);
     }
 
-    final Object entry = region.get(iter.next());
+    final Object entry =
+        requireNonNull(region.get(iter.next()),
+            () -> "first entry of region " + region.getName());
     return createRelDataType(entry);
   }
 

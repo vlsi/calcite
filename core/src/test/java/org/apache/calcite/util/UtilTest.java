@@ -49,8 +49,6 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.primitives.Ints;
 
-import org.checkerframework.checker.nullness.qual.NonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Description;
 import org.hamcrest.FeatureMatcher;
 import org.hamcrest.Matcher;
@@ -249,7 +247,7 @@ class UtilTest {
   }
 
   @Test void testJoinNullable() {
-    final List<@Nullable Object> parts = Arrays.asList("a", null, "b");
+    final List<Object> parts = Arrays.asList("a", null, "b");
     assertThat(Util.joinNullable(parts, ":"), is("a::b"));
     assertThat(Util.joinNullable(Collections.emptyList(), ","), is(""));
     assertThat(Util.joinNullable(Arrays.asList(null, null), ":"), is(":"));
@@ -1565,6 +1563,43 @@ class UtilTest {
     }
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8026">[CALCITE-8026]
+   * ClassCastException for query with Uncollect</a>.
+   * A flat list can hold elements that are not {@link Comparable}, for
+   * example the value of an ARRAY column. Only {@code compareTo} needs
+   * comparable elements. */
+  @Test void testFlatListOfNonComparable() {
+    final List<Integer> array = Arrays.asList(10, 20);
+    for (int n = 1; n <= 8; n++) {
+      final List<Object> elements = Collections.nCopies(n, (Object) array);
+      final List<Object> flat = FlatLists.of(elements);
+      assertThat(flat.get(n - 1), is(array));
+      assertThat(flat, is(elements));
+    }
+  }
+
+  /** Tests {@link FlatLists#comparableCopyOf}. It accepts elements that are
+   * not {@link Comparable}, copies them, and returns a comparable list. */
+  @Test void testFlatListComparableCopyOf() {
+    final List<Integer> array = Arrays.asList(10, 20);
+    for (int n = 1; n <= 8; n++) {
+      final Object[] elements = Collections.nCopies(n, (Object) array).toArray();
+      final List<Object> flat = FlatLists.comparableCopyOf(elements);
+      assertThat(flat, is(Arrays.asList(elements)));
+      assertThat(flat, instanceOf(FlatLists.ComparableList.class));
+      // The list is a copy; a change to the array does not change the list
+      elements[0] = null;
+      assertThat(flat.get(0), is(array));
+    }
+
+    final FlatLists.ComparableList<Integer> a =
+        (FlatLists.ComparableList<Integer>)
+            FlatLists.comparableCopyOf(1, 2, 3, 4, 5, 6, 7);
+    final List<Integer> b = FlatLists.comparableCopyOf(1, 2, 3, 4, 5, 6, 8);
+    assertThat(a.compareTo(b) < 0, is(true));
+  }
+
   private <E> List<E> l1(E e) {
     return Collections.singletonList(e);
   }
@@ -2518,7 +2553,7 @@ class UtilTest {
     assertThat(local1.get(), is("foo"));
     local1.set(null); // null values are allowed
 
-    final TryThreadLocal<@Nullable String> local2 =
+    final TryThreadLocal<String> local2 =
         TryThreadLocal.of(null);
     assertThat(local2.get(), nullValue());
     TryThreadLocal.Memo memo2 = local2.push("a");
@@ -2539,7 +2574,7 @@ class UtilTest {
     }
     assertThat(local2.get(), is("x"));
 
-    final Supplier<@NonNull String> stringSupplier =
+    final Supplier<String> stringSupplier =
         new Supplier<String>() {
       final Random random = new Random();
 
@@ -2564,7 +2599,7 @@ class UtilTest {
     }
 
     @SuppressWarnings("DataFlowIssue")
-    final Supplier<@NonNull String> nullSupplier = () -> null;
+    final Supplier<String> nullSupplier = () -> null;
     final TryThreadLocal<String> local4 =
         TryThreadLocal.withInitial(nullSupplier);
     local4.set("abc");

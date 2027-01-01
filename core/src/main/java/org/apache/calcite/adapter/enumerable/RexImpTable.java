@@ -87,11 +87,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joou.UByte;
 import org.joou.UInteger;
 import org.joou.ULong;
 import org.joou.UShort;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -99,6 +99,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -130,9 +131,9 @@ import static org.apache.calcite.linq4j.tree.ExpressionType.NotEqual;
 import static org.apache.calcite.linq4j.tree.ExpressionType.Subtract;
 import static org.apache.calcite.linq4j.tree.ExpressionType.SubtractChecked;
 import static org.apache.calcite.linq4j.tree.ExpressionType.UnaryPlus;
-import static org.apache.calcite.sql.fun.SqlInternalOperators.CYCLE_PATH_APPEND;
 import static org.apache.calcite.sql.fun.SqlInternalOperators.CYCLE_PATH_CONTAINS;
 import static org.apache.calcite.sql.fun.SqlInternalOperators.LITERAL_AGG;
+import static org.apache.calcite.sql.fun.SqlInternalOperators.RECURSIVE_PATH_APPEND;
 import static org.apache.calcite.sql.fun.SqlInternalOperators.THROW_UNLESS;
 import static org.apache.calcite.sql.fun.SqlLibraryOperators.ACOSD;
 import static org.apache.calcite.sql.fun.SqlLibraryOperators.ACOSH;
@@ -1110,7 +1111,7 @@ public class RexImpTable implements RexImplementorTable {
       defineMethod(STRUCT_ACCESS, BuiltInMethod.STRUCT_ACCESS.method, NullPolicy.SEMI_STRICT);
       defineMethod(MEMBER_OF, BuiltInMethod.MEMBER_OF.method, NullPolicy.NONE);
       defineMethod(ARRAY_APPEND, BuiltInMethod.ARRAY_APPEND.method, NullPolicy.ARG0);
-      defineMethod(CYCLE_PATH_APPEND, BuiltInMethod.ARRAY_APPEND.method, NullPolicy.ARG0);
+      defineMethod(RECURSIVE_PATH_APPEND, BuiltInMethod.ARRAY_APPEND.method, NullPolicy.ARG0);
       defineMethod(CYCLE_PATH_CONTAINS, BuiltInMethod.CYCLE_PATH_CONTAINS.method, NullPolicy.NONE);
       defineMethod(ARRAY_COMPACT, BuiltInMethod.ARRAY_COMPACT.method, NullPolicy.STRICT);
       defineMethod(ARRAY_CONTAINS, BuiltInMethod.ARRAY_CONTAINS.method, NullPolicy.SEMI_STRICT);
@@ -2253,6 +2254,26 @@ public class RexImpTable implements RexImplementorTable {
 
   /** Implementor for the {@code GROUPING} aggregate function. */
   static class GroupingImplementor implements AggImplementor {
+    /** Checks that the value of a call to {@code GROUPING} or
+     * {@code GROUPING_ID} fits in the type of the call.
+     *
+     * <p>The value has one bit for each argument. Compute it with unbounded
+     * integers, because a shift of a {@code long} wraps around.
+     *
+     * @param name Name of the function, for the error message
+     * @param argCount Number of arguments of the call
+     * @param type Type of the call
+     * @throws IllegalArgumentException if the value does not fit */
+    static void checkFits(String name, int argCount, RelDataType type) {
+      final BigInteger allBits =
+          BigInteger.ONE.shiftLeft(argCount).subtract(BigInteger.ONE);
+      final BigInteger max = SqlTypeUtil.integerBound(type, true);
+      if (max == null || allBits.compareTo(max) > 0) {
+        throw new IllegalArgumentException(name + " with " + argCount
+            + " arguments does not fit in " + type);
+      }
+    }
+
     @Override public List<Type> getStateType(AggContext info) {
       return ImmutableList.of();
     }
@@ -2273,6 +2294,10 @@ public class RexImpTable implements RexImplementorTable {
       default:
         throw new AssertionError();
       }
+      // The validator rejects a call with too many keys, but a plan built by
+      // RelBuilder is not validated.
+      checkFits(info.aggregation().getName(), keys.size(),
+          result.call().getType());
       Expression e = null;
       if (info.groupSets().size() > 1) {
         final List<Integer> keyOrdinals = info.keyOrdinals();
@@ -2410,7 +2435,7 @@ public class RexImpTable implements RexImplementorTable {
           int curentPosition; // position in for-win-agg-loop
           int startIndex;     // index of start of window
           Comparable @Nullable [] rows;  // accessed via WinAggAddContext.compareRows
-          @SuppressWarnings("nullness")
+          @SuppressWarnings("NullAway")
           void sample() {
             if (curentPosition > startIndex) {
               if (rows[curentPosition - 1].compareTo(rows[curentPosition])

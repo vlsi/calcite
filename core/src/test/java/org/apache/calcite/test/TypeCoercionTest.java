@@ -29,11 +29,12 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.validate.SqlValidator;
 import org.apache.calcite.sql.validate.implicit.AbstractTypeCoercion;
 import org.apache.calcite.sql.validate.implicit.TypeCoercion;
+import org.apache.calcite.sql.validate.implicit.TypeCoercionImpl;
 import org.apache.calcite.util.Pair;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -270,6 +271,107 @@ class TypeCoercionTest {
             + " DOUBLE NOT NULL T1_DOUBLE) NOT NULL");
   }
 
+  /** Type widening must preserve the nullability of nested set operations. */
+  @Test void testSetOperationCoercionNullability() {
+    final String notNullInt = "select x from (values (1)) as t(x)";
+    final String nullableInt =
+        "select x from (values (1), (cast(null as integer))) as t(x)";
+    final String nullableBigint =
+        "select x from (values (cast(1 as bigint)), (cast(null as bigint))) as t(x)";
+
+    // union
+    sql(notNullInt + " union " + nullableBigint)
+        .columnType("BIGINT");
+    sql(notNullInt + " union " + nullableInt + " union " + nullableBigint)
+        .columnType("BIGINT");
+    sql(nullableInt + " union " + nullableInt + " union " + nullableBigint)
+        .columnType("BIGINT");
+    sql(notNullInt + " union all " + nullableBigint)
+        .columnType("BIGINT");
+    sql(notNullInt + " union all " + nullableInt + " union all " + nullableBigint)
+        .columnType("BIGINT");
+    sql(nullableInt + " union all " + nullableInt + " union all " + nullableBigint)
+        .columnType("BIGINT");
+
+    // intersect
+    sql(notNullInt + " intersect " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(notNullInt + " intersect " + nullableInt + " intersect " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(nullableInt + " intersect " + nullableInt + " intersect " + nullableBigint)
+        .columnType("BIGINT");
+    sql(notNullInt + " intersect all " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(notNullInt + " intersect all " + nullableInt + " intersect all " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(nullableInt + " intersect all " + nullableInt + " intersect all " + nullableBigint)
+        .columnType("BIGINT");
+
+    // except
+    sql(notNullInt + " except " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(notNullInt + " except " + nullableInt + " except " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(nullableInt + " except " + nullableInt + " except " + nullableBigint)
+        .columnType("BIGINT");
+    sql(notNullInt + " except all " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(notNullInt + " except all " + nullableInt + " except all " + nullableBigint)
+        .columnType("BIGINT NOT NULL");
+    sql(nullableInt + " except all " + nullableInt + " except all " + nullableBigint)
+        .columnType("BIGINT");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8086">[CALCITE-8086]
+   * INTERSECT or EXCEPT of a ROW column fails with "failed to preserve
+   * datatypes" if an input has a nullable ROW or a ROW with nullable fields</a>.
+   *
+   * <p>Type widening must preserve the nullability of the fields of a ROW. */
+  @Test void testSetOperationCoercionRowNullability() {
+    final String notNull = "select row(1, 2) as r from (values (1)) as t(x)";
+    final String nullLiteral = "select null as r from (values (1)) as t(x)";
+    final String nullableField =
+        "select row(1, cast(null as bigint)) as r from (values (1)) as t(x)";
+    final String nullableRow =
+        "select case when x = 1 then row(1, 2) end as r from (values (1)) as t(x)";
+    final String notNullType =
+        "RecordType(INTEGER NOT NULL EXPR$0, INTEGER NOT NULL EXPR$1) NOT NULL";
+
+    for (String all : new String[] {"", " all"}) {
+      final String union = " union" + all + " ";
+      final String intersect = " intersect" + all + " ";
+      final String except = " except" + all + " ";
+
+      // The result contains the rows of both inputs, so it is NOT NULL only
+      // if both inputs are.
+      sql(notNull + union + nullLiteral)
+          .columnType("RecordType(INTEGER EXPR$0, INTEGER EXPR$1)");
+      sql(notNull + union + nullableField)
+          .columnType("RecordType(INTEGER NOT NULL EXPR$0, BIGINT EXPR$1) NOT NULL");
+
+      // Each row of the result is in both inputs, so it is NOT NULL if either
+      // input is.
+      sql(notNull + intersect + nullLiteral).columnType(notNullType);
+      sql(nullLiteral + intersect + notNull).columnType(notNullType);
+      sql(notNull + intersect + nullableRow).columnType(notNullType);
+      sql(nullableRow + intersect + nullLiteral)
+          .columnType("RecordType(INTEGER EXPR$0, INTEGER EXPR$1)");
+      sql(nullableField + intersect + nullLiteral)
+          .columnType("RecordType(INTEGER NOT NULL EXPR$0, BIGINT EXPR$1) NOT NULL");
+
+      // Each row of the result is in the first input.
+      sql(notNull + except + nullLiteral).columnType(notNullType);
+      sql(notNull + except + nullableRow).columnType(notNullType);
+      sql(notNull + except + nullableField)
+          .columnType("RecordType(INTEGER NOT NULL EXPR$0, BIGINT NOT NULL EXPR$1) NOT NULL");
+      sql(nullableField + except + notNull)
+          .columnType("RecordType(INTEGER NOT NULL EXPR$0, BIGINT EXPR$1) NOT NULL");
+      sql(nullableRow + except + notNull)
+          .columnType("RecordType(INTEGER EXPR$0, INTEGER EXPR$1)");
+    }
+  }
+
   /** Test arithmetic expressions with string type arguments. */
   @Test void testArithmeticExpressionsWithStrings() {
     SqlValidatorFixture f = validatorFixture();
@@ -390,6 +492,7 @@ class TypeCoercionTest {
         f.typeFactory.createSqlType(SqlTypeName.DECIMAL, 14, 4);
     f.comparisonCommonType(decimal54, decimal71, decimal104);
     f.comparisonCommonType(decimal54, f.doubleType, f.doubleType);
+    f.comparisonCommonType(decimal54, f.realType, f.realType);
     f.comparisonCommonType(decimal54, f.intType, decimal144);
     // CHAR/VARCHAR
     f.comparisonCommonType(f.charType, f.varcharType, f.varcharType);
@@ -512,6 +615,76 @@ class TypeCoercionTest {
     f.comparisonCommonType(f.arrayType(f.intType),
         f.arrayType(f.charType), f.arrayType(f.intType));
     f.comparisonCommonType(f.multisetType(f.intType), f.arrayType(f.intType), null);
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7827">[CALCITE-7827]
+   * Document precision loss in DECIMAL/REAL comparisons and how to widen them to DOUBLE</a>.
+   *
+   * <p>A custom {@link TypeCoercion} that overrides
+   * {@link TypeCoercion#commonTypeForBinaryComparison} can widen to DOUBLE,
+   * including for the element types of ARRAY and MAP and the fields of ROW. */
+  @Test void testComparisonCoercionDecimalWithApproximateNumericOverride() {
+    final Fixture f = fixture();
+    final RelDataType decimal54 = f.decimalType(5, 4);
+    final RelDataType nullableDecimal54 =
+        f.typeFactory.createTypeWithNullability(decimal54, true);
+
+    final RelDataType decimal144 =
+        f.typeFactory.createSqlType(SqlTypeName.DECIMAL, 14, 4);
+
+    final SqlValidator validator = SqlTestFactory.INSTANCE.createValidator();
+    final Fixture w =
+        new Fixture(f.typeFactory,
+            new WideningTypeCoercion(f.typeFactory, validator));
+    w.comparisonCommonType(decimal54, f.realType, f.doubleType);
+    w.comparisonCommonType(nullableDecimal54, f.realType, f.nullableDoubleType);
+    w.comparisonCommonType(decimal54, f.nullableRealType, f.nullableDoubleType);
+    // DECIMAL operand but exact common type: unchanged.
+    w.comparisonCommonType(decimal54, f.intType, decimal144);
+    // No DECIMAL operand: unchanged.
+    w.comparisonCommonType(f.intType, f.realType, f.realType);
+    // Nested types.
+    w.comparisonCommonType(f.arrayType(decimal54), f.arrayType(f.realType),
+        f.arrayType(f.doubleType));
+    w.comparisonCommonType(f.mapType(f.intType, decimal54),
+        f.mapType(f.intType, f.realType), f.mapType(f.intType, f.doubleType));
+    w.comparisonCommonType(f.mapType(decimal54, f.intType),
+        f.mapType(f.realType, f.intType), f.mapType(f.doubleType, f.intType));
+    w.comparisonCommonType(f.recordType("a", decimal54),
+        f.recordType("a", f.realType), f.recordType("a", f.doubleType));
+  }
+
+  /**
+   * Type coercion that widens a comparison between {@code DECIMAL} and an
+   * approximate numeric type to {@code DOUBLE}, rather than narrowing to the
+   * approximate type. Install via
+   * {@link org.apache.calcite.sql.validate.SqlValidator.Config#withTypeCoercionFactory}.
+   *
+   * <p>This addresses the common case but does not eliminate precision loss
+   * entirely: {@code DOUBLE} has 53 bits of mantissa (about 15 decimal digits), so
+   * {@code DECIMAL} values with more than 15 significant digits can still
+   * collide after widening. It also does not address integer types:
+   * {@code INTEGER} (31 bits) and {@code BIGINT} (63 bits) compared with
+   * {@code REAL} (24 bits) lose precision the same way, and {@code BIGINT}
+   * compared with {@code DOUBLE} (53 bits) does too. */
+  static class WideningTypeCoercion extends TypeCoercionImpl {
+    WideningTypeCoercion(RelDataTypeFactory typeFactory, SqlValidator validator) {
+      super(typeFactory, validator);
+    }
+
+    @Override public @Nullable RelDataType commonTypeForBinaryComparison(
+        @Nullable RelDataType type1, @Nullable RelDataType type2) {
+      final RelDataType type = super.commonTypeForBinaryComparison(type1, type2);
+      if (type != null
+          && SqlTypeUtil.isApproximateNumeric(type)
+          && (SqlTypeUtil.isDecimal(type1) || SqlTypeUtil.isDecimal(type2))) {
+        return factory.createTypeWithNullability(
+            factory.createSqlType(SqlTypeName.DOUBLE), type.isNullable());
+      }
+      return type;
+    }
   }
 
   /**

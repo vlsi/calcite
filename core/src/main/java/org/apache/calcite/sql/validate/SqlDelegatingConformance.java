@@ -146,6 +146,10 @@ public class SqlDelegatingConformance implements SqlConformance {
     return delegate.allowGeometry();
   }
 
+  @Override public boolean allowGeography() {
+    return delegate.allowGeography();
+  }
+
   @Override public boolean shouldConvertRaggedUnionTypesToVarying() {
     return delegate.shouldConvertRaggedUnionTypesToVarying();
   }
@@ -196,5 +200,9 @@ public class SqlDelegatingConformance implements SqlConformance {
 
   @Override public boolean isGroupingSetsStarAllowed() {
     return delegate.isGroupingSetsStarAllowed();
+  }
+
+  @Override public boolean isPipeSyntaxAllowed() {
+    return delegate.isPipeSyntaxAllowed();
   }
 }

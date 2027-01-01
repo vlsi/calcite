@@ -53,7 +53,7 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,6 +61,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.Collections;
@@ -106,7 +107,6 @@ public class ModelHandler {
    * by reflection from the model against {@code classNameFilter}. Use
    * this to apply a stricter (or more permissive) filter than the
    * standard one. */
-  @SuppressWarnings("method.invocation.invalid")
   public ModelHandler(SchemaPlus rootSchema, String uri,
       ClassNameFilter classNameFilter) throws IOException {
     super();
@@ -411,10 +411,20 @@ public class ModelHandler {
 
   public void visit(JsonJdbcSchema jsonSchema) {
     final SchemaPlus parentSchema = currentMutableSchema("jdbc schema");
-    classNameFilter.check(jsonSchema.jdbcDriver);
+    String driverClassName = jsonSchema.jdbcDriver;
+    if (driverClassName == null || driverClassName.trim().isEmpty()) {
+      // No driver class in the model; check the one DriverManager picks for the URL
+      try {
+        driverClassName = DriverManager.getDriver(jsonSchema.jdbcUrl).getClass().getName();
+      } catch (SQLException e) {
+        throw new RuntimeException(e);
+      }
+    }
+    classNameFilter.check(driverClassName);
+
     final DataSource dataSource =
         JdbcSchema.dataSource(jsonSchema.jdbcUrl,
-            jsonSchema.jdbcDriver,
+            driverClassName,
             jsonSchema.jdbcUser,
             jsonSchema.jdbcPassword);
     final JdbcSchema schema;

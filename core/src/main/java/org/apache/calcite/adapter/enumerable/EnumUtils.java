@@ -23,7 +23,6 @@ import org.apache.calcite.linq4j.AbstractEnumerable;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Enumerator;
 import org.apache.calcite.linq4j.JoinType;
-import org.apache.calcite.linq4j.Nullness;
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.linq4j.function.Function1;
 import org.apache.calcite.linq4j.function.Function2;
@@ -48,6 +47,8 @@ import org.apache.calcite.linq4j.tree.Types;
 import org.apache.calcite.linq4j.tree.UnaryExpression;
 import org.apache.calcite.linq4j.tree.UnsignedType;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinInfo;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
@@ -58,6 +59,7 @@ import org.apache.calcite.runtime.PairList;
 import org.apache.calcite.runtime.SqlFunctions;
 import org.apache.calcite.runtime.Utilities;
 import org.apache.calcite.sql.SqlCollation;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.BuiltInMethod;
 import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.Util;
@@ -65,7 +67,7 @@ import org.apache.calcite.util.Util;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -100,6 +102,18 @@ import static java.util.Objects.requireNonNull;
  * style.
  */
 public class EnumUtils {
+  /** Checks join keys before generating Java equality, hashing, or ordering. */
+  static void checkGeographyJoinKeys(Join join) {
+    final JoinInfo info = join.analyzeCondition();
+    if (info.leftKeys.stream().anyMatch(i ->
+        SqlTypeUtil.containsGeography(join.getLeft().getRowType().getFieldList().get(i).getType()))
+        || info.rightKeys.stream().anyMatch(i ->
+            SqlTypeUtil.containsGeography(
+                join.getRight().getRowType().getFieldList().get(i).getType()))) {
+      throw new UnsupportedOperationException("Local GEOGRAPHY join keys are not supported");
+    }
+  }
+
 
   private EnumUtils() {}
 
@@ -293,9 +307,8 @@ public class EnumUtils {
       final int fieldCount = inputPhysType.getRowType().getFieldCount();
       // Delegate copying the row values to JavaRowFormat
       final List<Statement> copyStatements =
-          Nullness.castNonNull(
-              inputPhysType.getFormat().copy(parameter, Nullness.castNonNull(compactOutputVar),
-                  outputField, fieldCount));
+          inputPhysType.getFormat().copy(parameter, compactOutputVar,
+              outputField, fieldCount);
       if (joinType.generatesNullsOn(ord.i)) {
         // [CALCITE-6593] NPE when outer joining tables with many fields and unmatching rows
         compactCode.add(
@@ -309,7 +322,7 @@ public class EnumUtils {
       outputField += fieldCount;
     }
 
-    compactCode.add(Nullness.castNonNull(compactOutputVar));
+    compactCode.add(compactOutputVar);
     return Expressions.lambda(
         Function2.class,
         compactCode.toBlock(),
@@ -1014,9 +1027,11 @@ public class EnumUtils {
       boolean nullable) {
     final BlockBuilder builder = new BlockBuilder();
     final ParameterExpression left_ =
-        Expressions.parameter(leftPhysType.getJavaRowType(), "left");
+        Expressions.parameter(Modifier.FINAL,
+            leftPhysType.getJavaRowType(), "left");
     final ParameterExpression right_ =
-        Expressions.parameter(rightPhysType.getJavaRowType(), "right");
+        Expressions.parameter(Modifier.FINAL,
+            rightPhysType.getJavaRowType(), "right");
     final RexProgramBuilder program =
         new RexProgramBuilder(
             implementor.getTypeFactory().builder()
@@ -1416,7 +1431,7 @@ public class EnumUtils {
   /**
    * Apply tumbling per row from the enumerable input.
    */
-  public static <TSource, TResult> Enumerable<TResult> tumbling(
+  public static <TSource, TResult extends @Nullable Object> Enumerable<TResult> tumbling(
       Enumerable<TSource> inputEnumerable,
       Function1<TSource, TResult> outSelector) {
     return new AbstractEnumerable<TResult>() {

@@ -32,6 +32,7 @@ import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.fun.SqlCastFunction;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParserUtil;
@@ -50,7 +51,7 @@ import org.apache.calcite.util.Util;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.nio.charset.Charset;
 import java.util.ArrayList;
@@ -236,7 +237,7 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
       RelDataType toType) {
     RelDataType syncedType = toType;
     if (fromType != null) {
-      syncedType = factory.createTypeWithNullability(syncedType, fromType.isNullable());
+      syncedType = syncNullability(fromType, syncedType);
       if (SqlTypeUtil.inCharOrBinaryFamilies(fromType)
           && SqlTypeUtil.inCharOrBinaryFamilies(toType)) {
         Charset charset = fromType.getCharset();
@@ -249,6 +250,18 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
       }
     }
     return syncedType;
+  }
+
+  /** Returns the type of a cast from {@code fromType} to {@code toType}.
+   *
+   * <p>The cast preserves the nullability of its operand. If the type is a ROW,
+   * this includes the nullability of the fields, at every nesting level. For
+   * example, a cast from {@code ROW(INTEGER NOT NULL)} to {@code ROW(BIGINT)}
+   * has the type {@code ROW(BIGINT NOT NULL)}. The type must be the same as the
+   * type that {@code SqlToRelConverter} computes for the cast. */
+  private RelDataType syncNullability(RelDataType fromType,
+      RelDataType toType) {
+    return SqlCastFunction.deriveType(factory, fromType, toType, false);
   }
 
   /** Returns whether a SqlNode should be cast to a target type.
@@ -309,6 +322,9 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
     if (SqlTypeUtil.equalSansNullability(factory, fromType, toType)) {
       return false;
     }
+    if (SqlTypeUtil.containsGeography(toType) || SqlTypeUtil.containsGeography(fromType)) {
+      return SqlTypeUtil.canCastFrom(toType, fromType, mappingRule);
+    }
     // Should keep sync with rules in SqlTypeCoercionRule.
     assert SqlTypeUtil.canCastFrom(toType, fromType, mappingRule);
     return true;
@@ -358,7 +374,10 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
       final RelDataTypeField field = rowType.getFieldList().get(i);
       final String name = field.getName();
       final RelDataType type = field.getType();
-      final RelDataType targetType = i == columnIndex ? desiredType : type;
+      // Implicit casts preserve the source column's nullability.
+      final RelDataType targetType = i == columnIndex
+          ? syncNullability(type, desiredType)
+          : type;
       fieldList.add(name, targetType);
     }
     updateInferredType(query, factory.createStructType(fieldList));
@@ -495,8 +514,25 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
 
   /**
    * Determines common type for a comparison operator.
-   * For date and timestamp operands, use timestamp as common type,
-   * i.e. Timestamp(2017-01-01 00:00 ...) &gt; Date(2018) evaluates to be false.
+   *
+   * <p>For date and timestamp operands, uses timestamp as common type,
+   * i.e. {@code Timestamp(2017-01-01 00:00 ...) > Date(2018)} evaluates to false.
+   *
+   * <p>Comparing an approximate numeric ({@code REAL}, {@code FLOAT},
+   * {@code DOUBLE}) with an exact numeric ({@code DECIMAL} or integer type)
+   * narrows to the approximate type. For example, {@code DECIMAL(18, 3)}
+   * compared with {@code REAL} is coerced to {@code REAL}, which has only 24
+   * bits of mantissa (about 7 decimal digits); distinct values such as
+   * 59999943.000 and 59999945.000 compare as equal after narrowing.
+   * {@code DOUBLE} has 53 bits of mantissa (about 15 decimal digits), so
+   * high-precision {@code DECIMAL} values can still collide after narrowing to
+   * {@code DOUBLE}. Similarly, {@code INTEGER} (31 bits) and {@code BIGINT}
+   * (63 bits) compared with {@code REAL} lose precision, and {@code BIGINT}
+   * compared with {@code DOUBLE} does too.
+   *
+   * <p>For {@code ARRAY} types this method recurses into the element type,
+   * for {@code MAP} into both key and value types, and for {@code ROW} into
+   * each field type.
    */
   @Override public @Nullable RelDataType commonTypeForBinaryComparison(
       @Nullable RelDataType type1, @Nullable RelDataType type2) {
@@ -972,6 +1008,7 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
     if (validator.config().conformance().allowLenientCoercion()
         && SqlTypeUtil.isString(fromType)
         && SqlTypeUtil.isArray(targetType)
+        && !SqlTypeUtil.containsGeography(targetType)
         && operand instanceof SqlCharStringLiteral) {
       try {
         SqlNode arrayValue =

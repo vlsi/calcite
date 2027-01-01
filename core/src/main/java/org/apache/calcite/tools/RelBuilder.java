@@ -72,6 +72,7 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelDataTypeFieldImpl;
+import org.apache.calcite.rel.type.RelRecordType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCallBinding;
@@ -137,8 +138,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Multiset;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.util.AbstractList;
@@ -244,8 +245,9 @@ public class RelBuilder {
    */
   private static RelOptTable.ViewExpander getViewExpander(RelOptCluster cluster,
       Context context) {
-    return context.maybeUnwrap(RelOptTable.ViewExpander.class)
-        .orElseGet(() -> ViewExpanders.simpleContext(cluster));
+    return requireNonNull(
+        context.maybeUnwrap(RelOptTable.ViewExpander.class)
+            .orElseGet(() -> ViewExpanders.simpleContext(cluster)));
   }
 
   /** Derives the Config to be used for this RelBuilder.
@@ -742,8 +744,29 @@ public class RelBuilder {
   /** Returns references to fields identified by name. */
   public ImmutableList<RexNode> fields(Iterable<String> fieldNames) {
     final ImmutableList.Builder<RexNode> builder = ImmutableList.builder();
+    RelDataType rowType = null;
+    int count = 0;
     for (String fieldName : fieldNames) {
-      builder.add(field(fieldName));
+      // From the third name, if the input has its row type's field names,
+      // look names up in the row type, which has a map from name to field if
+      // it is wide. The check reads every field, so skip it for 1 or 2 names.
+      if (++count == 3) {
+        final Frame frame = peek_(1, 0);
+        if (frame.rel.getRowType() instanceof RelRecordType
+            && Pair.left(frame.fields())
+                .equals(frame.rel.getRowType().getFieldNames())) {
+          rowType = frame.rel.getRowType();
+        }
+      }
+      final RelDataTypeField field =
+          rowType == null ? null : rowType.getField(fieldName, true, false);
+      // For an unknown name, getField may return index -1 or the dynamic star
+      builder.add(
+          field != null
+              && field.getIndex() >= 0
+              && field.getName().equals(fieldName)
+              ? field(1, 0, field.getIndex())
+              : field(fieldName));
     }
     return builder.build();
   }
@@ -1966,6 +1989,7 @@ public class RelBuilder {
       for (RexNode predicate : predicates) {
         RexNode simple = simplifier.removeNullabilityCast(predicate);
         simple = RexSimplify.simplifyComparisonWithNull(simple, getRexBuilder());
+        simple = flattenDeep(getRexBuilder(), simple);
         simplified.add(simple);
       }
       conjunctionPredicates =
@@ -1985,6 +2009,18 @@ public class RelBuilder {
             conjunctionPredicates, ImmutableSet.copyOf(variablesSet));
     stack.push(new Frame(filter, frame.fields));
     return this;
+  }
+
+  /** Flattens nested AND/OR calls at any depth. */
+  private static RexNode flattenDeep(RexBuilder rexBuilder, RexNode node) {
+    if (RexUtil.isFlat(node)) {
+      return node;
+    }
+    return node.accept(new RexShuttle() {
+      @Override public RexNode visitCall(RexCall call) {
+        return RexUtil.flatten(rexBuilder, super.visitCall(call));
+      }
+    });
   }
 
   /** Creates a {@link Project} of the given
@@ -2431,16 +2467,60 @@ public class RelBuilder {
   public RelBuilder uncollect(List<String> itemAliases, boolean withOrdinality,
       boolean expandStructFields, boolean isOuter) {
     Frame frame = stack.pop();
+    final RelNode input = frame.rel;
     stack.push(
         new Frame(
           new Uncollect(
               cluster,
               cluster.traitSetOf(Convention.NONE),
-              frame.rel,
+              input,
               withOrdinality,
               requireNonNull(itemAliases, "itemAliases"),
+              ImmutableBitSet.of(),
+              ImmutableBitSet.range(input.getRowType().getFieldCount()),
               expandStructFields,
               isOuter)));
+    return this;
+  }
+
+  /**
+   * Creates an {@link Uncollect} that unnests the collection-typed fields at
+   * the given 0-based indices of the top-of-stack relation, with explicit
+   * control over which other fields pass through to the output.
+   *
+   * <p>Output columns: all passthrough fields first (in ascending input index
+   * order), then all collection-element columns (in ascending input index
+   * order); all other input fields are dropped.
+   *
+   * @param passthroughFieldIndices 0-based indices of the input fields
+   *                                to include in the output unchanged
+   * @param collectionFieldIndices  0-based indices of the collection-typed
+   *                                fields to unnest
+   * @param withOrdinality          whether to append an ORDINALITY column
+   * @param expandStructFields      if true, a collection whose element type is a struct
+   *                                produces one output column per struct field; if false,
+   *                                a single column typed as the whole element
+   * @param isOuter                 if true, preserves input rows with null/empty
+   *                                collections (LEFT JOIN); if false, drops them (INNER)
+   */
+  public RelBuilder uncollect(
+      ImmutableBitSet passthroughFieldIndices,
+      ImmutableBitSet collectionFieldIndices,
+      boolean withOrdinality,
+      boolean expandStructFields,
+      boolean isOuter) {
+    Frame frame = stack.pop();
+    stack.push(
+        new Frame(
+            Uncollect.create(
+                cluster.traitSetOf(Convention.NONE),
+                frame.rel,
+                withOrdinality,
+                Collections.emptyList(),
+                passthroughFieldIndices,
+                collectionFieldIndices,
+                expandStructFields,
+                isOuter)));
     return this;
   }
 
@@ -2553,22 +2633,40 @@ public class RelBuilder {
         && aggCalls.isEmpty()
         && config.pruneInputOfAggregate()) {
       // Query is "SELECT /* no fields */ FROM t GROUP BY ()", which always
-      // returns one row with zero columns.
+      // returns one row with zero columns; with "GROUPING SETS ((), ...)",
+      // one row per grouping set.
+      final int rowCount =
+          groupKey.nodeLists == null ? 1 : groupKey.nodeLists.size();
+      final RelDataTypeFactory.Builder rowType = getTypeFactory().builder();
+      final List<RexLiteral> row;
       if (config.preventEmptyFieldList()) {
-        // Convert to "VALUES ROW(true)".
-        return values(new String[] {"dummy"}, true);
+        // Each row is "ROW(true)".
+        final RexLiteral trueLiteral = getRexBuilder().makeLiteral(true);
+        rowType.add("dummy", trueLiteral.getType());
+        row = ImmutableList.of(trueLiteral);
       } else {
-        // Convert to "VALUES ROW()".
-        return values(ImmutableList.of(ImmutableList.of()),
-            getTypeFactory().builder().build());
+        // Each row is "ROW()".
+        row = ImmutableList.of();
       }
+      stack.pop();
+      // Convert to "VALUES row, ..., row", with one copy of row per
+      // grouping set; a plain "GROUP BY ()" has one grouping set.
+      return values(Collections.nCopies(rowCount, row), rowType.build());
     }
     final Registrar registrar =
         new Registrar(fields(), peek().getRowType().getFieldNames());
     final ImmutableBitSet groupSet =
         ImmutableBitSet.of(registrar.registerExpressions(groupKey.nodes));
     if (alreadyUnique(aggCalls, groupKey, groupSet, registrar.extraNodes)) {
-      final List<RexNode> nodes = new ArrayList<>(fields(groupSet));
+      final List<String> inNames = peek().getRowType().getFieldNames();
+      final List<RexNode> nodes = new ArrayList<>();
+      groupSet.forEach(i -> {
+        final RexNode node = registrar.extraNodes.get(i);
+        final String name = registrar.names.get(i);
+        nodes.add(i < inNames.size() && inNames.get(i).equals(name)
+            ? node
+            : aliasMaybe(node, name));
+      });
       aggCalls.forEach(c -> {
         final AggregateCall call = c.aggregateCall();
         final SqlStaticAggFunction staticFun =
@@ -2767,17 +2865,15 @@ public class RelBuilder {
       GroupKeyImpl groupKey, ImmutableBitSet groupSet,
       List<RexNode> extraNodes) {
     final RelMetadataQuery mq = peek().getCluster().getMetadataQuery();
-    if (aggCallList.isEmpty() && groupSet.isEmpty()) {
-      // We can't remove "GROUP BY ()" if there's a chance the rel could be
-      // empty.
-      if (RelMdUtil.isRelDefinitelyEmpty(mq, peek())) {
-        return false;
-      }
-    }
-
     // If there are aggregate functions, we must be able to flatten them
     if (!aggCallList.stream()
         .allMatch(c -> canFlattenStatic(c.aggregateCall()))) {
+      return false;
+    }
+
+    // If emptiness is unknown, a Project could return no rows
+    // where GROUP BY () would return one.
+    if (groupSet.isEmpty() && !RelMdUtil.isRelDefinitelyNotEmpty(mq, peek())) {
       return false;
     }
 
@@ -3353,29 +3449,45 @@ public class RelBuilder {
     return join(joinType, condition, ImmutableSet.of());
   }
 
-  /** Creates a {@link Join} with correlating variables. */
+  /** Creates a {@link Join} with correlating variables.
+   *
+   * <p>If {@code variablesSet} contains exactly one variable and the right
+   * input uses it, this method may create a {@link Correlate} instead of a
+   * {@link Join}, and it throws if the left input uses the variable. A
+   * Correlate has no ON clause, so if the condition cannot be represented by a
+   * Correlate, for example because it references both inputs, use
+   * {@link #joinNoCorrelate(JoinRelType, RexNode, Set, List, boolean)}. */
   public RelBuilder join(JoinRelType joinType, RexNode condition,
       Set<CorrelationId> variablesSet) {
+    return join(joinType, condition, variablesSet, ImmutableList.of(), false, true);
+  }
+
+  /**
+   * Creates a join that defines {@code variablesSet} for sub-queries that
+   * remain in {@code condition}. Unlike {@link #join(JoinRelType, RexNode, Set)},
+   * this never creates a {@link Correlate}: a Correlate cannot represent a
+   * condition that references both inputs. The configured join factory creates
+   * the join.
+   *
+   * @param hints Hints to keep from the join being rebuilt
+   * @param semiJoinDone Whether the join was already rewritten to a semi-join
+   */
+  public RelBuilder joinNoCorrelate(JoinRelType joinType, RexNode condition,
+      Set<CorrelationId> variablesSet, List<RelHint> hints, boolean semiJoinDone) {
+    return join(joinType, condition, variablesSet, hints, semiJoinDone, false);
+  }
+
+  /** Creates a join, optionally turning one correlation variable into a Correlate. */
+  private RelBuilder join(JoinRelType joinType, RexNode condition,
+      Set<CorrelationId> variablesSet, List<RelHint> hints, boolean semiJoinDone,
+      boolean allowCorrelate) {
     Frame right = stack.pop();
     final Frame left = stack.pop();
     final RelNode join;
-    final boolean correlate = checkIfCorrelated(variablesSet, joinType, left.rel, right.rel);
+    final boolean correlate = allowCorrelate
+        && checkIfCorrelated(variablesSet, joinType, left.rel, right.rel);
     RexNode postCondition = literal(true);
-    if (config.simplify()) {
-      // Normalize expanded versions IS NOT DISTINCT FROM so that simplifier does not
-      // transform the expression to something unrecognizable
-      if (condition instanceof RexCall) {
-        condition =
-            RelOptUtil.collapseExpandedIsNotDistinctFromExpr((RexCall) condition,
-                getRexBuilder());
-      }
-
-      condition =
-          simplifier.simplifyUnknownAs(condition,
-              joinType == JoinRelType.LEFT_MARK
-                  ? RexUnknownAs.UNKNOWN
-                  : RexUnknownAs.FALSE);
-    }
+    condition = simplifyJoinCondition(joinType, condition);
     if (correlate) {
       final CorrelationId id = Iterables.getOnlyElement(variablesSet);
       // Correlate does not have an ON clause.
@@ -3410,7 +3522,7 @@ public class RelBuilder {
     } else {
       RelNode join0 =
           struct.joinFactory.createJoin(left.rel, right.rel,
-              ImmutableList.of(), condition, variablesSet, joinType, false);
+              hints, condition, variablesSet, joinType, semiJoinDone);
 
       if (join0 instanceof Join && config.pushJoinCondition()) {
         join = RelOptUtil.pushDownJoinConditions((Join) join0, this);
@@ -3425,6 +3537,26 @@ public class RelBuilder {
     stack.push(new Frame(join, fields));
     filter(postCondition);
     return this;
+  }
+
+  /** Simplifies a join condition when simplification is enabled. */
+  private RexNode simplifyJoinCondition(JoinRelType joinType, RexNode condition) {
+    if (config.simplify()) {
+      // Normalize expanded versions IS NOT DISTINCT FROM so that simplifier does not
+      // transform the expression to something unrecognizable
+      if (condition instanceof RexCall) {
+        condition =
+            RelOptUtil.collapseExpandedIsNotDistinctFromExpr((RexCall) condition,
+                getRexBuilder());
+      }
+
+      condition =
+          simplifier.simplifyUnknownAs(condition,
+              joinType == JoinRelType.LEFT_MARK
+                  ? RexUnknownAs.UNKNOWN
+                  : RexUnknownAs.FALSE);
+    }
+    return condition;
   }
 
   /** Creates a {@link Correlate}
@@ -3609,8 +3741,9 @@ public class RelBuilder {
     final ImmutableList<ImmutableList<RexLiteral>> tupleList =
         tupleList(fieldNames.length, values);
     assert tupleList.size() == rowCount;
+    // Explicit type arguments work around https://github.com/uber/NullAway/issues/2179
     final List<String> fieldNameList =
-        Util.transformIndexed(Arrays.asList(fieldNames), (name, i) ->
+        Util.<@Nullable String, String>transformIndexed(Arrays.asList(fieldNames), (name, i) ->
             name != null ? name : SqlUtil.deriveAliasFromOrdinal(i));
     return values(tupleList, fieldNameList);
   }
@@ -3835,11 +3968,11 @@ public class RelBuilder {
    */
   public RelBuilder sortLimit(Number offset, Number fetch,
       Iterable<? extends RexNode> nodes) {
-    final @Nullable RexNode offsetNode =
+    final RexNode offsetNode =
         new BigDecimal(offset.toString()).compareTo(BigDecimal.ZERO) <= 0
             ? null
             : literal(offset);
-    final @Nullable RexNode fetchNode =
+    final RexNode fetchNode =
         new BigDecimal(fetch.toString()).compareTo(BigDecimal.ZERO) < 0
             ? null
             : literal(fetch);
@@ -4218,6 +4351,10 @@ public class RelBuilder {
       aggCalls.forEach(aggCall -> {
         final String alias2 = alias + "_" + ((AggCallPlus) aggCall).alias();
         final List<RexNode> filters = new ArrayList<>();
+        final RexNode filter = ((AggCallPlus) aggCall).filterCondition();
+        if (filter != null) {
+          filters.add(filter);
+        }
         Pair.forEach(axisList, expressionList, (axis, expression) ->
             filters.add(equals(axis, expression)));
         multipliedAggCalls.add(aggCall.filter(and(filters)).as(alias2));
@@ -4495,6 +4632,9 @@ public class RelBuilder {
     /** Returns the alias. */
     @Nullable String alias();
 
+    /** Returns the FILTER condition, or null. */
+    @Nullable RexNode filterCondition();
+
     /** Returns an {@link AggregateCall} that is approximately equivalent
      * to this {@code AggCall} and is good for certain things, such as deriving
      * field names. */
@@ -4676,6 +4816,10 @@ public class RelBuilder {
       return alias;
     }
 
+    @Override public @Nullable RexNode filterCondition() {
+      return filter;
+    }
+
     @Override public AggregateCall aggregateCall() {
       // Use dummy values for collation and type. This method only promises to
       // return a call that is "approximately equivalent ... and is good for
@@ -4707,17 +4851,20 @@ public class RelBuilder {
       if (this.filter != null && !this.aggFunction.allowsFilter()) {
         throw new IllegalArgumentException("FILTER not allowed");
       }
-      final @Nullable ImmutableBitSet distinctKeys =
+      final ImmutableBitSet distinctKeys =
           this.distinctKeys == null
               ? null
               : ImmutableBitSet.of(
                   registrar.registerExpressions(this.distinctKeys));
+      // collation() gives the direction; the field is the one that register()
+      // projected for the sort key
       final RelCollation collation =
           RelCollations.of(this.orderKeys
               .stream()
               .map(orderKey ->
                   collation(orderKey, RelFieldCollation.Direction.ASCENDING,
-                      null, Collections.emptyList()))
+                      null, new ArrayList<>())
+                      .withFieldIndex(registrar.registerExpression(orderKey)))
               .collect(Collectors.toList()));
       if (aggFunction instanceof SqlCountAggFunction && !distinct) {
         args = args.stream()
@@ -4752,6 +4899,17 @@ public class RelBuilder {
     }
 
     @Override public OverCall over() {
+      checkArgument(filter == null,
+          "FILTER is not supported in a windowed aggregate call: %s", this);
+      checkArgument(distinctKeys == null,
+          "WITHIN DISTINCT is not supported in a windowed aggregate call: %s",
+          this);
+      checkArgument(orderKeys.isEmpty(),
+          "WITHIN GROUP is not supported in a windowed aggregate call: %s",
+          this);
+      checkArgument(preOperands.isEmpty(),
+          "pre-operands are not supported in a windowed aggregate call: %s",
+          this);
       return new OverCallImpl(pos, aggFunction, distinct, operands, ignoreNulls,
           alias);
     }
@@ -4770,7 +4928,7 @@ public class RelBuilder {
     }
 
     @Override public AggCall unique(@Nullable Iterable<RexNode> distinctKeys) {
-      final @Nullable ImmutableList<RexNode> distinctKeyList =
+      final ImmutableList<RexNode> distinctKeyList =
           distinctKeys == null ? null : ImmutableList.copyOf(distinctKeys);
       return Objects.equals(distinctKeyList, this.distinctKeys)
           ? this
@@ -4845,6 +5003,10 @@ public class RelBuilder {
 
     @Override public @Nullable String alias() {
       return aggregateCall.name;
+    }
+
+    @Override public @Nullable RexNode filterCondition() {
+      throw new UnsupportedOperationException();
     }
 
     @Override public AggregateCall aggregateCall() {
@@ -5148,7 +5310,7 @@ public class RelBuilder {
           new RexCallBinding(getTypeFactory(), op, operands,
               ImmutableList.of()) {
             @Override public boolean hasEmptyGroup() {
-              return !SqlWindow.isAlwaysNonEmpty(lowerBound, upperBound);
+              return !SqlWindow.isAlwaysNonEmpty(lowerBound, upperBound, exclude);
             }
 
             @Override public RelDataType getCollationType() {
@@ -5393,7 +5555,7 @@ public class RelBuilder {
     }
 
     @Override public boolean offer(Frame frame) {
-      checkEmptyRowType(castNonNull(config), frame.rel);
+      checkEmptyRowType(config, frame.rel);
       deque.push(frame);
       return true;
     }

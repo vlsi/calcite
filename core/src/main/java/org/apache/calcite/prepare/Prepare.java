@@ -18,6 +18,7 @@ package org.apache.calcite.prepare;
 
 import org.apache.calcite.DataContext;
 import org.apache.calcite.adapter.java.JavaTypeFactory;
+import org.apache.calcite.annotations.MonotonicNonNull;
 import org.apache.calcite.avatica.Meta;
 import org.apache.calcite.jdbc.CalcitePrepare;
 import org.apache.calcite.jdbc.CalciteSchema;
@@ -69,8 +70,7 @@ import org.apache.calcite.util.trace.CalciteTrace;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.lang.reflect.Type;
@@ -189,7 +189,7 @@ public abstract class Prepare {
     // Allow a test to override the default program.
     final Holder<@Nullable Program> holder = Holder.empty();
     Hook.PROGRAM.run(holder);
-    @Nullable Program holderValue = holder.get();
+    Program holderValue = holder.get();
     if (holderValue != null) {
       return holderValue;
     }
@@ -303,12 +303,9 @@ public abstract class Prepare {
     // storage.
     root = root.withRel(flattenTypes(root.rel, true));
 
-    // TopDownGeneralDecorrelator cannot be used until the subquerys are completely removed.
-    if (this.context.config().forceDecorrelate()
-        && !this.context.config().topDownGeneralDecorrelationEnabled()) {
-      // Sub-query decorrelation.
-      root = root.withRel(decorrelate(sqlToRelConverter, sqlQuery, root.rel));
-    }
+    // Defer decorrelation to the program, which removes sub-queries first.
+    // Decorrelating a mixture of RexSubQuery expressions and Correlate nodes
+    // can leave dangling correlation variables.
 
     if (configHolder.get().isTrimUnusedFields()) {
       // Trim unused fields.

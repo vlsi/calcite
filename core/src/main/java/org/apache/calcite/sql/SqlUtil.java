@@ -16,6 +16,7 @@
  */
 package org.apache.calcite.sql;
 
+import org.apache.calcite.annotations.Contract;
 import org.apache.calcite.avatica.util.ByteString;
 import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.linq4j.Ord;
@@ -57,8 +58,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
@@ -458,6 +458,22 @@ public abstract class SqlUtil {
   }
 
   /**
+   * Unparses the item of a {@code FROM} clause using a
+   * {@link SqlWriter.FrameTypeEnum#FROM_LIST} frame.
+   *
+   * @param writer Writer
+   * @param from Item of the FROM clause
+   */
+  public static void unparseFromClause(SqlWriter writer, SqlNode from) {
+    final SqlWriter.Frame fromFrame =
+        writer.startList(SqlWriter.FrameTypeEnum.FROM_LIST);
+    from.unparse(writer,
+        SqlJoin.COMMA_OPERATOR.getLeftPrec() - 1,
+        SqlJoin.COMMA_OPERATOR.getRightPrec() - 1);
+    writer.endList(fromFrame);
+  }
+
+  /**
    * Unparses a condition using a
    * {@link SqlWriter.FrameTypeEnum#WHERE_LIST} frame, which provides
    * predicate-list formatting.
@@ -520,6 +536,11 @@ public abstract class SqlUtil {
    * Looks up a (possibly overloaded) routine based on name and argument
    * types.
    *
+   * <p>Uses the overload resolution rules described in
+   * {@link #lookupSubjectRoutines}. If several routines remain, returns the
+   * first in the order supplied by the operator table; this method does not
+   * report an ambiguity error.
+   *
    * @param opTab         operator table to search
    * @param typeFactory   Type factory
    * @param funcName      name of function being invoked
@@ -571,6 +592,81 @@ public abstract class SqlUtil {
 
   /**
    * Looks up all subject routines matching the given name and argument types.
+   *
+   * <p>For user-defined scalar and table functions with
+   * {@link SqlSyntax#FUNCTION} syntax and fixed parameter metadata supplied by
+   * {@link SqlOperandMetadata}, Calcite resolves overloads using the following
+   * rules:
+   *
+   * <ol>
+   * <li>Collect candidates by function name, category and syntax using the
+   * operator table and {@code nameMatcher}. Keep only candidates whose operand
+   * count range accepts the number of supplied arguments.</li>
+   * <li>Match arguments to formal parameters by position, or by parameter name
+   * when {@code argNames} is supplied. Parameter names are matched
+   * case-insensitively. Reject candidates with an unknown parameter name or an
+   * incompatible argument type. Compatibility is determined by
+   * {@link SqlTypeUtil#canCastFrom(RelDataType, RelDataType, boolean)}, with the
+   * formal parameter as the target type and {@code coerce} controlling the
+   * permitted conversions.</li>
+   * <li>If {@code coerce} is true, return the compatible candidates without
+   * ranking them by type precedence. If fewer than two candidates remain,
+   * return them immediately as well.</li>
+   * <li>Otherwise, consider the supplied arguments from left to right, in call
+   * order. For each argument, obtain its
+   * {@link RelDataType#getPrecedenceList() type precedence list} and examine the
+   * corresponding parameter types of the remaining candidates. If any of those
+   * types belong to the list, keep only candidates with a parameter type of the
+   * highest precedence according to
+   * {@link RelDataTypePrecedenceList#compareTypePrecedence}. Discard parameter
+   * types outside the list in this case. If none belong to the list, that
+   * argument does not eliminate any candidates. Candidates eliminated for an
+   * earlier argument are not reconsidered for a later argument.</li>
+   * <li>After precedence filtering, retain candidates whose
+   * {@link SqlKind#getFunctionKind() function kind} matches the requested
+   * kind.</li>
+   * </ol>
+   *
+   * <p>Type compatibility and type precedence are separate checks. A parameter
+   * of type {@link SqlTypeName#ANY ANY} can accept a concrete argument even
+   * though it is outside that argument's precedence list. With Calcite's
+   * built-in SQL types, a compatible concrete parameter in that list therefore
+   * takes precedence over an {@code ANY} parameter. If no compatible concrete
+   * overload exists, an {@code ANY} overload can still be selected. Conversely,
+   * an argument of type {@code ANY} prefers an {@code ANY} parameter when one
+   * remains among the candidates. If no remaining parameter belongs to the
+   * argument's precedence list, the candidates remain tied at that position.
+   *
+   * <p>An untyped {@link SqlTypeName#NULL NULL} argument supplies no precedence
+   * preference between non-{@code NULL} parameter types. Other arguments may
+   * still distinguish the candidates. A typed null, such as
+   * {@code CAST(NULL AS TIMESTAMP)}, uses the precedence list of its declared
+   * type.
+   *
+   * <p>For example, given overloads {@code F(VARCHAR)}, {@code F(TIMESTAMP)} and
+   * {@code F(ANY)}, lookup with {@code coerce = false} resolves as follows,
+   * independently of candidate order:
+   *
+   * <pre>{@code
+   * F('text')                           -> F(VARCHAR)
+   * F(TIMESTAMP '2024-01-02 03:04:05')   -> F(TIMESTAMP)
+   * F(TRUE)                             -> F(ANY)
+   * F(CAST(NULL AS TIMESTAMP))           -> F(TIMESTAMP)
+   * }</pre>
+   *
+   * <p>For {@code F(NULL)}, all three overloads remain candidates. Filtering
+   * preserves the order supplied by the operator table, and
+   * {@link #lookupRoutine} returns the first surviving candidate. Thus candidate
+   * order can affect calls that remain tied, but not calls with a unique best
+   * match.
+   *
+   * <p>Overload resolution is static: SQL validation selects an overload
+   * based on the derived SQL types of the arguments, including nested calls
+   * and other expressions. Runtime argument values and the function's return
+   * type do not participate in overload selection.
+   *
+   * <p>Procedures are an exception to the rules above: they are filtered only
+   * by name and argument count, not by argument type.
    *
    * @param opTab       operator table to search
    * @param typeFactory Type factory
@@ -716,7 +812,7 @@ public abstract class SqlUtil {
             return true;
           }
           final SqlOperandMetadata operandMetadata = (SqlOperandMetadata) operandTypeChecker;
-          @SuppressWarnings("assignment.type.incompatible")
+          @SuppressWarnings("NullAway")
           final List<@Nullable RelDataType> paramTypes =
               operandMetadata.paramTypes(typeFactory);
           final List<@Nullable RelDataType> permutedArgTypes;
@@ -732,7 +828,7 @@ public abstract class SqlUtil {
               paramTypes.add(null);
             }
           }
-          for (Pair<@Nullable RelDataType, @Nullable RelDataType> p
+          for (Pair<RelDataType, RelDataType> p
               : Pair.zip(paramTypes, permutedArgTypes)) {
             final RelDataType argType = p.right;
             final RelDataType paramType = p.left;
@@ -824,7 +920,8 @@ public abstract class SqlUtil {
                   ? lookupParamNameCaseInsensitive(paramNames, argNames.get(argType.i))
                   : argType.i;
               final RelDataType paramType = paramTypes.get(index);
-              return precList.compareTypePrecedence(paramType, bestMatch) >= 0;
+              return precList.containsType(paramType)
+                  && precList.compareTypePrecedence(paramType, bestMatch) >= 0;
             })
             .collect(Collectors.toList());
       }
@@ -849,6 +946,12 @@ public abstract class SqlUtil {
       final RelDataType paramType = argNames != null
           ? paramTypes.get(lookupParamNameCaseInsensitive(paramNames, argNames.get(i)))
           : paramTypes.get(i);
+      // A compatible parameter (for example ANY) need not belong to the
+      // argument's precedence list. Prefer a type in that list if one exists;
+      // otherwise leave the candidates unchanged.
+      if (!precList.containsType(paramType)) {
+        continue;
+      }
       if (bestMatch == null) {
         bestMatch = paramType;
       } else {
@@ -903,6 +1006,11 @@ public abstract class SqlUtil {
     case UNION:
       final List<SqlNode> operandList = ((SqlBasicCall) query).getOperandList();
       return getSelectListItem(operandList.get(0), i);
+
+    case FROM_QUERY:
+    case PIPE_CALL:
+      // A query in pipe syntax has no select list to point into.
+      return query;
 
     default:
       // Unexpected type of query.
@@ -1150,7 +1258,8 @@ public abstract class SqlUtil {
 
   /** If a node is "AS", returns the underlying expression; otherwise returns
    * the node. Returns null if and only if the node is null. */
-  public static @PolyNull SqlNode stripAs(@PolyNull SqlNode node) {
+  @Contract("!null -> !null")
+  public static @Nullable SqlNode stripAs(@Nullable SqlNode node) {
     if (node != null && node.getKind() == SqlKind.AS) {
       return ((SqlCall) node).operand(0);
     }
@@ -1352,9 +1461,9 @@ public abstract class SqlUtil {
   public static boolean containsCall(SqlNode node,
       Predicate<SqlCall> callPredicate) {
     try {
-      SqlVisitor<Void> visitor =
-          new SqlBasicVisitor<Void>() {
-            @Override public Void visit(SqlCall call) {
+      SqlVisitor<@Nullable Void> visitor =
+          new SqlBasicVisitor<@Nullable Void>() {
+            @Override public @Nullable Void visit(SqlCall call) {
               if (callPredicate.test(call)) {
                 throw new Util.FoundOne(call);
               }
@@ -1444,7 +1553,7 @@ public abstract class SqlUtil {
 
   /** Walks over a {@link org.apache.calcite.sql.SqlNode} tree and returns the
    * ancestry stack when it finds a given node. */
-  private static class Genealogist extends SqlBasicVisitor<Void> {
+  private static class Genealogist extends SqlBasicVisitor<@Nullable Void> {
     private final List<SqlNode> ancestors = new ArrayList<>();
     private final Predicate<SqlNode> predicate;
     private final Predicate<SqlNode> postPredicate;
@@ -1484,11 +1593,11 @@ public abstract class SqlUtil {
       ancestors.remove(ancestors.size() - 1);
     }
 
-    @Override public Void visit(SqlIdentifier id) {
+    @Override public @Nullable Void visit(SqlIdentifier id) {
       return check(id);
     }
 
-    @Override public Void visit(SqlCall call) {
+    @Override public @Nullable Void visit(SqlCall call) {
       preCheck(call);
       for (SqlNode node : call.getOperandList()) {
         visitChild(node);
@@ -1496,15 +1605,15 @@ public abstract class SqlUtil {
       return postCheck(call);
     }
 
-    @Override public Void visit(SqlIntervalQualifier intervalQualifier) {
+    @Override public @Nullable Void visit(SqlIntervalQualifier intervalQualifier) {
       return check(intervalQualifier);
     }
 
-    @Override public Void visit(SqlLiteral literal) {
+    @Override public @Nullable Void visit(SqlLiteral literal) {
       return check(literal);
     }
 
-    @Override public Void visit(SqlNodeList nodeList) {
+    @Override public @Nullable Void visit(SqlNodeList nodeList) {
       preCheck(nodeList);
       for (SqlNode node : nodeList) {
         visitChild(node);
@@ -1512,11 +1621,11 @@ public abstract class SqlUtil {
       return postCheck(nodeList);
     }
 
-    @Override public Void visit(SqlDynamicParam param) {
+    @Override public @Nullable Void visit(SqlDynamicParam param) {
       return check(param);
     }
 
-    @Override public Void visit(SqlDataTypeSpec type) {
+    @Override public @Nullable Void visit(SqlDataTypeSpec type) {
       return check(type);
     }
   }

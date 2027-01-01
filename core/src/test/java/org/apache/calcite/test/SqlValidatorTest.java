@@ -19,11 +19,27 @@ import org.apache.calcite.avatica.util.Casing;
 import org.apache.calcite.avatica.util.Quoting;
 import org.apache.calcite.avatica.util.TimeUnit;
 import org.apache.calcite.config.Lex;
+import org.apache.calcite.plan.RelOptRule;
+import org.apache.calcite.plan.RelOptUtil;
+import org.apache.calcite.plan.hep.HepPlanner;
+import org.apache.calcite.plan.hep.HepProgramBuilder;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Filter;
+import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.Union;
+import org.apache.calcite.rel.logical.LogicalFilter;
+import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rel.logical.LogicalUnion;
+import org.apache.calcite.rel.rel2sql.RelToSqlConverter;
+import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.type.DelegatingTypeSystem;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rel.type.TimeFrameSet;
+import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexLiteral;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.sql.SqlAsOperator;
 import org.apache.calcite.sql.SqlBasicCall;
@@ -41,6 +57,7 @@ import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSpecialOperator;
+import org.apache.calcite.sql.dialect.CalciteSqlDialect;
 import org.apache.calcite.sql.fun.SqlCase;
 import org.apache.calcite.sql.fun.SqlLibrary;
 import org.apache.calcite.sql.fun.SqlLibraryOperatorTableFactory;
@@ -49,6 +66,7 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.parser.StringAndPos;
 import org.apache.calcite.sql.type.ArraySqlType;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
@@ -65,6 +83,7 @@ import org.apache.calcite.sql.validate.SqlMonotonicity;
 import org.apache.calcite.sql.validate.SqlValidator;
 import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
 import org.apache.calcite.sql.validate.SqlValidatorImpl;
+import org.apache.calcite.sql.validate.SqlValidatorNamespace;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.test.catalog.CountingFactory;
@@ -81,10 +100,12 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Ordering;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.NonNull;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -92,6 +113,7 @@ import java.io.StringReader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -108,10 +130,14 @@ import static org.apache.calcite.test.Matchers.isCharset;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasToString;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -303,10 +329,61 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     expr("^TIMESTAMP '12-21-99, 12:30:00'^")
         .fails("(?s).*Illegal TIMESTAMP literal.*");
 
+    expr("^TIME WITH LOCAL TIME ZONE '12:00:00 PM'^")
+        .fails("(?s).*Illegal TIME WITH LOCAL TIME ZONE literal.*");
     expr("^TIMESTAMP WITH LOCAL TIME ZONE '12-21-99, 12:30:00'^")
         .fails("(?s).*Illegal TIMESTAMP WITH LOCAL TIME ZONE literal.*");
     expr("^TIMESTAMP WITH TIME ZONE '12-21-99, 12:30:00'^")
         .fails("(?s).*Illegal TIMESTAMP WITH TIME ZONE literal.*");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8014">[CALCITE-8014]
+   * AssertionError when validating a TIME WITH LOCAL TIME ZONE literal</a>. */
+  @Test void testTimeWithLocalTimeZoneLiteral() {
+    expr("TIME WITH LOCAL TIME ZONE '03:04:05'")
+        .columnType("TIME_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
+    expr("TIME WITH LOCAL TIME ZONE '03:04:05.123'")
+        .columnType("TIME_WITH_LOCAL_TIME_ZONE(3) NOT NULL");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8013">[CALCITE-8013]
+   * Parser cannot parse rewritten TIMESTAMP WITH LOCAL TIME ZONE and
+   * TIMESTAMP WITH TIME ZONE literals</a>. */
+  @Test void testRewrittenTimestampLiterals()
+      throws CalciteContextException, SqlParseException {
+    expr("TIMESTAMP WITH LOCAL TIME ZONE '2024-01-02 03:04:05'")
+        .columnType("TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
+    expr("TIMESTAMP WITH TIME ZONE '2024-01-02 03:04:05 UTC'")
+        .columnType("TIMESTAMP_TZ(0) NOT NULL");
+    expr("TIMESTAMP WITH LOCAL TIME ZONE '2024-01-02 03:04:05.1'")
+        .columnType("TIMESTAMP_WITH_LOCAL_TIME_ZONE(1) NOT NULL");
+    expr("TIMESTAMP WITH TIME ZONE '2024-01-02 03:04:05.123 UTC'")
+        .columnType("TIMESTAMP_TZ(3) NOT NULL");
+    expr("^TIMESTAMP WITH LOCAL TIME ZONE '12-21-99, 12:30:00'^")
+        .fails("(?s).*Illegal TIMESTAMP WITH LOCAL TIME ZONE literal.*");
+    expr("^TIMESTAMP WITH TIME ZONE '12-21-99, 12:30:00'^")
+        .fails("(?s).*Illegal TIMESTAMP WITH TIME ZONE literal.*");
+
+    // A query rewritten with identifier expansion must unparse to SQL
+    // that parses and validates again, with the same types.
+    final String[] queries = {
+        "SELECT TIMESTAMP WITH LOCAL TIME ZONE '2024-01-02 03:04:05'",
+        "SELECT TIMESTAMP WITH TIME ZONE '2024-01-02 03:04:05 UTC'"};
+    for (String sql : queries) {
+      final SqlValidator validator = fixture().factory
+          .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+          .createValidator();
+      final SqlNode validated =
+          validator.validate(SqlParser.create(sql).parseQuery());
+      final String rewritten = validated.toString();
+      assertThat(rewritten, not(containsString("TIMESTAMP_WITH")));
+      assertThat(rewritten, not(containsString("TIMESTAMP_TZ")));
+      final SqlNode revalidated =
+          validator.validate(SqlParser.create(rewritten).parseQuery());
+      assertThat(revalidated, hasToString(rewritten));
+    }
   }
 
   /**
@@ -1646,6 +1723,423 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     sql("select cast(null as ^geometry^) as g from emp")
         .withConformance(SqlConformanceEnum.STRICT_2003).fails(err)
         .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  @Test void testGeographyType() {
+    final String cast = "select cast(null as geography)";
+    sql(cast).withConformance(SqlConformanceEnum.BABEL).columnType("GEOGRAPHY");
+    sql(cast).withConformance(SqlConformanceEnum.LENIENT).columnType("GEOGRAPHY");
+    sql(cast).withConformance(new SqlDelegatingConformance(SqlConformanceEnum.LENIENT) { })
+        .columnType("GEOGRAPHY");
+
+    final SqlConformance geographyOnly = new SqlAbstractConformance() {
+      @Override public boolean allowGeography() {
+        return true;
+      }
+    };
+    sql(cast).withConformance(geographyOnly).columnType("GEOGRAPHY");
+    sql("select cast(null as ^geometry^)").withConformance(geographyOnly)
+        .fails("Geo-spatial extensions and the GEOMETRY data type are not enabled");
+
+    final SqlConformance disabled = new SqlDelegatingConformance(new SqlAbstractConformance() {
+      @Override public boolean allowGeometry() {
+        return true;
+      }
+    }) { };
+    sql("select cast(null as ^geography^)").withConformance(disabled)
+        .fails("The GEOGRAPHY data type is not enabled in the current SQL conformance");
+    sql("select cast(null as geometry)").withConformance(disabled).columnType("GEOMETRY");
+  }
+
+  @Test void testGeographyAccessorTypes() {
+    final SqlValidatorFixture f = geographyFixture(true)
+        .withOperatorTable(
+            SqlOperatorTables.chain(SqlStdOperatorTable.instance(),
+            SqlOperatorTables.spatialInstance()));
+    f.withSql("select st_isempty(n) from geo.places").columnType("BOOLEAN NOT NULL");
+    f.withSql("select st_isempty(g) from geo.places").columnType("BOOLEAN");
+    f.withSql("select st_geometrytype(n) from geo.places").columnType("VARCHAR NOT NULL");
+    f.withSql("select st_geometrytype(g) from geo.places").columnType("VARCHAR");
+    f.withSql("select st_isempty(cast(null as geometry))").columnType("BOOLEAN");
+    f.withSql("select st_geometrytype(cast(null as geometry))").columnType("VARCHAR");
+    f.withSql("select ^st_isempty(1)^").fails("(?s).*ST_ISEMPTY.*");
+    f.withSql("select ^st_geometrytype(1)^").fails("(?s).*ST_GEOMETRYTYPE.*");
+    f.withSql("select ^st_area(g)^ from geo.places").fails("(?s).*ST_AREA.*");
+  }
+
+  @Test void testGeographyIdentifiers() {
+    for (SqlConformance conformance
+        : ImmutableList.of(SqlConformanceEnum.DEFAULT, SqlConformanceEnum.BABEL,
+            SqlConformanceEnum.LENIENT)) {
+      final SqlValidatorFixture f = fixture().withConformance(conformance);
+      f.withSql("with labels(geography) as (values (1)) select geography from labels")
+          .columnType("INTEGER NOT NULL");
+      f.withSql("with labels(geography) as (values (1)) select GeOgRaPhY from labels")
+          .columnType("INTEGER NOT NULL");
+      f.withSql("with labels(\"Geography\") as (values (1)) select \"Geography\" from labels")
+          .columnType("INTEGER NOT NULL");
+      f.withSql("select 1 as geography").type("RecordType(INTEGER NOT NULL GEOGRAPHY) NOT NULL");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGeographyCasts(boolean coerce) {
+    final SqlValidatorFixture f = geographyFixture(coerce);
+    f.withSql("select cast(cast(null as geography) as geography)").columnType("GEOGRAPHY");
+    f.withSql("select cast(n as geography) from geo.places").columnType("GEOGRAPHY NOT NULL");
+    final String error = "Cast function cannot convert value of type .* to type .*";
+    for (String type : ImmutableList.of("geometry", "varchar", "varbinary",
+        "geometry array", "map<integer, geometry>", "row(g geometry)", "geometry multiset")) {
+      final String geography = type.contains("geometry")
+          ? type.replace("geometry", "geography") : "geography";
+      f.withSql("select ^cast(cast(null as " + type + ") as " + geography + ")^").fails(error);
+      f.withSql("select ^cast(cast(null as " + geography + ") as " + type + ")^").fails(error);
+    }
+    f.withSql("select ^cast('[]' as geography array)^").fails(error);
+    f.withSql("select ^cast('{}' as map<integer, geography>)^").fails(error);
+    f.withSql("select cast('1' as integer)").columnType("INTEGER NOT NULL");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGeographyCommonType(boolean coerce) {
+    for (boolean rewrite : new boolean[] {false, true}) {
+      final SqlValidatorFixture f = geographyFixture(coerce)
+          .withValidatorConfig(c -> c.withCallRewrite(rewrite));
+      final String from = " from (select cast(null as geography) as g,"
+          + " cast(null as row(v geography not null)) as r)";
+      f.withSql("select case when g is null then g else null end" + from).columnType("GEOGRAPHY");
+      f.withSql("select coalesce(g, cast(null as geography))" + from).columnType("GEOGRAPHY");
+      f.withSql("select coalesce(g, n) from geo.places").columnType("GEOGRAPHY NOT NULL");
+      for (String column : ImmutableList.of("N", "G")) {
+        final String sql = "select coalesce(" + column + ", null) from geo.places";
+        final String control = "select coalesce("
+            + (column.equals("N") ? "empno" : "mgr") + ", null) from sales.emp";
+        if (!coerce && !rewrite) {
+          f.withSql(sql.replace(", null", ", ^null^")).fails("Illegal use of 'NULL'");
+          f.withSql(control.replace(", null", ", ^null^")).fails("Illegal use of 'NULL'");
+          continue;
+        }
+        final RelDataType validated =
+            f.tester.validateAndApply(f.factory, StringAndPos.of(sql),
+                (sap, validator, node) -> validator.getValidatedNodeType(node)
+                    .getFieldList().get(0).getType());
+        final RelDataType scalar =
+            f.tester.validateAndApply(f.factory, StringAndPos.of(control),
+                (sap, validator, node) -> validator.getValidatedNodeType(node)
+                    .getFieldList().get(0).getType());
+        assertEquals(SqlTypeName.GEOGRAPHY, validated.getSqlTypeName());
+        assertEquals(SqlTypeName.INTEGER, scalar.getSqlTypeName());
+        assertEquals(scalar.isNullable(), validated.isNullable());
+        final Project project = (Project) geographyRel(f, sql);
+        final Project scalarProject = (Project) geographyRel(f, control);
+        final RelDataType relType = project.getRowType().getFieldList().get(0).getType();
+        assertEquals(SqlTypeName.GEOGRAPHY, relType.getSqlTypeName());
+        assertEquals(scalarProject.getRowType().getFieldList().get(0).getType().isNullable(),
+            relType.isNullable());
+        assertEquals(scalarProject.getProjects().get(0).getType().isNullable(),
+            project.getProjects().get(0).getType().isNullable());
+        assertEquals(SqlTypeName.GEOGRAPHY,
+            project.getProjects().get(0).getType().getSqlTypeName());
+      }
+      final String nonNullCase =
+          "select case when g is null then n else n end from geo.places";
+      f.withSql(nonNullCase).columnType("GEOGRAPHY NOT NULL");
+      assertThat(geographyRel(f, nonNullCase).getRowType().getFieldList().get(0)
+          .getType().getFullTypeString(), is("GEOGRAPHY NOT NULL"));
+      f.withSql("select n from geo.places union all select cast(null as geography)")
+          .columnType("GEOGRAPHY");
+      f.withSql("select cast(null as geography) union all select n from geo.places")
+          .columnType("GEOGRAPHY");
+      f.withSql("select case when g is null then r else null end" + from)
+          .columnType("RecordType(GEOGRAPHY V)");
+
+      for (String type : ImmutableList.of("geometry", "varchar", "varbinary")) {
+        final String other = "cast(null as " + type + ")";
+        f.withSql("select ^case when true then g else " + other + " end^" + from)
+            .fails("Illegal mixing of types in CASE or COALESCE statement");
+        f.withSql("select ^coalesce(g, " + other + ")^" + from)
+            .fails("(?s).* (?:types in CASE or COALESCE statement|of the same type).*");
+        f.withSql("select ^case when true then " + other + " else g end^" + from)
+            .fails("Illegal mixing of types in CASE or COALESCE statement");
+        f.withSql("select ^coalesce(" + other + ", g)^" + from)
+            .fails("(?s).* (?:types in CASE or COALESCE statement|of the same type).*");
+        f.withSql("select ^g^" + from + " union all select " + other)
+            .fails("Type mismatch in column 1 of UNION ALL");
+        f.withSql("select ^" + other + "^ union all select g" + from)
+            .fails("Type mismatch in column 1 of UNION ALL");
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGeographyConstructors(boolean coerce) {
+    final SqlValidatorFixture f = geographyFixture(coerce);
+    final String g = "cast(null as geography)";
+    f.withSql("select array[" + g + ", null]").columnType("GEOGRAPHY ARRAY NOT NULL");
+    f.withSql("select array[" + g + ", null][1]").columnType("GEOGRAPHY");
+    f.withSql("select map[1, " + g + "][1]").columnType("GEOGRAPHY");
+    f.withSql("select t.r.g from (select cast(row(" + g
+        + ") as row(g geography null)) as r) as t").columnType("GEOGRAPHY");
+    f.withSql("select multiset[" + g + ", null]").columnType("GEOGRAPHY MULTISET NOT NULL");
+    f.withSql("select ^array[" + g + ", null, cast(null as geometry)]^")
+        .fails("Parameters must be of the same type");
+    f.withSql("select ^multiset[" + g + ", cast(null as geometry)]^")
+        .fails("Parameters must be of the same type");
+
+    final SqlValidatorFixture spark = f.withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
+    spark.withSql("select array(n, " + g + ") from geo.places")
+        .columnType("GEOGRAPHY ARRAY NOT NULL");
+    spark.withSql("select ^array(" + g + ", cast(null as geometry))^")
+        .fails("Parameters must be of the same type");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGeographyInsert(boolean coerce) {
+    final SqlValidatorFixture f = geographyFixture(coerce);
+    f.withSql("insert into geo.places (g, m, n) select cast(null as geography),"
+        + " map[1, cast(null as geography)], n from geo.places").ok();
+    f.withSql("insert into geo.places (^g^, m, n)"
+        + " select cast(null as geometry), m, n from geo.places")
+        .fails("(?s).*Cannot assign to target field 'G' of type GEOGRAPHY.*");
+    f.withSql("insert into geo.places (g, ^m^, n) select cast(null as geography),"
+        + " map[1, cast(null as geometry)], n from geo.places")
+        .fails("(?s).*Cannot assign to target field 'M'.*");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGeographyEquality(boolean coerce) {
+    final SqlValidatorFixture f = geographyFixture(coerce);
+    f.withSql("select n = n from geo.places").columnType("BOOLEAN NOT NULL");
+    f.withSql("select g = n from geo.places").columnType("BOOLEAN");
+    f.withSql("select n <> cast(null as geography) from geo.places").columnType("BOOLEAN");
+    f.withSql("select g is not distinct from n from geo.places").columnType("BOOLEAN NOT NULL");
+    f.withSql("select n is distinct from cast(null as geography) from geo.places")
+        .columnType("BOOLEAN NOT NULL");
+    f.withSql("select row(n, g) = row(n, g) from geo.places").columnType("BOOLEAN");
+    f.withSql("select n in (g, n) from geo.places").columnType("BOOLEAN");
+    f.withSql("select distinct g is null from geo.places").columnType("BOOLEAN NOT NULL");
+    f.withSql("select ^g = cast(null as geometry)^ from geo.places")
+        .fails("(?s)Cannot apply '=' to arguments.*");
+    f.withSql("select ^cast(null as geometry) is distinct from g^ from geo.places")
+        .fails("(?s)Cannot apply 'IS DISTINCT FROM' to arguments.*");
+  }
+
+  @Test void testGeographyOrderingOperators() {
+    final SqlValidatorFixture f = geographyFixture(true);
+    f.withSql("select ^n < n^ from geo.places").fails("(?s)Cannot apply '<' to arguments.*");
+    f.withSql("select ^array[n] >= array[n]^ from geo.places")
+        .fails("(?s)Cannot apply '>=' to arguments.*");
+    f.withSql("select ^n between g and n^ from geo.places")
+        .fails("(?s)Cannot apply 'BETWEEN.*");
+    f.withSql("select ^n < some (select g from geo.places^) from geo.places")
+        .fails("GEOGRAPHY cannot be used as an ordering key");
+    f.withSql("select ^n < some (array[g])^ from geo.places")
+        .fails("GEOGRAPHY cannot be used as an ordering key");
+    f.withSql("select ^min(g)^ from geo.places").fails("(?s)Cannot apply 'MIN' to arguments.*");
+    f.withSql("select ^max(row(n))^ from geo.places")
+        .fails("(?s)Cannot apply 'MAX' to arguments.*");
+    f.withSql("select ^arg_max(1, n)^ from geo.places")
+        .fails("(?s)Cannot apply 'ARG_MAX' to arguments.*");
+    f.withSql("select count(g) from geo.places").columnType("BIGINT NOT NULL");
+    f.withSql("select arg_max(g, 1) from geo.places").columnType("GEOGRAPHY");
+    f.withOperatorTable(operatorTableFor(SqlLibrary.SPARK))
+        .withSql("select ^sort_array(array[g])^ from geo.places")
+        .fails("GEOGRAPHY cannot be used as an ordering key");
+    f.withOperatorTable(operatorTableFor(SqlLibrary.POSTGRESQL))
+        .withSql("select ^greatest(g, n)^ from geo.places")
+        .fails("GEOGRAPHY cannot be used as an ordering key");
+  }
+
+  @Test void testGeographyOrderedAggregate() {
+    final SqlValidatorFixture f =
+        geographyFixture(true).withOperatorTable(operatorTableFor(SqlLibrary.MYSQL));
+    f.withSql("select group_concat(distinct cast(n is null as varchar)"
+        + " order by cast(n is null as varchar) separator ';') from geo.places").ok();
+    f.withSql("select group_concat('x' order by ^g^ separator ';') from geo.places")
+        .fails("GEOGRAPHY cannot be used as an ordering key");
+  }
+
+  @Test void testGeographyArrayExtrema() {
+    for (SqlLibrary library : ImmutableList.of(SqlLibrary.SPARK, SqlLibrary.HIVE)) {
+      final SqlValidatorFixture f =
+          geographyFixture(true).withOperatorTable(operatorTableFor(library));
+      for (String function : ImmutableList.of("array_min", "array_max")) {
+        final String error = "GEOGRAPHY cannot be used as an ordering key";
+        f.withSql("select ^" + function + "(array[g])^ from geo.places").fails(error);
+        f.withSql("select ^" + function + "(array[array[g]])^ from geo.places").fails(error);
+        f.withSql("select " + function + "(array[1, 2])").columnType("INTEGER");
+      }
+    }
+  }
+
+  @Test void testGeographyOrderingClauses() {
+    final SqlValidatorFixture f = geographyFixture(true);
+    final String error = "GEOGRAPHY cannot be used as an ordering key";
+    f.withSql("select g from geo.places order by ^g^").fails(error);
+    f.withSql("select g as x from geo.places order by ^x^ desc nulls first").fails(error);
+    f.withSql("select g as x from geo.places order by ^1^ desc nulls last").fails(error);
+    f.withSql("select array[g] as x from geo.places order by ^x^").fails(error);
+    f.withSql("select row_number() over (order by ^g^ nulls last) from geo.places").fails(error);
+    f.withSql("select row_number() over w from geo.places window w as (order by ^m^)").fails(error);
+    f.withSql("select percentile_disc(0.5) within group (order by ^g^) from geo.places")
+        .fails(error);
+    f.withSql("select g from geo.places order by g is null").ok();
+  }
+
+  @Test void testGeographyEqualitySqlToRel() {
+    final SqlValidatorFixture f = geographyFixture(true);
+    final String equality = "select g = n from geo.places";
+    final RelDataType equalityType =
+        geographyRel(f, equality).getRowType().getFieldList().get(0).getType();
+    assertThat(equalityType.getSqlTypeName(), is(SqlTypeName.BOOLEAN));
+    assertTrue(equalityType.isNullable());
+  }
+
+  @Test void testGeographyPlannerTypes() {
+    final SqlValidatorFixture f = geographyFixture(true);
+    final RelNode rel = geographyRel(f, "select n, g, array[n] as a, m,"
+        + " row(n, g) as r, multiset[n] as s, map[1, n] as mn from geo.places");
+    final List<RelDataType> types = RelOptUtil.getFieldTypeList(rel.getRowType());
+    final RelDataType notNull = types.get(0);
+    final RelDataType nullable = types.get(1);
+    assertThat(notNull.getFullTypeString(), is("GEOGRAPHY NOT NULL"));
+    assertThat(nullable.getFullTypeString(), is("GEOGRAPHY"));
+    assertThat(types.get(2).getComponentType(), is(notNull));
+    assertThat(types.get(3).getValueType(), is(nullable));
+    assertThat(types.get(4).getFieldList().get(0).getType(), is(notNull));
+    assertThat(types.get(4).getFieldList().get(1).getType(), is(nullable));
+    assertThat(types.get(5).getComponentType(), is(notNull));
+    assertThat(types.get(6).isNullable(), is(false));
+    assertThat(types.get(6).getValueType(), is(notNull));
+    final SqlValidator validator = f.factory.createValidator();
+    for (RelDataType type : types) {
+      assertThat(SqlTypeUtil.convertTypeToSpec(type).deriveType(validator), is(type));
+    }
+
+    final RelNode join = geographyRel(f, "select l.n as left_n, r.n as right_n"
+        + " from geo.places l left join geo.places r on l.g is null");
+    assertThat(join.getRowType().getFieldList().get(0).getType(), is(notNull));
+    assertThat(join.getRowType().getFieldList().get(1).getType(), is(nullable));
+
+    final RexBuilder rexBuilder = rel.getCluster().getRexBuilder();
+    final RexLiteral literal = rexBuilder.makeNullLiteral(notNull);
+    assertTrue(literal.isNull());
+    assertThat(literal.getType(), is(nullable));
+    final Project project =
+        (Project) geographyRel(f, "select cast(null as geography) as g from geo.places");
+    final RexLiteral projected = assertInstanceOf(RexLiteral.class, project.getProjects().get(0));
+    assertTrue(projected.isNull());
+    assertThat(projected.getType(), is(nullable));
+  }
+
+  @Test void testGeographySqlRoundTrip() {
+    final SqlValidatorFixture f = geographyFixture(true);
+    for (String sql : ImmutableList.of(
+        "select cast(null as geography) as g from geo.places",
+        "values (cast(null as geography))",
+        "select array[cast(null as geography)] as a from geo.places",
+        "select cast(null as geography array) as a,"
+            + " cast(null as row(g geography null)) as r from geo.places",
+        "select n as g from geo.places union all select cast(null as geography) from geo.places")) {
+      final RelNode rel = geographyRel(f, sql);
+      final RelToSqlConverter converter = new RelToSqlConverter(CalciteSqlDialect.DEFAULT);
+      final String emitted = converter.visitRoot(rel).asStatement()
+          .toSqlString(CalciteSqlDialect.DEFAULT).getSql();
+      assertThat(emitted, containsString("GEOGRAPHY"));
+      assertThat(RelOptUtil.getFieldTypeList(geographyRel(f, emitted).getRowType()),
+          is(RelOptUtil.getFieldTypeList(rel.getRowType())));
+    }
+  }
+
+  @Test void testGeographyPlannerRewrites() {
+    final RelNode input = geographyRel(geographyFixture(true), "select * from geo.places");
+    final RelNode scan = input instanceof Project ? ((Project) input).getInput() : input;
+    final RexBuilder rex = scan.getCluster().getRexBuilder();
+    final List<RexNode> bottomFields =
+        ImmutableList.of(rex.makeInputRef(scan, 2), rex.makeInputRef(scan, 0),
+            rex.makeInputRef(scan, 1));
+    final Project bottom =
+        LogicalProject.create(scan, ImmutableList.of(), bottomFields,
+            ImmutableList.of("N", "G", "M"), ImmutableSet.of());
+    final List<RexNode> topFields =
+        ImmutableList.of(rex.makeInputRef(bottom, 2), rex.makeInputRef(bottom, 0));
+    final Project top =
+        LogicalProject.create(bottom, ImmutableList.of(), topFields,
+            ImmutableList.of("MAP_VALUE", "NOT_NULL_GEOGRAPHY"), ImmutableSet.of());
+    final Project merged = (Project) applyGeographyRule(top, CoreRules.PROJECT_MERGE);
+    assertFalse(merged.getInput() instanceof Project);
+    assertThat(merged.getRowType(), is(top.getRowType()));
+    assertThat(merged.getProjects().get(0).getType(), is(top.getProjects().get(0).getType()));
+
+    final List<String> names = ImmutableList.of("G");
+    final List<RexNode> notNullFields = ImmutableList.of(rex.makeInputRef(scan, 2));
+    final List<RexNode> nullableFields = ImmutableList.of(rex.makeInputRef(scan, 0));
+    final RelNode notNull =
+        LogicalProject.create(scan, ImmutableList.of(), notNullFields, names, ImmutableSet.of());
+    final RelNode nullable =
+        LogicalProject.create(scan, ImmutableList.of(), nullableFields, names, ImmutableSet.of());
+    final Union inner = LogicalUnion.create(ImmutableList.of(notNull, nullable), true);
+    final Union union = LogicalUnion.create(ImmutableList.of(inner, notNull), true);
+    final Union flattened = (Union) applyGeographyRule(union, CoreRules.UNION_MERGE);
+    assertEquals(3, flattened.getInputs().size());
+    assertThat(flattened.getRowType(), is(union.getRowType()));
+    assertThat(flattened.getRowType().getFieldList().get(0).getType().getFullTypeString(),
+        is("GEOGRAPHY"));
+  }
+
+  @Test void testGeographyFilterProjectTranspose() {
+    final RelNode input =
+        geographyRel(geographyFixture(true), "select g, n from geo.places");
+    final RexBuilder rex = input.getCluster().getRexBuilder();
+    final RelNode filter =
+        LogicalFilter.create(input,
+            rex.makeCall(SqlStdOperatorTable.IS_NULL, rex.makeInputRef(input, 0)));
+    final RelNode transformed = applyGeographyRule(filter, CoreRules.FILTER_PROJECT_TRANSPOSE);
+    assertTrue(transformed instanceof Project);
+    assertTrue(((Project) transformed).getInput() instanceof Filter);
+    assertThat(transformed.getRowType(), is(filter.getRowType()));
+    assertThat(transformed.getRowType().getFieldList().get(0).getType().getFullTypeString(),
+        is("GEOGRAPHY"));
+    assertThat(transformed.getRowType().getFieldList().get(1).getType().getFullTypeString(),
+        is("GEOGRAPHY NOT NULL"));
+  }
+
+  private static RelNode geographyRel(SqlValidatorFixture f, String sql) {
+    return f.tester.convertSqlToRel(f.factory, sql, false, false).rel;
+  }
+
+  private static RelNode applyGeographyRule(RelNode rel, RelOptRule rule) {
+    final HepPlanner planner =
+        new HepPlanner(new HepProgramBuilder().addRuleInstance(rule).build());
+    planner.setRoot(rel);
+    return planner.findBestExp();
+  }
+
+  private SqlValidatorFixture geographyFixture(boolean coerce) {
+    return fixture().withConformance(SqlConformanceEnum.LENIENT)
+        .withTypeCoercion(coerce)
+        .withCatalogReader((typeFactory, caseSensitive) ->
+            new MockCatalogReaderSimple(typeFactory, caseSensitive) {
+              @Override public MockCatalogReaderSimple init() {
+                super.init();
+                final MockSchema schema = new MockSchema("GEO");
+                registerSchema(schema);
+                final MockTable table = MockTable.create(this, schema, "PLACES", false, 1);
+                final RelDataType g = typeFactory.createSqlType(SqlTypeName.GEOGRAPHY);
+                table.addColumn("G", typeFactory.createTypeWithNullability(g, true));
+                table.addColumn("M",
+                    typeFactory.createMapType(typeFactory.createSqlType(SqlTypeName.INTEGER),
+                        typeFactory.createTypeWithNullability(g, true)));
+                table.addColumn("N", g);
+                registerTable(table);
+                return this;
+              }
+            }.init());
   }
 
   @Test void testDateTime() {
@@ -3717,6 +4211,51 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     winSql("select last_value(sal) over (order by empno)\n"
         + "from emp")
         .ok();
+
+    // [CALCITE-8065] FILTER, IGNORE NULLS and RESPECT NULLS wrappers
+    // must not hide the missing OVER clause
+    winSql("select ^lag(sal)^ filter (where sal > 0) from emp")
+        .fails("window function LAG requires an OVER clause");
+
+    winSql("select ^lag(sal)^ ignore nulls from emp")
+        .fails("window function LAG requires an OVER clause");
+
+    winSql("select ^lag(sal)^ respect nulls from emp")
+        .fails("window function LAG requires an OVER clause");
+
+    // The same wrappers with OVER should succeed
+    winSql("select lag(sal) filter (where sal > 0) over (order by empno)\n"
+        + "from emp")
+        .ok();
+
+    winSql("select lag(sal) ignore nulls over (order by empno)\n"
+        + "from emp")
+        .ok();
+
+    winSql("select lag(sal) respect nulls over (order by empno)\n"
+        + "from emp")
+        .ok();
+
+    winSql("select lag(sal) ignore nulls over w\n"
+        + "from emp\n"
+        + "window w as (order by empno)")
+        .ok();
+
+    // Wrapper inside a larger expression is still rejected
+    winSql("select ^lag(sal)^ ignore nulls + 1 from emp")
+        .fails("window function LAG requires an OVER clause");
+
+    // WITHIN DISTINCT must not hide the missing OVER clause either
+    winSql("select ^lag(sal)^ within distinct (deptno) from emp")
+        .fails("window function LAG requires an OVER clause");
+
+    winSql("select sum(sal) within distinct (deptno) from emp")
+        .ok();
+
+    // Validating the FILTER operand of OVER must not allow aggregates
+    // inside the FILTER condition
+    winSql("select sum(sal) filter (where ^max(sal) > 0^) over () from emp")
+        .fails("FILTER must not contain aggregate expression");
   }
 
   @Test void testOverInPartitionBy() {
@@ -4617,6 +5156,18 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
   }
 
   /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8005">[CALCITE-8005]
+   * Sub-query in a named WINDOW clause throws NPE during validation</a>. */
+  @Test void testWindowClauseWithScalarSubQuery() {
+    sql("select empno, rank() over w from emp\n"
+        + "window w as (order by\n"
+        + "  (select count(*) from dept where dept.deptno = emp.deptno))").ok();
+    sql("select empno, rank() over w from emp\n"
+        + "window w as (partition by emp.deptno + (select count(*) from dept)\n"
+        + "  order by empno)").ok();
+  }
+
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-754">[CALCITE-754]
    * Validator error when resolving OVER clause of JOIN query</a>. */
   @Test void testPartitionByColumnInJoinAlias() {
@@ -5070,6 +5621,10 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     // various kinds of measure expressions
     sql("select deptno, empno + 1 as measure e1 from emp").ok();
     sql("select *, empno + 1 as measure e1 from emp").ok();
+    // Guards against validating measure expressions in the SELECT scope when expanding ORDER BY,
+    // which would fail because measures can reference aliases (e.g. d1) defined in SELECT.
+    sql("select deptno + 1 as d1, d1 + 2 as measure d3\n"
+        + "from emp order by d3").ok();
 
     // an aggregate function in a measure does not make it an aggregate query
     sql("select *, sum(empno) as measure e1 from emp").ok();
@@ -5834,6 +6389,36 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         .fails("GROUPING_ID operator may only occur in SELECT, HAVING or ORDER BY clause");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8084">[CALCITE-8084]
+   * GROUPING and GROUPING_ID with more than 63 arguments are accepted but
+   * return wrong results</a>. */
+  @Test void testGroupingTooManyArguments() {
+    // The result of GROUPING has one bit for each argument, and it is a BIGINT.
+    for (String f : new String[] {"grouping", "grouping_id"}) {
+      final String name = f.toUpperCase(Locale.ROOT);
+      sql(groupingCall(f, 63)).ok();
+      final String message = name + " operator may have at most 63 arguments";
+      sql(groupingCall(f, 64, "^", "^")).fails(message);
+      sql(groupingCall(f, 65, "^", "^")).fails(message);
+      sql(groupingCall(f, 1000, "^", "^")).fails(message);
+    }
+  }
+
+  private static String groupingCall(String function, int argCount) {
+    return groupingCall(function, argCount, "", "");
+  }
+
+  /** Returns a query that calls GROUPING or GROUPING_ID with a given number of
+   * arguments, optionally surrounded by markers. */
+  private static String groupingCall(String function, int argCount,
+      String start, String end) {
+    final String args =
+        String.join(", ", Collections.nCopies(argCount, "deptno"));
+    return "select deptno, " + start + function + "(" + args + ")" + end
+        + " from emp group by deptno";
+  }
+
   @Test void testGroupId() {
     final String groupIdOnlyInAggregate =
         "GROUP_ID operator may only occur in an aggregate query";
@@ -6264,6 +6849,60 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     sql("select deptno from emp natural join dept")
         .withValidatorIdentifierExpansion(false)
         .ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8012">[CALCITE-8012]
+   * Parser cannot parse the rewritten SELECT * of a JOIN with USING or a NATURAL JOIN</a>. */
+  @Test void testJoinUsingStarExpansion() {
+    final String left = "SELECT COALESCE(`DEPT`.`DEPTNO`, `D2`.`DEPTNO`) AS `DEPTNO`,"
+        + " `DEPT`.`NAME`, `D2`.`NAME` AS `NAME0`\n"
+        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`\n"
+        + "LEFT JOIN `CATALOG`.`SALES`.`DEPT` AS `D2` USING (`DEPTNO`)";
+    sql("select * from dept left join dept as d2 using (deptno)")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(left);
+    sql(left).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
+
+    final String natural = "SELECT COALESCE(`DEPT`.`DEPTNO`, `D2`.`DEPTNO`) AS `DEPTNO`,"
+        + " COALESCE(`DEPT`.`NAME`, `D2`.`NAME`) AS `NAME`\n"
+        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`\n"
+        + "NATURAL INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `D2`";
+    sql("select * from dept natural join dept as d2")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(natural);
+    sql(natural).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
+
+    final String threeWay = "SELECT COALESCE(COALESCE(`DEPT`.`DEPTNO`, `D2`.`DEPTNO`),"
+        + " `D3`.`DEPTNO`) AS `DEPTNO`,"
+        + " `DEPT`.`NAME`, `D2`.`NAME` AS `NAME0`, `D3`.`NAME` AS `NAME1`\n"
+        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`\n"
+        + "INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `D2` USING (`DEPTNO`)\n"
+        + "INNER JOIN `CATALOG`.`SALES`.`DEPT` AS `D3` USING (`DEPTNO`)";
+    sql("select * from dept join dept as d2 using (deptno)"
+        + " join dept as d3 using (deptno)")
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true))
+        .rewritesTo(threeWay);
+    sql(threeWay).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7880">[CALCITE-7880]
+   * Unqualified common column of JOIN USING has the left column's type,
+   * so arithmetic on it can overflow</a>.
+   *
+   * <p>A common column has the same widened type with and without
+   * identifier expansion enabled. */
+  @Test void testJoinUsingMixedNumericCommonColumn() {
+    final String from = " from (values (cast(2147483647 as integer))) as l(k)"
+        + " join (values (cast(2147483647 as bigint))) as r(k) using (k)";
+    sql("select k" + from).columnType("BIGINT NOT NULL");
+    sql("select k" + from)
+        .withValidatorIdentifierExpansion(false)
+        .columnType("BIGINT NOT NULL");
+    sql("select k + 1" + from)
+        .withValidatorIdentifierExpansion(true)
+        .columnType("BIGINT NOT NULL");
   }
 
   /** Tests that an unqualified common column in ORDER BY is valid for
@@ -6897,6 +7536,30 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         + " VARCHAR(10) NOT NULL NAME,"
         + " INTEGER NOT NULL BONUS) NOT NULL";
     sql(sql3).type(type3);
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7940">[CALCITE-7940]
+   * AssertionError when selecting a common column of three tables joined with USING</a>. */
+  @Test void testJoinUsingThreeWayCommonColumn() {
+    sql("select deptno from emp\n"
+        + "join dept using (deptno)\n"
+        + "join dept as d2 using (deptno)").ok();
+    sql("select deptno from emp\n"
+        + "full join dept using (deptno)\n"
+        + "join dept as d2 using (deptno)").ok();
+    sql("select deptno from emp\n"
+        + "natural join dept\n"
+        + "natural join dept as d2").ok();
+    sql("select deptno, count(*) from emp\n"
+        + "join dept using (deptno)\n"
+        + "join dept as d2 using (deptno)\n"
+        + "group by deptno\n"
+        + "order by deptno").ok();
+    // Inputs that wrap a table
+    sql("select deptno from emp\n"
+        + "join dept as d tablesample bernoulli(50) using (deptno)\n"
+        + "join unnest(array[10]) as u (deptno) using (deptno)").ok();
   }
 
   @Test void testWhere() {
@@ -8390,6 +9053,17 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         .fails("(?s).*Unknown identifier '\\*'.*");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8023">[CALCITE-8023]
+   * SqlValidatorImpl throws UnsupportedOperationException for GROUP BY DISTINCT
+   * GROUPING SETS starting with an empty set</a>. */
+  @Test void testNestedGroupingSetsWithEmptySet() {
+    sql("select count(*) from emp\n"
+        + "group by distinct grouping sets ((), (deptno))").ok();
+    sql("select count(*) from emp\n"
+        + "group by grouping sets (grouping sets ((), (deptno)))").ok();
+  }
+
   @Test void testRollup() {
     // DEPTNO is not null in database, but rollup introduces nulls
     sql("select deptno, count(*) as c, sum(sal) as s\n"
@@ -8567,6 +9241,72 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     // causes us to flag the intermediate level
     sql("select sum(^max(min(empno))^) from emp")
         .fails(ERR_NESTED_AGG);
+  }
+
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7744">[CALCITE-7744]</a>
+   * ORDER BY agg(col) on a query where an alias shadows col produces an invalid
+   * plan containing an aggregate call in a Project. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "^max(sal)^",
+      "^max(sal)^ desc",
+      "sal + ^max(sal)^",
+      "^sum(sal + 1)^",
+      "^max(1 + sal)^",
+      "^max(sal + sal)^",
+      "^max(\"SAL\")^ nulls last"
+  })
+  void testOrderByAggregateAliasShadowingRejected(String orderBy) {
+    final String error = "Aggregate expressions cannot be nested: 'SAL' is a "
+        + "SELECT-list alias for an aggregate expression";
+    sql("select max(sal) as sal, deptno, job from emp\n"
+        + "group by deptno, job order by " + orderBy)
+        .fails(error);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "^max(sal)^",
+      "^max(2 * sal)^",
+      "case when true then ^sum(sal + 1)^ else 0 end"
+  })
+  void testOrderByAliasRejectsAggregateExpressions(String orderBy) {
+    sql("select max(sal) + 1 as sal, deptno, job from emp\n"
+        + "group by deptno, job order by " + orderBy)
+        .fails("Aggregate expressions cannot be nested: 'SAL' is a "
+            + "SELECT-list alias for an aggregate expression");
+  }
+
+  @Test void testOrderByAggregateAliasFilterRejected() {
+    sql("select max(sal) as sal, deptno, job from emp\n"
+        + "group by deptno, job order by count(*) filter (where ^sal > 1000^)")
+        .fails("FILTER must not contain aggregate expression");
+    sql("select max(sal) as m, deptno, job from emp\n"
+        + "group by deptno, job order by max(sal)").ok();
+  }
+
+  @Test void testOrderByAggregateAliasWithinDistinctRejected() {
+    sql("select max(sal) as m, deptno from emp group by deptno\n"
+        + "order by ^sum(sal)^ within distinct (m)")
+        .fails("WITHIN DISTINCT must not contain aggregate expression");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "select deptno in (select deptno from dept) as b from emp order by b",
+      "select exists (select 1 from dept d where d.deptno = e.deptno) as b "
+          + "from emp e order by b",
+      "select sal > all (select sal from emp) as b from emp order by b",
+      "select sal + ? as x from emp order by x + 1",
+      "select current_date as d, empno from emp order by d",
+      "select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3 + 1",
+      "select (select min(deptno) from dept) as b from emp order by b",
+      "select sal + ? as x from emp order by 1 desc",
+      "select current_timestamp as d, empno from emp order by 1",
+      "select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3"
+  })
+  void testOrderByAliasPreservesValidatedExpressions(String query) {
+    sql(query).ok();
   }
 
   @Test void testNestedAggOver() {
@@ -9225,6 +9965,262 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         .withConformance(SqlConformanceEnum.STRICT_2003)
         .fails("Lambda closure is not allowed in this conformance: "
             + "reference to 'X' from enclosing scope");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7933">[CALCITE-7933]
+   * Correlated subqueries with lambdas that capture columns are incorrectly
+   * compiled</a>. A lambda body is evaluated for each element of an array,
+   * so it cannot contain an aggregate or a windowed aggregate. */
+  @Test void testAggregateInLambda() {
+    final SqlValidatorFixture s = fixture()
+        .withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
+    final String aggError =
+        "Aggregate expression is illegal in lambda expression";
+    s.withSql("select \"EXISTS\"(array[1, 2], e -> e = ^max(deptno)^)\n"
+            + "from emp")
+        .fails(aggError);
+    s.withSql("select deptno,\n"
+            + "  \"EXISTS\"(array[1, 2], e -> e = ^grouping(deptno)^)\n"
+            + "from emp group by deptno")
+        .fails(aggError);
+    s.withSql("select deptno from emp group by deptno\n"
+            + "having \"EXISTS\"(array[1, 2], e -> e = ^count(*)^)")
+        .fails(aggError);
+    // The aggregate is in the inner lambda of a nested lambda
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> \"EXISTS\"(array[3], f -> f = ^min(deptno)^))\n"
+            + "from emp")
+        .fails(aggError);
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> e = ^sum(deptno) over ()^)\n"
+            + "from emp")
+        .fails("Windowed aggregate expression is illegal in lambda expression");
+
+    // The lambda is in the argument of an aggregate
+    s.withSql("select max(\"EXISTS\"(array[deptno], e -> e = empno)) from emp")
+        .ok();
+    // In an aggregate query, the parameter is a row, and the lambda reads
+    // one of its fields
+    s.withSql("select deptno,\n"
+            + "  \"EXISTS\"(array[row(1, 2)], r -> r.expr$0 = 1)\n"
+            + "from emp group by deptno")
+        .ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7933">[CALCITE-7933]
+   * Correlated subqueries with lambdas that capture columns are incorrectly
+   * compiled</a>. A lambda body cannot contain a sub-query. */
+  @Test void testSubQueryInLambda() {
+    final SqlValidatorFixture s = fixture()
+        .withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
+    final String error = "Sub-query is illegal in lambda expression";
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> e = ^(select max(deptno) from dept)^)\n"
+            + "from emp")
+        .fails(error);
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> e in (^select deptno from dept^))\n"
+            + "from emp")
+        .fails(error);
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> e in (^select deptno from dept union select 1^))\n"
+            + "from emp")
+        .fails(error);
+    // The sub-query reads the lambda parameter
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> exists ^(select 1 from dept where deptno = e)^)\n"
+            + "from emp")
+        .fails(error);
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> ^(select count(*) from dept where deptno = e)^ = 2)\n"
+            + "from emp")
+        .fails(error);
+    // The sub-query reads a column of the enclosing query
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> e = ^(select max(deptno) from dept"
+            + " where deptno <= emp.deptno)^)\n"
+            + "from emp")
+        .fails(error);
+    // The sub-query is in the array argument of the inner lambda
+    s.withSql("select \"EXISTS\"(array[1, 2],\n"
+            + "  e -> \"EXISTS\"(array(^select deptno from dept^), f -> f = e))\n"
+            + "from emp")
+        .fails(error);
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2],"
+            + " e -> e in (^select deptno from dept^))")
+        .fails(error);
+
+    // The sub-query is in the array argument, not in the lambda body
+    s.withSql("select \"EXISTS\"(array(select deptno from dept), e -> e = 10)\n"
+            + "from emp")
+        .ok();
+    // The lambda is in a sub-query
+    s.withSql("select (select count(*) from dept\n"
+            + "  where \"EXISTS\"(array[deptno], e -> e = emp.deptno))\n"
+            + "from emp")
+        .ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7941">[CALCITE-7941]
+   * Lambda expressions in ORDER BY positions do not support column
+   * references</a>. A lambda in an ORDER BY item can read columns, and select
+   * items by alias. The validator replaces an alias with its select item, so
+   * the select item must be legal in a lambda body. */
+  @Test void testLambdaInOrderBy() {
+    final SqlValidatorFixture s = fixture()
+        .withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = deptno)")
+        .ok();
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = emp.deptno)")
+        .ok();
+    // The lambda reads a select item by alias
+    s.withSql("select empno + 1 as x from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = x)")
+        .ok();
+    // The inner lambda reads a column
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[array[1]],"
+            + " a -> \"EXISTS\"(a, e -> e = deptno))")
+        .ok();
+    s.withSql("select empno from emp union all select deptno from dept\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = empno)")
+        .ok();
+    // The lambda reads a GROUP BY column, and a column that is not grouped
+    s.withSql("select deptno from emp group by deptno\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = deptno)")
+        .ok();
+    s.withSql("select deptno from emp group by deptno\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = ^empno^)")
+        .fails("Expression 'EMP.EMPNO' is not being grouped");
+    // With DISTINCT, ORDER BY can read only the select items
+    s.withSql("select distinct deptno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = ^empno^)")
+        .fails("Expression 'EMP.EMPNO' is not in the select clause");
+
+    // The lambda reads only its parameter
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = 1) desc")
+        .ok();
+    // The parameter has the same name as a select item
+    s.withSql("select empno as e from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = 1)")
+        .ok();
+    // The parameter is a row, and the lambda reads one of its fields
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[row(1, 2)], r -> r.expr$0 = 1)")
+        .ok();
+    // The inner lambda reads a parameter of the outer lambda
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[array[1]],"
+            + " a -> \"EXISTS\"(a, e -> e = cardinality(a)))")
+        .ok();
+    // The array argument is a column; the lambda reads only its parameter
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[deptno], e -> e = 1)")
+        .ok();
+
+    // ORDER BY references a select item by alias, or by ordinal
+    s.withSql("select empno, \"EXISTS\"(array[1, 2], e -> e = deptno) as r\n"
+            + "from emp order by r")
+        .ok();
+    s.withSql("select empno, \"EXISTS\"(array[1, 2], e -> e = deptno) as r\n"
+            + "from emp order by 2")
+        .ok();
+    // The lambda is in a sub-query
+    s.withSql("select empno from emp\n"
+            + "order by (select \"EXISTS\"(array[1, 2], e -> e = emp.deptno))")
+        .ok();
+    // The lambda is in the ORDER BY of a window
+    s.withSql("select empno,\n"
+            + "  row_number() over (order by \"EXISTS\"(array[1, 2], e -> e = deptno))\n"
+            + "from emp")
+        .ok();
+
+    // The alias of an aggregate, a windowed aggregate, or a sub-query
+    // would bring it into the lambda body
+    s.withSql("select deptno, count(*) as c from emp group by deptno\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = ^c^)")
+        .fails("Aggregate expression is illegal in lambda expression");
+    s.withSql("select empno, row_number() over (order by empno) as r from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = ^r^)")
+        .fails("Windowed aggregate expression is illegal in lambda expression");
+    s.withSql("select (select max(deptno) from dept) as m from emp\n"
+            + "order by \"EXISTS\"(array[1, 2], e -> e = ^m^)")
+        .fails("Sub-query is illegal in lambda expression");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7984">[CALCITE-7984]
+   * Lambda in ORDER BY rejects a function without parentheses</a>. Such a
+   * function looks like an identifier, but it is not a column, so a lambda in
+   * ORDER BY can call it. {@code UdfTest#testNiladicUdfInLambdaInOrderBy}
+   * tests a user-defined function. */
+  @Test void testNiladicFunctionInLambdaInOrderBy() {
+    final SqlValidatorFixture s = fixture()
+        .withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2],"
+            + " e -> e < extract(year from current_date))")
+        .ok();
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array['a'], e -> e = user)")
+        .ok();
+    // The function is in the body of an inner lambda
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[array[1]],"
+            + " a -> \"EXISTS\"(a, e -> e < extract(year from current_date)))")
+        .ok();
+    // PI is a constant; the default conformance allows it without parentheses
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1.0], e -> e < pi)")
+        .ok();
+    // A conformance that requires parentheses for PI still rejects it
+    s.withConformance(SqlConformanceEnum.STRICT_2003)
+        .withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1.0], e -> e < ^pi^)")
+        .fails("No match found for function signature PI\\(\\)");
+    // A conformance where a lambda cannot read columns still allows such a
+    // function
+    s.withConformance(SqlConformanceEnum.STRICT_2003)
+        .withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1, 2],"
+            + " e -> e < extract(year from current_date))")
+        .ok();
+    // A quoted identifier is a name, not a function, and EMP has no such column
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array['a'], e -> e = ^\"USER\"^)")
+        .fails("Column 'USER' not found in any table");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7984">[CALCITE-7984]
+   * Lambda in ORDER BY rejects a function without parentheses</a>. The fix
+   * applies only if the name is in a lambda in ORDER BY, is not a column, and
+   * is a function without parentheses. If one of these does not hold, the
+   * behavior is unchanged. */
+  @Test void testNiladicFunctionInLambdaInOrderByLimits() {
+    final SqlValidatorFixture s = fixture()
+        .withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
+    // 1. Not in a lambda in ORDER BY: the fix does not apply
+    s.withSql("select empno from emp\n"
+            + "order by extract(year from current_date)")
+        .ok();
+    s.withSql("select \"EXISTS\"(array[1],"
+            + " e -> e < extract(year from current_date))\n"
+            + "from emp")
+        .ok();
+    // 2. The name is a column or an alias: the lookup succeeds, so the fix
+    // does not apply. lambda.iq tests a column and an alias named PI.
+    // 3. The name is not a function: the column is still not found
+    s.withSql("select empno from emp\n"
+            + "order by \"EXISTS\"(array[1], e -> e < ^foo^)")
+        .fails("Column 'FOO' not found in any table");
   }
 
   /** Test case for
@@ -10189,6 +11185,155 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     sql("select * from (SELECT ARRAY['banana'] as fruits) as t, UNNEST(t.fruits)")
         .type("RecordType(CHAR(6) NOT NULL ARRAY NOT NULL FRUITS, "
             + "CHAR(6) NOT NULL EXPR$0) NOT NULL").ok();
+
+    // Test case for [CALCITE-7791] UNNEST of a single-field ROW array loses
+    // the field name when aliased. The field name "A" survives
+    // star-expansion. The alias "D" still names the column and
+    // qualifies the field.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d")
+        .type("RecordType(INTEGER NOT NULL A) NOT NULL");
+    sql("select d, d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d")
+        .type("RecordType(INTEGER NOT NULL D, INTEGER NOT NULL A) NOT NULL");
+
+    // A sub-query operand keeps the field name as well.
+    sql("select *\n"
+        + "from unnest(\n"
+        + "  (select cast(array[row(1)] as row(a integer) array)\n"
+        + "   from (values (1)))) as d")
+        .type("RecordType(INTEGER NOT NULL A) NOT NULL");
+
+    // WITH ORDINALITY keeps the field name and the alias still
+    // names the data column.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as d")
+        .type("RecordType(INTEGER NOT NULL A, INTEGER NOT NULL ORDINALITY) NOT NULL");
+    sql("select d, d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as d")
+        .type("RecordType(INTEGER NOT NULL D, INTEGER NOT NULL A) NOT NULL");
+    // Sub-query operand with WITH ORDINALITY: alias names the data column.
+    sql("select d\n"
+        + "from unnest(\n"
+        + "  (select cast(array[row(1)] as row(a integer) array)\n"
+        + "   from (values (1))))\n"
+        + "  with ordinality as d")
+        .type("RecordType(INTEGER NOT NULL D) NOT NULL");
+    // USING (d) with WITH ORDINALITY: alias resolves, output keeps field names.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as d\n"
+        + "join (values (1)) as t (d) using (d)")
+        .type("RecordType(INTEGER NOT NULL A, INTEGER NOT NULL ORDINALITY) NOT NULL");
+    // Correlated lateral: d, d.a, and d.ordinality all resolve.
+    sql("select d, d.a, d.ordinality\n"
+        + "from (values (array[row(1)])) as s (x),\n"
+        + "  lateral unnest(cast(s.x as row(a integer) array))\n"
+        + "  with ordinality as d")
+        .type("RecordType(INTEGER NOT NULL D, INTEGER NOT NULL A,"
+            + " INTEGER NOT NULL ORDINALITY) NOT NULL");
+    // Alias equals ORDINALITY: unqualified name resolves to the INTEGER
+    // ordinality column, not the VARCHAR data column. The VARCHAR data field
+    // makes the two columns distinguishable and pins the getField lookup order.
+    sql("select ordinality\n"
+        + "from unnest(cast(array[row('x')] as row(a varchar(1)) array))\n"
+        + "  with ordinality as ordinality")
+        .type("RecordType(INTEGER NOT NULL ORDINALITY) NOT NULL");
+
+    // On the null-generating side of an outer join, the alias and the field
+    // are nullable.
+    sql("select d, d.a\n"
+        + "from dept\n"
+        + "left join unnest(cast(array[row(1)] as row(a integer) array)) as d on true")
+        .type("RecordType(INTEGER D, INTEGER A) NOT NULL");
+    sql("select d, d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "right join dept on true")
+        .type("RecordType(INTEGER D, INTEGER A) NOT NULL");
+    sql("select d, d.a\n"
+        + "from dept\n"
+        + "left join unnest(cast(array[row(1)] as row(a integer) array)) with ordinality as d on true")
+        .type("RecordType(INTEGER D, INTEGER A) NOT NULL");
+    sql("select d, d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) with ordinality as d\n"
+        + "right join dept on true")
+        .type("RecordType(INTEGER D, INTEGER A) NOT NULL");
+
+    // The element's field name is generated (EXPR$0), not declared, so the
+    // alias names the column, as it does for any other single-column UNNEST.
+    sql("select * from unnest(array[row(1)]) as d")
+        .type("RecordType(INTEGER NOT NULL D) NOT NULL");
+    sql("select * from unnest(array[row(1)]) with ordinality as d")
+        .type("RecordType(INTEGER NOT NULL D, INTEGER NOT NULL ORDINALITY) NOT NULL");
+    sql("select *\n"
+        + "from unnest(\n"
+        + "  (select array[row(1)] from (values (1)))) as d")
+        .type("RecordType(INTEGER NOT NULL D) NOT NULL");
+    // Two such UNNESTs keep distinct column names, so NATURAL JOIN has no
+    // common column and is a cross join.
+    sql("select * from unnest(array[row(1)]) as a\n"
+        + "natural join unnest(array[row(2)]) as b")
+        .type("RecordType(INTEGER NOT NULL A, INTEGER NOT NULL B) NOT NULL");
+
+    // Edge case: generated names are recognized by their "EXPR$" prefix, so a
+    // declared field whose name starts with "EXPR$" is treated as generated
+    // and the alias names the column.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(\"EXPR$x\" integer) array)) as d")
+        .type("RecordType(INTEGER NOT NULL D) NOT NULL");
+
+    // Workaround: a column list renames the column, so 'AS d (d)' makes the
+    // alias the column name again.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d (d)")
+        .type("RecordType(INTEGER NOT NULL D) NOT NULL");
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as d (d, o)")
+        .type("RecordType(INTEGER NOT NULL D, INTEGER NOT NULL O) NOT NULL");
+
+    // UNNEST MULTISET gets the same treatment.
+    sql("select *\n"
+        + "from unnest(cast(multiset[row(1)] as row(a integer) multiset)) as d")
+        .type("RecordType(INTEGER NOT NULL A) NOT NULL");
+
+    // NATURAL JOIN matches the field name "A", not the alias "D". USING accepts
+    // either name.
+    // A column named after the alias does not count as a match.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "natural join (select 1 as a) as t")
+        .type("RecordType(INTEGER NOT NULL A) NOT NULL");
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "natural join (select 1 as d) as t")
+        .type("RecordType(INTEGER NOT NULL A, INTEGER NOT NULL D) NOT NULL");
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "join (values (1)) as t (a) using (a)")
+        .type("RecordType(INTEGER NOT NULL A) NOT NULL");
+    // USING (d) matches the alias, and the output column is named A.
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "join (values (1)) as t (d) using (d)")
+        .type("RecordType(INTEGER NOT NULL A) NOT NULL");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>Under {@link SqlConformanceEnum#PRESTO} or
+   * {@link SqlConformanceEnum#BIG_QUERY}, the struct element is not
+   * expanded into columns, so the alias renames the single ROW column
+   * instead of naming one of its fields. */
+  @Test void testUnnestSingleFieldRowUnexpanded() {
+    sql("select *\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d")
+        .withConformance(SqlConformanceEnum.PRESTO)
+        .type("RecordType(RecordType(INTEGER NOT NULL A) NOT NULL D) NOT NULL");
   }
 
   @Test void testCorrelationJoin() {
@@ -10555,6 +11700,219 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
             + "ORDER BY `EXPR$0`.`EMPNO`");
   }
 
+  /** Tests that a pipe operator's expressions are checked for rolled-up
+   * columns, as the clauses of the {@code SELECT} they stand for are. */
+  @Test void testPipeRolledUpColumn() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    // |> WHERE rejects a rolled-up column of the enclosing query as a
+    // standard sub-query does.
+    sql("select empno from emp_r as e\n"
+        + "where exists (from dept |> where deptno = ^e.slackingmin^)")
+        .withConformance(lenient)
+        .fails("Rolled up column 'SLACKINGMIN' is not allowed in EQUALS");
+    // A column that is not rolled up is fine.
+    sql("select empno from emp_r as e\n"
+        + "where exists (from dept |> where deptno = e.deptno)")
+        .withConformance(lenient)
+        .ok();
+  }
+
+  /** Tests that a pipeline is checked for stream/relation modality. */
+  @Test void testPipeModality() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    // "FROM orders" is "SELECT * FROM orders", which cannot read a stream.
+    sql("from ^orders^")
+        .withConformance(lenient)
+        .fails("Cannot convert stream 'ORDERS' to relation");
+    // A pipeline read as a relation cannot read a stream.
+    sql("select * from (select stream * from orders\n"
+        + "^|> where productid = 1^)")
+        .withConformance(lenient)
+        .fails("Cannot convert stream 'EXPR\\$0' to relation");
+  }
+
+  @Test void testPipeSyntaxType() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    sql("from emp")
+        .withConformance(lenient)
+        .type(EMP_RECORD_TYPE);
+    sql("from emp |> where deptno = 10")
+        .withConformance(lenient)
+        .type(EMP_RECORD_TYPE);
+    sql("select ename, sal from emp |> where sal > 100")
+        .withConformance(lenient)
+        .type("RecordType(VARCHAR(20) NOT NULL ENAME, INTEGER NOT NULL SAL)"
+            + " NOT NULL");
+  }
+
+  @Test void testPipeSyntaxScope() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    // |> WHERE cannot see table aliases in SELECT.
+    sql("select * from emp as e |> where ^e^.deptno = 10")
+        .withConformance(lenient)
+        .fails("Table 'E' not found");
+    // Table aliases in FROM stay visible through a chain of |> WHERE.
+    sql("from emp as e |> where e.deptno = 10 |> where e.sal > 1000")
+        .withConformance(lenient)
+        .ok();
+    // |> WHERE can see both CTEs and table aliases in FROM.
+    sql("with e as (select * from emp)\n"
+        + "from e as x |> where x.deptno in (select deptno from e)")
+        .withConformance(lenient)
+        .ok();
+    sql("with e as (select * from emp)\n"
+        + "select * from e order by empno |> where deptno in (select deptno from e)")
+        .withConformance(lenient)
+        .ok();
+    // |> WHERE cannot see CTEs of a WITH in parentheses.
+    sql("(with e as (select * from emp) select * from emp)\n"
+        + "|> where deptno in (select deptno from ^e^)")
+        .withConformance(lenient)
+        .fails("Object 'E' not found");
+    sql("(with e as (select * from emp) select * from emp) order by empno\n"
+        + "|> where deptno in (select deptno from ^e^)")
+        .withConformance(lenient)
+        .fails("Object 'E' not found");
+    sql("(with dept as (select 1 as x from emp) select * from emp)\n"
+        + "|> where deptno in (select dept.deptno from dept)")
+        .withConformance(lenient)
+        .ok();
+  }
+
+  /** Tests a pipe query used as an expression sub-query: the operand of
+   * {@code EXISTS} or {@code IN}, or a scalar sub-query. Such a query is
+   * validated in a scope of its own, so nothing that walks the enclosing
+   * query's expressions may descend into it. */
+  @Test void testPipeQueryAsSubQuery() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    sql("select ename, (select name from dept |> where deptno = 10) as dn\n"
+        + "from emp")
+        .withConformance(lenient)
+        .type("RecordType(VARCHAR(20) NOT NULL ENAME, VARCHAR(10) DN)"
+            + " NOT NULL");
+    // An unknown column inside the sub-query is still reported, and the
+    // sub-query's columns are not visible outside it.
+    sql("select * from emp\n"
+        + "where exists (from dept |> where ^nonexistent^ = 1)")
+        .withConformance(lenient)
+        .fails("Column 'NONEXISTENT' not found in any table");
+    sql("select * from emp where exists (from dept) and ^name^ = 'x'")
+        .withConformance(lenient)
+        .fails("Column 'NAME' not found in any table");
+    // The usual arity rules apply; DEPT has two columns.
+    sql("select * from emp where ^deptno in (from dept^)")
+        .withConformance(lenient)
+        .fails("Values passed to IN operator must have compatible types");
+    sql("select ^(from dept |> where deptno = 10)^ from emp")
+        .withConformance(lenient)
+        .fails("Cannot apply '\\$SCALAR_QUERY' to arguments of type.*");
+    // A set operation whose first query is in pipe syntax reports a type
+    // mismatch at that query, which has no select list to point into.
+    sql("^(select slacker from emp |> where slacker)^\n"
+        + "union all select hiredate from emp")
+        .withConformance(lenient)
+        .fails("Type mismatch in column 1 of UNION ALL");
+  }
+
+  /** Tests that implicit type coercion applies to a query in pipe syntax as
+   * it does to the equivalent SELECT. */
+  @Test void testPipeQueryTypeCoercion() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    sql("(from dept) union all select name, deptno from dept")
+        .withConformance(lenient)
+        .type("RecordType(VARCHAR NOT NULL DEPTNO,"
+            + " VARCHAR NOT NULL NAME) NOT NULL");
+    sql("select 'a' as x union all (select deptno from dept |> where true)")
+        .withConformance(lenient)
+        .type("RecordType(VARCHAR NOT NULL X) NOT NULL");
+  }
+
+  /** Tests a query in pipe syntax as the operand of the {@code ARRAY} and
+   * {@code MAP} query constructors. */
+  @Test void testPipeQueryInArrayAndMap() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    sql("select array(select ename from emp |> where deptno = 10)\n"
+        + "from dept")
+        .withConformance(lenient)
+        .columnType("VARCHAR(20) NOT NULL ARRAY NOT NULL");
+    sql("select map(from dept |> where deptno = 10) from emp")
+        .withConformance(lenient)
+        .columnType("(INTEGER NOT NULL, VARCHAR(10) NOT NULL) MAP NOT NULL");
+  }
+
+  @Test void testPipeQueryAsInsertSource() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    // The validator looks up the scope of an INSERT source that is not a
+    // SELECT, so a pipe query must have one.
+    sql("insert into emp from emp |> where deptno = 10")
+        .withConformance(lenient)
+        .ok();
+    sql("insert into emp (from emp |> where deptno = 10)")
+        .withConformance(lenient)
+        .ok();
+  }
+
+  @Test void testPipeWhereBaseQueries() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    sql("table emp |> where deptno = 10")
+        .withConformance(lenient)
+        .type(EMP_RECORD_TYPE);
+    // The validator rewrites the sub-query's ORDER BY into a different node,
+    // which replaces the FROM query's operand.
+    sql("from (select * from emp order by empno)")
+        .withConformance(lenient)
+        .type(EMP_RECORD_TYPE);
+  }
+
+  @Test void testPipeValidationErrors() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    sql("from ^nonexistent^ |> where x = 1")
+        .withConformance(lenient)
+        .fails("Object 'NONEXISTENT' not found");
+    sql("from emp |> where deptno = 10 |> where ^nonexistent^ = 1")
+        .withConformance(lenient)
+        .fails("Column 'NONEXISTENT' not found in any table");
+    sql("from emp |> where ^empno^")
+        .withConformance(lenient)
+        .fails("WHERE clause must be a condition");
+    sql("from emp |> where ^count(*)^ > 1")
+        .withConformance(lenient)
+        .fails("Aggregate expression is illegal in WHERE clause");
+    sql("from emp |> where ^rank() over (order by sal)^ = 1")
+        .withConformance(lenient)
+        .fails("Windowed aggregate expression is illegal in WHERE clause");
+    sql("from emp, dept |> where ^deptno^ = 10")
+        .withConformance(lenient)
+        .fails("Column 'DEPTNO' is ambiguous");
+    sql("select ename from emp |> where ^empno^ > 1")
+        .withConformance(lenient)
+        .fails("Column 'EMPNO' not found in any table");
+    sql("from emp as e |> where e.^nonexistent^ = 1")
+        .withConformance(lenient)
+        .fails("Column 'NONEXISTENT' not found in table 'E'");
+  }
+
+  /** Tests pipe syntax under a conformance level that requires a
+   * {@code FROM} clause, which an operator's surrogate SELECT has:
+   * a {@link org.apache.calcite.sql.SqlPipeInput}. */
+  @Test void testPipeUnderFromRequiredConformance() {
+    final SqlConformance fromRequired =
+        new SqlDelegatingConformance(SqlConformanceEnum.STRICT_2003) {
+          @Override public boolean isPipeSyntaxAllowed() {
+            return true;
+          }
+        };
+    assertThat(fromRequired.isFromRequired(), is(true));
+    sql("from dept |> where deptno = 10")
+        .withConformance(fromRequired)
+        .type("RecordType(INTEGER NOT NULL DEPTNO, VARCHAR(10) NOT NULL NAME)"
+            + " NOT NULL");
+    // A SELECT that the user writes without a FROM clause is still rejected.
+    sql("^select 1^")
+        .withConformance(fromRequired)
+        .fails("SELECT must have a FROM clause");
+  }
+
   @Test void testCollectionTable() {
     sql("select * from table(ramp(3))")
         .type("RecordType(INTEGER NOT NULL I) NOT NULL");
@@ -10674,9 +12032,8 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6266">[CALCITE-6266]
    * SqlValidatorException with LATERAL TABLE and JOIN</a>. */
   @Test void testCollectionTableWithLateral3() {
-    // The cause of [CALCITE-6266] was that CROSS JOIN had higher precedence
-    // than ",", and therefore "table(ramp(deptno)" was being associated with
-    // "values".
+    // CROSS JOIN binds tighter than ",", so "table(ramp(deptno))" is joined
+    // with "values"; LATERAL still sees "dept", which is before the comma.
     sql("select *\n"
         + "from dept,\n"
         + "  lateral table(ramp(deptno))\n"
@@ -10700,6 +12057,27 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         + "  lateral (select * from dept where dept.deptno = emp.deptno),\n"
         + "  ^emp^")
         .fails("Duplicate relation name 'EMP' in FROM clause");
+    // LATERAL on the right of a join sees the items on the left of the join
+    // and the items before the comma
+    sql("select *\n"
+        + "from dept,\n"
+        + "  emp cross join lateral (select * from bonus\n"
+        + "    where bonus.ename = emp.ename and bonus.job = dept.name)")
+        .ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7911">[CALCITE-7911]
+   * FROM a, b JOIN c is parsed incorrectly</a>. */
+  @Test void testJoinOnAfterComma() {
+    // "emp, dept join bonus on c" means "emp, (dept join bonus on c)",
+    // so c sees dept and bonus, but not emp
+    sql("select *\n"
+        + "from emp, dept join bonus on dept.name = bonus.job")
+        .ok();
+    sql("select *\n"
+        + "from emp, dept join bonus on ^emp^.ename = bonus.ename")
+        .fails("Table 'EMP' not found");
   }
 
   /** Test case for
@@ -11371,6 +12749,22 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
 
     sql("select dpt.skill.desc from dept_nested as dpt")
         .assertFieldOrigin(is("{CATALOG.SALES.DEPT_NESTED.SKILL.DESC}"));
+  }
+
+  /** Tests that a query written in pipe syntax reports the origins of its
+   * columns, as the {@code SELECT} it stands for does. */
+  @Test void testPipeFieldOrigin() {
+    final SqlConformanceEnum lenient = SqlConformanceEnum.LENIENT;
+    // "FROM dept" is "SELECT * FROM dept", and has its origins.
+    sql("from dept")
+        .withConformance(lenient)
+        .assertFieldOrigin(
+            is("{CATALOG.SALES.DEPT.DEPTNO, CATALOG.SALES.DEPT.NAME}"));
+    // |> WHERE keeps the origins of its input's columns.
+    sql("from dept |> where deptno = 10")
+        .withConformance(lenient)
+        .assertFieldOrigin(
+            is("{CATALOG.SALES.DEPT.DEPTNO, CATALOG.SALES.DEPT.NAME}"));
   }
 
   @Test void testBrackets() {
@@ -13255,10 +14649,22 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     // function when it is not an identifier
     sql("select * from table(tumble(table orders, descriptor(^1+2^), "
         + "interval '2' hour))")
-        .fails("The argument of DESCRIPTOR must be an identifier");
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
     sql("select * from table(tumble(table orders, descriptor(^orders.rowtime^), "
         + "interval '2' hour))")
-        .fails("The argument of DESCRIPTOR must be an identifier");
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
+    sql("select * from table(tumble(table orders, descriptor(^*^), "
+        + "interval '2' hour))")
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
+    // DESCRIPTOR enforces that each argument is an identifier even when the
+    // enclosing function is not a window table function and does not check its
+    // column names itself.
+    sql("select descriptor_consumer(descriptor(ename, deptno)) from emp")
+        .withOperatorTable(MockSqlOperatorTable.standard().extend())
+        .ok();
+    sql("select descriptor_consumer(descriptor(^1 + 2^)) from emp")
+        .withOperatorTable(MockSqlOperatorTable.standard().extend())
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
   }
 
   @Test void testTumbleTableFunction() {
@@ -13428,7 +14834,11 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     // when it is not an identifier
     sql("select * from table(\n"
         + "hop(table orders, descriptor(^1 + 2^), interval '2' hour, interval '1' hour))")
-        .fails("The argument of DESCRIPTOR must be an identifier");
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
+    sql("select * from table(\n"
+        + "hop(table orders, descriptor(rowtime, ^1 + 2^), interval '2' hour, "
+        + "interval '1' hour))")
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
   }
 
   @Test void testSessionTableFunction() {
@@ -13483,6 +14893,10 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     sql("select * from table(\n"
         + "session(TABLE ^tabler_not_exist^, descriptor(rowtime), descriptor(productid), interval '1' hour))")
         .fails("Object 'TABLER_NOT_EXIST' not found");
+    sql("select * from table(\n"
+        + "session(table orders, descriptor(rowtime), "
+        + "descriptor(productid, ^orders.rowtime^), interval '1' hour))")
+        .fails("The argument of DESCRIPTOR must be a simple identifier");
   }
 
   @Test void testStreamTumble() {
@@ -14839,6 +16253,43 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
   }
 
   /**
+   * Tests validation of must-filter columns when a table is aliased with a
+   * column list, {@code AS t (c1, ..., cN)}, which is implemented by
+   * {@link org.apache.calcite.sql.validate.AliasNamespace}. The renaming is
+   * positional, so filter requirements must be preserved ordinal for
+   * ordinal.
+   */
+  @Test void testMustFilterColumnsWithAliasColumnList() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // Aliasing with a column list must not drop the must-filter fields
+    // ("a" renames EMPNO, "c" renames JOB)
+    fixture.withSql("^select * from emp as t(a, b, c, d, e, f, g, h, i)^")
+        .fails(missingFilters("A", "C"));
+    fixture.withSql("^select a, c from emp as t(a, b, c, d, e, f, g, h, i)^")
+        .fails(missingFilters("A", "C"));
+
+    // Filters on the renamed columns are filters on the underlying must-filter columns
+    fixture.withSql("select * from emp as t(a, b, c, d, e, f, g, h, i)\n"
+            + "where a = 1 and c = 'doctor'")
+        .ok();
+
+    // "b" renames the bypass field ENAME; filtering on it defuses the requirement
+    fixture.withSql("select * from emp as t(a, b, c, d, e, f, g, h, i)\n"
+            + "where b = '1'")
+        .ok();
+
+    // An enclosing query can still defuse the propagated requirement
+    fixture.withSql("select * from (\n"
+            + "  select * from emp as t(a, b, c, d, e, f, g, h, i))\n"
+            + "where a = 1 and c = 'doctor'")
+        .ok();
+  }
+
+  /**
    * Tests validation of must-filter columns.
    *
    * <p>If a table that implements
@@ -15049,6 +16500,95 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
             + "  sum(sal) over (order by mgr)\n"
             + "from emp^")
         .fails(missingFilters("JOB"));
+  }
+
+  /**
+   * Tests validation of must-filter columns in set operations.
+   */
+  @Test void testMustFilterColumnsInSetOp() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    final List<String> ops = Arrays.asList("union", "union all", "intersect", "except");
+    for (String op : ops) {
+      // Wrapping a query in a set operation must not drop the operands'
+      // must-filter requirements
+      fixture.withSql("^select empno, job from emp\n"
+              + op + "\n"
+              + "select empno, job from emp^")
+          .fails(missingFilters("EMPNO", "JOB"));
+
+      // Valid if every operand applies the filters itself
+      fixture.withSql("select empno, job from emp\n"
+              + "where empno = 1 and job = 'doctor'\n"
+              + op + "\n"
+              + "select empno, job from emp\n"
+              + "where empno = 2 and job = 'undertaker'")
+          .ok();
+
+      // Valid because an enclosing query can still defuse the propagated
+      // requirement by filtering on the set operation's columns
+      fixture.withSql("select * from (\n"
+              + "select empno, job from emp\n"
+              + op + "\n"
+              + "select empno, job from emp)\n"
+              + "where empno = 1 and job = 'doctor'")
+          .ok();
+
+      // Valid because ENAME is a bypass field of EMP; filtering on it defuses
+      // the requirement inside each operand
+      fixture.withSql("select empno, job from emp where ename = '1'\n"
+              + op + "\n"
+              + "select empno, job from emp where ename = '2'")
+          .ok();
+
+      // Not valid because bypass field ENAME is not filtered in all operands
+      fixture.withSql("^select empno, job from emp where ename = '1'\n"
+              + op + "\n"
+              + "select empno, job from emp^")
+          .fails(missingFilters("EMPNO", "JOB"));
+    }
+  }
+
+  /**
+   * Tests validation of must-filter columns in set operations where one of
+   * the operands has no must-filter requirements. Such an operand must not
+   * prevent the other operands' remnant requirements from being defused by
+   * filtering a bypass field on the set operation's output.
+   */
+  @Test void testMustFilterColumnsInSetOpWithUnrestrictedOperand() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    final List<String> ops = Arrays.asList("union", "union all", "intersect", "except");
+    for (String op : ops) {
+      // Not valid because the remnant requirement on EMP.JOB is not defused
+      fixture.withSql("^select * from (\n"
+              + "select ename from emp where empno = 1\n"
+              + op + "\n"
+              + "select name from bonus) as x^")
+          .fails(missingFilters("JOB"));
+
+      // Valid because ENAME is a bypass field of the only operand that has
+      // requirements (BONUS has none), so filtering on it defuses the remnant
+      // requirement on EMP.JOB
+      fixture.withSql("select * from (\n"
+              + "select ename from emp where empno = 1\n"
+              + op + "\n"
+              + "select name from bonus) as x\n"
+              + "where x.ename = 'doctor'")
+          .ok();
+      fixture.withSql("select * from (\n"
+              + "select name from bonus\n"
+              + op + "\n"
+              + "select ename from emp where empno = 1) as x\n"
+              + "where x.name = 'doctor'")
+          .ok();
+    }
   }
 
   /**
@@ -15404,11 +16944,394 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
         .fails(missingFilters("JOB"));
   }
 
+  /**
+   * Tests that must-filter columns cannot be bypassed by wrapping the
+   * protected table in a construct that transforms its rows (PIVOT,
+   * UNPIVOT, MATCH_RECOGNIZE or a table function) for which the filter
+   * requirement cannot be re-expressed in terms of the output columns.
+   * Validation fails closed: the filters must be applied within the input
+   * query itself.
+   */
+  @Test void testMustFilterColumnsFailClosedForRowTransforms() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // PIVOT
+    fixture.withSql("select * from ^emp^\n"
+            + "pivot (sum(sal) as ss for job in ('CLERK' as c))")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("select * from\n"
+            + "  (select * from emp where empno = 1 and job = 'doctor')\n"
+            + "pivot (sum(sal) as ss for deptno in (10 as d10))")
+        .ok();
+
+    // UNPIVOT
+    fixture.withSql("select * from ^emp^\n"
+            + "unpivot (remuneration\n"
+            + "  for remuneration_type in (comm as 'commission', sal as 'salary'))")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("select * from\n"
+            + "  (select * from emp where empno = 1 and job = 'doctor')\n"
+            + "unpivot (remuneration\n"
+            + "  for remuneration_type in (comm as 'commission', sal as 'salary'))")
+        .ok();
+
+    // MATCH_RECOGNIZE
+    fixture.withSql("select * from ^emp^\n"
+            + "match_recognize (\n"
+            + "  measures A.empno as e\n"
+            + "  pattern (A)\n"
+            + "  define A as A.empno > 0\n"
+            + ") as t")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("select * from\n"
+            + "  (select * from emp where empno = 1 and job = 'doctor')\n"
+            + "match_recognize (\n"
+            + "  measures A.empno as e\n"
+            + "  pattern (A)\n"
+            + "  define A as A.empno > 0\n"
+            + ") as t")
+        .ok();
+
+    // Table functions pass their input tables' rows through (e.g. TUMBLE)
+    fixture.withSql("select * from table(\n"
+            + "^tumble(table emp, descriptor(hiredate), interval '2' hour)^)")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("select * from table(\n"
+            + "tumble((select * from emp where empno = 1 and job = 'doctor'),\n"
+            + "  descriptor(hiredate), interval '2' hour))")
+        .ok();
+  }
+
+  /**
+   * Tests that a must-filter obligation carried out of a subquery (a
+   * "remnant" obligation) can only be defused by filtering a bypass field of
+   * the table instance that produced it, not by filtering a bypass field of
+   * another instance of the same table that happens to carry the same alias.
+   */
+  @Test void testMustFilterRemnantMatchesTableInstance() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // The subquery leaves a remnant obligation on EMP.JOB (JOB is neither
+    // filtered nor selected, but the bypass field ENAME is selected);
+    // filtering ENAME on a second join instance of EMP, aliased "EMP" just
+    // like the table inside the subquery, must not defuse the subquery's
+    // remnant obligation: the filter constrains none of the subquery's rows
+    fixture.withSql("^select x.ename\n"
+            + "from (select ename from emp where empno = 1) as x\n"
+            + "join emp as emp on true\n"
+            + "where emp.ename = 'doctor'^")
+        .fails(missingFilters("JOB"));
+
+    // Filtering the bypass field of the subquery itself defuses the remnant
+    fixture.withSql("select x.ename\n"
+            + "from (select ename from emp where empno = 1) as x\n"
+            + "where x.ename = 'doctor'")
+        .ok();
+
+    // A query whose only outstanding obligation is a remnant imported from a
+    // subquery must propagate it to the top-level check
+    fixture.withSql("^select * from (\n"
+            + "  select sal from (\n"
+            + "    select ename, sal from emp where empno = 1))^")
+        .fails(missingFilters("JOB"));
+  }
+
+  /**
+   * Tests that, when a subquery joins several tables that each leave a
+   * remnant must-filter obligation, filtering the bypass field of one table
+   * defuses only that table's remnant obligation, not the other tables'.
+   */
+  @Test void testMustFilterRemnantMatchesSourceTable() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // The subquery leaves a remnant obligation on EMP.JOB (defusable via the
+    // bypass field ENAME) and another on DEPT.NAME (defusable via the bypass
+    // field DEPTNO). Filtering ENAME must not defuse DEPT.NAME.
+    fixture.withSql("^select * from (\n"
+            + "  select e.ename, d.deptno from emp as e, dept as d\n"
+            + "  where e.empno = 1) as x\n"
+            + "where x.ename = 'doctor'^")
+        .fails(missingFilters("NAME"));
+
+    // Likewise, filtering DEPTNO must not defuse EMP.JOB
+    fixture.withSql("^select * from (\n"
+            + "  select e.ename, d.deptno from emp as e, dept as d\n"
+            + "  where e.empno = 1) as x\n"
+            + "where x.deptno = 10^")
+        .fails(missingFilters("JOB"));
+
+    // Valid because both bypass fields are filtered
+    fixture.withSql("select * from (\n"
+            + "  select e.ename, d.deptno from emp as e, dept as d\n"
+            + "  where e.empno = 1) as x\n"
+            + "where x.ename = 'doctor' and x.deptno = 10")
+        .ok();
+
+    // DEPT.NAME is still a must-filter field of the subquery; filtering the
+    // bypass field ENAME of EMP must not defuse it
+    fixture.withSql("^select * from (\n"
+            + "  select e.ename, d.name from emp as e, dept as d\n"
+            + "  where e.empno = 1 and e.job = 'a') as x\n"
+            + "where x.ename = 'doctor'^")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("select * from (\n"
+            + "  select e.ename, d.name from emp as e, dept as d\n"
+            + "  where e.empno = 1 and e.job = 'a') as x\n"
+            + "where x.name = 'doctor'")
+        .ok();
+  }
+
+  @Test void testMustFilterColumnsInPipeQuery() {
+    final SqlValidatorFixture fixture = fixture()
+        .withConformance(SqlConformanceEnum.LENIENT)
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // "FROM emp" is "SELECT * FROM emp", and requires the same filters.
+    fixture.withSql("^from emp^")
+        .fails(missingFilters("EMPNO", "JOB"));
+
+    // A |> WHERE defuses them, exactly as a WHERE clause does.
+    fixture.withSql("from emp\n"
+            + "|> where empno = 1 and job = 'doctor'")
+        .ok();
+    fixture.withSql("from emp\n"
+            + "^|> where empno = 1^")
+        .fails(missingFilters("JOB"));
+
+    // With two tables in the FROM clause, each contributes the fields at its
+    // own offset in the input table.
+    fixture.withSql("from emp, dept\n"
+            + "|> where empno = 1 and job = 'doctor' and name = 'x'")
+        .ok();
+    fixture.withSql("from emp, dept\n"
+            + "^|> where empno = 1 and job = 'doctor'^")
+        .fails(missingFilters("NAME"));
+
+    // In a pipeline of several steps, each step owes only what the previous
+    // steps have not defused.
+    fixture.withSql("from emp\n"
+            + "|> where empno = 1 and job = 'doctor'\n"
+            + "|> where sal > 1000")
+        .ok();
+    fixture.withSql("from emp\n"
+            + "|> where empno = 1\n"
+            + "|> where job = 'doctor'")
+        .ok();
+    fixture.withSql("from emp\n"
+            + "|> where empno = 1\n"
+            + "^|> where sal > 1000^")
+        .fails(missingFilters("JOB"));
+
+    // A bypass field defuses the requirements in the step that filters it,
+    // and in all later steps.
+    fixture.withSql("from emp\n"
+            + "|> where ename = 'x'\n"
+            + "|> where sal > 1000")
+        .ok();
+    fixture.withSql("from emp\n"
+            + "|> where empno = 1\n"
+            + "|> where ename = 'x'")
+        .ok();
+
+    // With two tables and several steps, each table's fields are found at its
+    // own offset in each step's input, and a bypass field defuses only the
+    // requirements of its own table.
+    fixture.withSql("from emp, dept\n"
+            + "|> where empno = 1 and job = 'doctor'\n"
+            + "|> where name = 'x'")
+        .ok();
+    fixture.withSql("from emp, dept\n"
+            + "|> where empno = 1 and job = 'doctor'\n"
+            + "^|> where sal > 1000^")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("from emp, dept\n"
+            + "|> where name = 'x'\n"
+            + "^|> where empno = 1^")
+        .fails(missingFilters("JOB"));
+    fixture.withSql("from emp, dept\n"
+            + "|> where ename = 'x'\n"
+            + "|> where name = 'y'")
+        .ok();
+    fixture.withSql("from emp, dept\n"
+            + "|> where ename = 'x'\n"
+            + "^|> where sal > 1000^")
+        .fails(missingFilters("NAME"));
+
+    // A pipeline in a sub-query is defused by the enclosing query, and
+    // enforced at the top if it is not.
+    fixture.withSql("select * from (from emp |> where sal > 1000)\n"
+            + "where empno = 1 and job = 'doctor'")
+        .ok();
+    fixture.withSql("^select * from (from emp |> where sal > 1000)^")
+        .fails(missingFilters("EMPNO", "JOB"));
+  }
+
   /** Returns a message that the particular columns are not filtered. */
   private static String missingFilters(String... args) {
     return "SQL statement did not contain filters on the following fields: \\["
         + String.join(", ", new TreeSet<>(Arrays.asList(args)))
         + "\\]";
+  }
+
+  @Test void testMustFilterColumnsInDml() {
+    final SqlValidatorFixture fixture = fixture()
+        .withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK))
+        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // --- INSERT ---
+    fixture.withSql("insert into dept ^select empno, job from emp^")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("insert into dept\n"
+            + "^select empno, ename from emp where empno = 1^")
+        .fails(missingFilters("JOB"));
+    fixture.withSql("insert into dept\n"
+            + "select empno, job from emp\n"
+            + "where empno = 1 and job = 'doctor'")
+        .ok();
+    fixture.withSql("insert into dept\n"
+            + "select empno, job from emp\n"
+            + "where ename = 'doctor'")
+        .ok();
+
+    // --- UPDATE ---
+    fixture.withSql("update emp set sal = 100")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("update emp set sal = 100 where deptno = 10")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("update emp set sal = 100 where empno = 1")
+        .fails(missingFilters("JOB"));
+    fixture.withSql("update emp set sal = 100\n"
+            + "where empno = 1 and job = 'doctor'")
+        .ok();
+    fixture.withSql("update emp set sal = 100 where ename = 'foo'")
+        .ok();
+
+    // --- DELETE ---
+    fixture.withSql("delete from emp")
+        .fails(missingFilters("EMPNO", "JOB"));
+    fixture.withSql("delete from emp where empno = 1")
+        .fails(missingFilters("JOB"));
+    fixture.withSql("delete from emp\n"
+            + "where empno = 1 and job = 'doctor'")
+        .ok();
+    fixture.withSql("delete from emp\n"
+            + "where ename = 'doctor'")
+        .ok();
+
+    // --- MERGE ---
+    fixture.withSql("merge into dept d\n"
+            + "using emp e on d.deptno = e.deptno\n"
+            + "when matched then update set name = e.ename\n"
+            + "when not matched then insert (deptno, name) values (e.deptno, e.ename)")
+        .fails(missingFilters("EMPNO", "JOB", "NAME"));
+    fixture.withSql("merge into dept d\n"
+            + "using (select * from emp where empno = 1 and job = 'doctor') e\n"
+            + "on d.deptno = e.deptno\n"
+            + "when matched then update set name = e.ename\n"
+            + "when not matched then insert (deptno, name) values (e.deptno, e.ename)")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("merge into bonus b\n"
+            + "using (select * from emp where empno = 1 and job = 'doctor') e\n"
+            + "on b.empno = e.empno\n"
+            + "when matched then update set name = e.ename\n"
+            + "when not matched then insert (empno, name) values (e.empno, e.ename)")
+        .ok();
+  }
+
+  @Test void testMustFilterColumnsInExpressionSubQueries() {
+    final SqlValidatorFixture fixture = fixture()
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    // Scalar sub-query in the SELECT list
+    fixture.withSql("select ^(select name from dept)^\n"
+            + "from emp\n"
+            + "where empno = 1 and job = 'doctor'")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("select (select name from dept where name = 'accounting')\n"
+            + "from emp\n"
+            + "where empno = 1 and job = 'doctor'")
+        .ok();
+
+    // Valid because DEPTNO is a bypass field of DEPT
+    fixture.withSql("select (select name from dept where deptno = 1)\n"
+            + "from emp\n"
+            + "where empno = 1 and job = 'doctor'")
+        .ok();
+
+    // Sub-query as an IN operand in the WHERE clause
+    fixture.withSql("select empno, job from emp\n"
+            + "where empno in (^select deptno from dept^) and job = 'doctor'")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("select empno, job from emp\n"
+            + "where empno in (select deptno from dept where name = 'accounting')\n"
+            + "and job = 'doctor'")
+        .ok();
+
+    // Sub-query as an EXISTS operand in the WHERE clause
+    fixture.withSql("select empno, job from emp\n"
+            + "where empno = 1 and exists ^(select name from dept)^\n"
+            + "and job = 'doctor'")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("select empno, job from emp\n"
+            + "where empno = 1\n"
+            + "and exists (select name from dept where name = 'accounting')\n"
+            + "and job = 'doctor'")
+        .ok();
+
+    // Sub-query in VALUES
+    fixture.withSql("insert into bonus (empno, name)\n"
+            + "values (1, ^(select name from dept)^)")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("insert into bonus (empno, name)\n"
+            + "values (1, (select name from dept where name = 'accounting'))")
+        .ok();
+
+    // Sub-query in QUALIFY
+    fixture.withSql("select empno, ename, sum(deptno) over myWindow as sumDeptNo\n"
+            + "from emp WHERE empno > 1 and job = 'doctor'\n"
+            + "window myWindow as (partition by ename order by empno)\n"
+            + "qualify sumDeptNo in (^select deptno from dept^)")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("select empno, ename, sum(deptno) over myWindow as sumDeptNo\n"
+            + "from emp WHERE empno > 1 and job = 'doctor'\n"
+            + "window myWindow as (partition by ename order by empno)\n"
+            + "qualify sumDeptNo in (select deptno from dept where name = 'accounting')")
+        .ok();
+  }
+
+  /**
+   * Tests that a must-filter requirement inside a sub-query used as the
+   * operand of UNNEST (via an ARRAY query constructor) is enforced, rather
+   * than being silently dropped.
+   */
+  @Test void testMustFilterColumnsInUnnestSubQuery() {
+    final SqlValidatorFixture fixture = fixture()
+        .withCatalogReader(MustFilterMockCatalogReader::create);
+
+    fixture.withSql("select * from unnest(array(^select name from dept^))")
+        .fails(missingFilters("NAME"));
+    fixture.withSql("select * from bonus as b\n"
+            + "cross join unnest(array(^select name from dept^))")
+        .fails(missingFilters("NAME"));
+
+    fixture.withSql("select * from unnest(\n"
+            + "array(select name from dept where name = 'accounting'))")
+        .ok();
+    // Valid because DEPTNO is a bypass field of DEPT
+    fixture.withSql("select * from unnest(\n"
+            + "array(select name from dept where deptno = 10))")
+        .ok();
   }
 
   @Test void testAccessingNestedFieldsOfNullableRecord() {
@@ -15463,6 +17386,16 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     // cartesian product of ROLLUP and GROUPING SETS that contains empty group,
     // SUM is nullable
     sql("select sum(sal) as s from emp group by rollup(deptno), grouping sets(empno, ())")
+        .ok()
+        .type("RecordType(INTEGER S) NOT NULL");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8030">[CALCITE-8030]
+   * SqlValidatorUtil.hasEmptyGroup fails to detect empty grouping sets
+   * under GROUP BY DISTINCT</a>. */
+  @Test void testSumNullableWithGroupByDistinct() {
+    sql("select sum(sal) as s from emp group by distinct grouping sets (deptno, ())")
         .ok()
         .type("RecordType(INTEGER S) NOT NULL");
   }
@@ -15587,5 +17520,38 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
     // Struct array + scalar array: all result columns (including struct fields) are nullable.
     sql("select * from unnest(array[(1, 'a'), (2, 'b')], array[10, 20]) as t(p, q, r)")
         .type("RecordType(INTEGER P, CHAR(1) Q, INTEGER R) NOT NULL");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7792">[CALCITE-7792]
+   * Failed namespace validation breaks SqlAdvisorValidator hints and can
+   * overflow the stack in getRowType()</a>.
+   *
+   * <p>After validateImpl() fails, a later getRowType() re-throws the stored
+   * error instead of recursing. */
+  @Test void testNamespaceRethrowsStoredFailure() throws Exception {
+    final String sql = "select * from (select bad_col from emp) as t";
+    final SqlNode topNode = fixture().factory.createParser(sql).parseQuery();
+
+    // Grab the inner SELECT's SqlNode before validation, so we can look up its
+    // namespace after the expected failure.
+    final SqlSelect outerSelect = (SqlSelect) topNode;
+    final SqlCall asCall = (SqlCall) outerSelect.getFrom();
+    final SqlNode innerSelect = asCall.operand(0);
+
+    final SqlValidator validator = fixture().factory.createValidator();
+
+    // First validation attempt fails with a clear error about the bad column.
+    final Exception firstFailure =
+        assertThrows(Exception.class, () -> validator.validate(topNode));
+    assertThat(firstFailure.getMessage(), containsString("BAD_COL"));
+
+    final SqlValidatorNamespace namespace = validator.getNamespace(innerSelect);
+    assertThat(namespace, notNullValue());
+
+    // getRowType() call re-throws the stored error rather than recursing into a null rowType.
+    final Exception secondFailure =
+        assertThrows(Exception.class, namespace::getRowType);
+    assertThat(secondFailure.getMessage(), containsString("BAD_COL"));
   }
 }

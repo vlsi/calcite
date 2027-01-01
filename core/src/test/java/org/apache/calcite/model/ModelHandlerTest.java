@@ -24,6 +24,7 @@ import org.apache.calcite.util.Sources;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -60,6 +61,7 @@ public class ModelHandlerTest {
    * The test ensures/demonstrates that a Schema can be easily parsed/created from a model
    * file (JSON/YAML) without necessitating the creation of complex/heavy objects
    * (e.g., CalciteConnection). */
+  @Tag("modelClassLoading")
   @Test void testPopulateRootSchemaFromURL() throws IOException {
     SchemaPlus root = CalciteSchema.createRootSchema(false, false).plus();
     String mURI =
@@ -179,14 +181,17 @@ public class ModelHandlerTest {
 
   @Test void testStaticFieldRefIsCheckedAgainstClass() {
     // Avatica accepts "ClassName#FIELD" for plugin references; the filter
-    // must reject the class portion regardless of which field is named.
+    // must reject the class portion via the denylist even when its package
+    // is allowlisted.
     SecurityException e =
         assertThrows(SecurityException.class, () ->
-            ClassNameFilter.standard().check(
-                "java.lang.Runtime#anything"));
+            ClassNameFilter.of(ClassNameFilter.DEFAULT_DENYLIST, "java.lang.")
+                .check("java.lang.Runtime#anything"));
     assertThat(e.getMessage(), containsString("java.lang.Runtime"));
+    assertThat(e.getMessage(), containsString("rejected by the denylist"));
   }
 
+  @Tag("modelClassLoading")
   @Test void testLegitFactoryClassIsAllowed() {
     // Sanity: a class outside the denylist passes (no exception).
     ClassNameFilter.standard().check(
@@ -195,6 +200,38 @@ public class ModelHandlerTest {
         "org.apache.calcite.schema.impl.AbstractSchema$Factory");
     ClassNameFilter.standard().check(
         "org.apache.calcite.adapter.jdbc.JdbcSchema$Factory#INSTANCE");
+  }
+
+  @Test void testDefaultAllowlistRejectsModelFunctionClass() {
+    String model = "inline:{"
+        + "  version: '1.0',"
+        + "  defaultSchema: 'X',"
+        + "  schemas: [ {"
+        + "    name: 'X',"
+        + "    functions: [ {"
+        + "      name: 'F',"
+        + "      className: 'org.apache.calcite.runtime.SpatialTypeFunctions',"
+        + "      methodName: '*'"
+        + "    } ]"
+        + "  } ]"
+        + "}";
+    Properties info = new Properties();
+    info.setProperty("model", model);
+    Exception e =
+        assertThrows(Exception.class, () -> {
+          try (Connection ignored =
+                   DriverManager.getConnection("jdbc:calcite:", info)) {
+            // unreachable
+          }
+        });
+    Throwable cause = e;
+    while (cause != null && !(cause instanceof SecurityException)) {
+      cause = cause.getCause();
+    }
+    assertThat("expected a SecurityException in the chain, got " + e,
+        cause, notNullValue());
+    assertThat(requireNonNull(cause, "cause").getMessage(),
+        containsString("rejected by the allowlist"));
   }
 
   @Test void testFactoryMethodsCacheInstances() {
@@ -339,6 +376,40 @@ public class ModelHandlerTest {
     // Assert only that we did not swap in the path-only message.
     assertThat(String.valueOf(e.getMessage()),
         not(containsString("see log of")));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7908">[CALCITE-7908]
+   * ModelHandler should apply the model class-name filter to the JDBC driver
+   * auto-detected from jdbcUrl</a>. */
+  @Test void testJdbcSchemaWithoutDriverChecksDetectedDriver() {
+    final String model = "inline:{"
+        + "  version: '1.0',"
+        + "  defaultSchema: 'SCOTT',"
+        + "  schemas: [ {"
+        + "    type: 'jdbc',"
+        + "    name: 'SCOTT',"
+        + "    jdbcUser: 'SA',"
+        + "    jdbcPassword: '',"
+        + "    jdbcUrl: 'jdbc:hsqldb:res:scott',"
+        + "    jdbcSchema: 'SCOTT'"
+        + "  } ]"
+        + "}";
+    // The model has no jdbcDriver, so the filter must see the driver
+    // that DriverManager picks for the URL
+    final SchemaPlus root = CalciteSchema.createRootSchema(false, false).plus();
+    Throwable e =
+        assertThrows(RuntimeException.class, () ->
+            new ModelHandler(root, model, ClassNameFilter.of("", "org.apache.calcite.")));
+    while (e != null && !(e instanceof SecurityException)) {
+      e = e.getCause();
+    }
+    assertThat("expected SecurityException in chain", e, notNullValue());
+    assertThat(e.getMessage(), containsString("org.hsqldb.jdbc.JDBCDriver"));
+
+    final SchemaPlus root2 = CalciteSchema.createRootSchema(false, false).plus();
+    assertDoesNotThrow(() ->
+        new ModelHandler(root2, model, ClassNameFilter.of("", "org.hsqldb.")));
   }
 
 }

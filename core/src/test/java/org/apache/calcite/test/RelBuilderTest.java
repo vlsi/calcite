@@ -27,11 +27,14 @@ import org.apache.calcite.plan.RelOptCost;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.plan.RelTraitDef;
 import org.apache.calcite.plan.RelTraitSet;
+import org.apache.calcite.plan.hep.HepPlanner;
+import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.rel.EmptyRowTypePolicy;
 import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelDistributions;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Combine;
 import org.apache.calcite.rel.core.Correlate;
@@ -47,9 +50,11 @@ import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
+import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rel.type.StructKind;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCorrelVariable;
 import org.apache.calcite.rex.RexFieldCollation;
@@ -59,12 +64,14 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexNodeAndFieldIndex;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexWindowBounds;
+import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.runtime.CalciteException;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.TableFunction;
 import org.apache.calcite.schema.impl.TableFunctionImpl;
 import org.apache.calcite.schema.impl.ViewTable;
 import org.apache.calcite.schema.impl.ViewTableMacro;
+import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlMatchRecognize;
@@ -100,12 +107,12 @@ import org.apache.calcite.util.TimestampString;
 import org.apache.calcite.util.Util;
 import org.apache.calcite.util.mapping.Mappings;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.FeatureMatcher;
 import org.hamcrest.Matcher;
 import org.junit.jupiter.api.Test;
@@ -114,16 +121,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -152,6 +162,7 @@ import static org.hamcrest.Matchers.hasToString;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -848,6 +859,109 @@ public class RelBuilderTest {
     }
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7953">[CALCITE-7953]
+   * RelBuilder.fields(Iterable&lt;String&gt;) searches the input once per
+   * name, so resolving many fields by name is quadratic</a>. After a join,
+   * the input's field names repeat, and {@code fields} returns the first
+   * field with each name, as {@link RelBuilder#field(String)} does. */
+  @Test void testFieldsByNameAfterJoin() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    builder.scan("EMP")
+        .scan("DEPT")
+        .join(JoinRelType.INNER, builder.literal(true));
+    assertThat(builder.fields(ImmutableList.of("DNAME", "DEPTNO", "LOC")),
+        hasToString("[$9, $7, $10]"));
+    final IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, () ->
+            builder.fields(ImmutableList.of("DNAME", "DEPTNO", "DEPTNO0")));
+    assertThat(e.getMessage(),
+        is("field [DEPTNO0] not found; input fields are: [EMPNO, ENAME, "
+            + "JOB, MGR, HIREDATE, SAL, COMM, DEPTNO, DEPTNO, DNAME, LOC]"));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7953">[CALCITE-7953]
+   * RelBuilder.fields(Iterable&lt;String&gt;) searches the input once per
+   * name, so resolving many fields by name is quadratic</a>. The row type
+   * returns its dynamic star field for a name it does not have, but
+   * {@code fields} throws, as {@link RelBuilder#field(String)} does. */
+  @Test void testFieldsByNameWithDynamicStar() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    builder.scan("EMP");
+    final List<RexNode> projects = new ArrayList<>(builder.fields());
+    projects.add(
+        builder.getRexBuilder().makeNullLiteral(
+            builder.getTypeFactory().createSqlType(SqlTypeName.DYNAMIC_STAR)));
+    final List<String> names =
+        new ArrayList<>(builder.peek().getRowType().getFieldNames());
+    names.add("**");
+    builder.project(projects, names);
+    assertThat(builder.fields(ImmutableList.of("SAL", "ENAME", "**")),
+        hasToString("[$5, $1, $8]"));
+    final IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, () ->
+            builder.fields(ImmutableList.of("SAL", "ENAME", "deptno")));
+    assertThat(e.getMessage(),
+        is("field [deptno] not found; input fields are: " + names));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7953">[CALCITE-7953]
+   * RelBuilder.fields(Iterable&lt;String&gt;) searches the input once per
+   * name, so resolving many fields by name is quadratic</a>. If the last
+   * field is "_extra", the row type returns a field for any name, but
+   * {@code fields} throws for a name it does not have, as
+   * {@link RelBuilder#field(String)} does. */
+  @Test void testFieldsByNameWithExtraField() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    builder.scan("EMP");
+    final List<RexNode> projects = new ArrayList<>(builder.fields());
+    projects.add(builder.field("EMPNO"));
+    final List<String> names =
+        new ArrayList<>(builder.peek().getRowType().getFieldNames());
+    names.add("_extra");
+    builder.project(projects, names);
+    assertThat(builder.fields(ImmutableList.of("SAL", "ENAME", "_extra")),
+        hasToString("[$5, $1, $8]"));
+    final IllegalArgumentException e =
+        assertThrows(IllegalArgumentException.class, () ->
+            builder.fields(ImmutableList.of("SAL", "ENAME", "deptno")));
+    assertThat(e.getMessage(),
+        is("field [deptno] not found; input fields are: " + names));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7953">[CALCITE-7953]
+   * RelBuilder.fields(Iterable&lt;String&gt;) searches the input once per
+   * name, so resolving many fields by name is quadratic</a>.
+   *
+   * <p>The input joins two 50,000-field inputs. Looking up all 100,000 fields
+   * takes about 20 seconds before the fix and 50 milliseconds after. */
+  @Test void testFieldsByNameOnWideInput() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    final int n = 50_000;
+    final List<String> names = new ArrayList<>();
+    for (String prefix : ImmutableList.of("L", "R")) {
+      builder.scan("EMP");
+      final List<RexNode> projects = new ArrayList<>();
+      final List<String> inputNames = new ArrayList<>();
+      for (int i = 0; i < n; i++) {
+        projects.add(builder.field(i % 8));
+        inputNames.add(prefix + i);
+      }
+      builder.project(projects, inputNames);
+      names.addAll(inputNames);
+    }
+    builder.join(JoinRelType.INNER, builder.literal(true));
+    final List<RexNode> fields =
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () ->
+            builder.fields(names));
+    assertThat(fields, hasSize(2 * n));
+    assertThat(fields.get(0), hasToString("$0"));
+    assertThat(fields.get(2 * n - 1), hasToString("$" + (2 * n - 1)));
+  }
+
   @Test void testBadType() {
     final RelBuilder builder = RelBuilder.create(config().build());
     try {
@@ -1288,6 +1402,48 @@ public class RelBuilderTest {
         + "x=[SUM($5) OVER (PARTITION BY $7 ORDER BY $7 RANGE 5 PRECEDING)])\n"
         + "  LogicalTableScan(table=[[scott, EMP]])\n";
     assertThat(f.apply(createBuilder()), hasTree(expected));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8052">[CALCITE-8052]
+   * Window aggregates can return incorrect results when EXCLUDE leaves an
+   * empty frame</a>. */
+  @Test void testProjectOverExcludeNullability() {
+    final RelBuilder b = createBuilder().scan("EMP");
+    final RelBuilder.OverCall over =
+        b.aggregateCall(SqlStdOperatorTable.MAX, b.literal(1)).over().rowsUnbounded();
+    assertThat(over.exclude(RexWindowExclusion.EXCLUDE_CURRENT_ROW)
+        .toRex().getType().isNullable(), is(true));
+    assertThat(over.exclude(RexWindowExclusion.EXCLUDE_TIES)
+        .toRex().getType().isNullable(), is(false));
+  }
+
+  /** Tests that {@link RelBuilder.AggCall#over()} rejects an aggregate call
+   * that has a FILTER, WITHIN DISTINCT keys, a WITHIN GROUP sort or
+   * pre-operands. The windowed call cannot keep them, and if it drops them
+   * the query gives wrong results: for example,
+   * {@code SUM(sal) FILTER (WHERE job = 'CLERK') OVER (PARTITION BY deptno)}
+   * gave the sum of all the salaries in the department. */
+  @Test void testOverRejectsFilterAndSort() {
+    final RelBuilder b = RelBuilder.create(config().build());
+    b.scan("EMP");
+    final Map<String, RelBuilder.AggCall> calls =
+        ImmutableMap.of("FILTER is not supported",
+            b.sum(b.field("SAL"))
+                .filter(b.equals(b.field("JOB"), b.literal("CLERK"))),
+            "WITHIN DISTINCT is not supported",
+            b.sum(b.field("SAL")).unique(b.field("JOB")),
+            "WITHIN GROUP is not supported",
+            b.aggregateCall(SqlStdOperatorTable.LISTAGG, b.field("ENAME"))
+                .sort(b.field("SAL")),
+            "pre-operands are not supported",
+            b.literalAgg(1));
+    calls.forEach((message, call) -> {
+      final IllegalArgumentException e =
+          assertThrows(IllegalArgumentException.class, call::over);
+      assertThat(e.getMessage(),
+          is(message + " in a windowed aggregate call: " + call));
+    });
   }
 
   @Test void testRename() {
@@ -1979,6 +2135,92 @@ public class RelBuilderTest {
     assertThat(root, hasTree(expected));
   }
 
+  /** Tests that two calls to {@code LITERAL_AGG} with different values are
+   * not equal. {@link AggregateCall#hashCode()} uses the values, so
+   * {@link AggregateCall#equals(Object)} must use them too. */
+  @Test void testLiteralAggCallEquals() {
+    final RelBuilder b = RelBuilder.create(config().build());
+    final RelNode root = b.scan("EMP")
+        .aggregate(b.groupKey("DEPTNO"),
+            b.literalAgg(1).as("A"),
+            b.literalAgg(2).as("B"))
+        .build();
+    final List<AggregateCall> calls = ((Aggregate) root).getAggCallList();
+    // The calls return different values, so they are not equal
+    assertThat(calls.get(0).equals(calls.get(1)), is(false));
+    assertThat(calls.get(1).equals(calls.get(0)), is(false));
+  }
+
+  /** Tests that {@link RelBuilder#aggregate} does not merge calls to
+   * {@code LITERAL_AGG} that have different values. */
+  @Test void testAggregateDuplicateLiteralAggCalls() throws Exception {
+    // Equivalent SQL, if LITERAL_AGG(v) returns the constant v:
+    //   SELECT deptno, LITERAL_AGG(1) AS a, LITERAL_AGG(2) AS b,
+    //     LITERAL_AGG(2) AS c
+    //   FROM emp
+    //   GROUP BY deptno
+    //   ORDER BY deptno
+    final RelBuilder b = RelBuilder.create(config().build());
+    final RelNode root = b.scan("EMP")
+        .aggregate(b.groupKey("DEPTNO"),
+            b.literalAgg(1).as("A"),
+            b.literalAgg(2).as("B"),
+            b.literalAgg(2).as("C"))
+        .sort(b.field("DEPTNO"))
+        .build();
+    // C is a copy of B. If C is taken from A, the value of C is 1.
+    final String expected = ""
+        + "DEPTNO=10; A=1; B=2; C=2\n"
+        + "DEPTNO=20; A=1; B=2; C=2\n"
+        + "DEPTNO=30; A=1; B=2; C=2\n";
+    try (PreparedStatement preparedStatement = RelRunners.run(root)) {
+      final String s =
+          CalciteAssert.toString(preparedStatement.executeQuery());
+      assertThat(s, is(expected));
+    }
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8044">[CALCITE-8044]
+   * RelBuilder can incorrectly remove a global aggregate when its input
+   * may be empty</a>. */
+  @Test void testLiteralAggOnEmptyInput() {
+    CalciteAssert.that()
+        .withRel(b -> b.values(new String[]{"K"}, 1).empty()
+            .aggregate(b.groupKey(), b.literalAgg(7).as("X"))
+            .build())
+        .returnsUnordered("X=7");
+  }
+
+  /** As {@link #testLiteralAggOnEmptyInput()}, but with exactly one input row,
+   * so the aggregate can be removed. */
+  @Test void testLiteralAggOnSingleRow() {
+    final RelBuilder b = createBuilder();
+    final RelNode root = b.values(new String[]{"K"}, 1)
+        .aggregate(b.groupKey(), b.literalAgg(7).as("X"))
+        .build();
+    assertThat(root, hasTree("LogicalValues(tuples=[[{ 7 }]])\n"));
+  }
+
+  /** As {@link #testLiteralAggOnEmptyInput()}, but without aggregate calls.
+   * The filter removes the only row, yet metadata cannot prove the input is empty. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGlobalAggregateOnPossiblyEmptyInput(boolean unionAll) {
+    CalciteAssert.that()
+        .withRel(builder -> {
+          final RelBuilder b = builder.transform(c -> c.withPruneInputOfAggregate(false));
+          b.values(new String[]{"K"}, 1)
+              .filter(b.equals(b.field(0), b.literal(2)));
+          if (unionAll) {
+            // UNION ALL preserves the upper bound of one but does not supply a key.
+            b.values(new String[]{"K"}, 2).empty().union(true);
+          }
+          return b.aggregate(b.groupKey()).build();
+        })
+        .returnsCount(1);
+  }
+
   /**
    * Test reproducing issue CALCITE-6261.
    */
@@ -2172,6 +2414,29 @@ public class RelBuilderTest {
         hasTree(expected2));
   }
 
+  /** RelBuilder fails with UnsupportedOperationException on a WITHIN GROUP
+   * sort key that is an expression. */
+  @Test void testAggregateCallSortByExpression() {
+    // Equivalent SQL:
+    //   SELECT COLLECT(ename) WITHIN GROUP (ORDER BY sal + 1)
+    //   FROM emp
+    final RelBuilder builder = RelBuilder.create(config().build());
+    final RelNode root = builder.scan("EMP")
+        .aggregate(builder.groupKey(),
+            builder.aggregateCall(SqlStdOperatorTable.COLLECT,
+                    builder.field("ENAME"))
+                .sort(
+                    builder.call(SqlStdOperatorTable.PLUS,
+                        builder.field("SAL"), builder.literal(1))))
+        .build();
+    // The sort key of COLLECT is the input field that computes SAL + 1
+    final Aggregate aggregate = (Aggregate) root;
+    final Project project = (Project) aggregate.getInput();
+    final int key = aggregate.getAggCallList().get(0).collation
+        .getFieldCollations().get(0).getFieldIndex();
+    assertThat(project.getProjects().get(key), hasToString("+($5, 1)"));
+  }
+
   /** Tests that {@link RelBuilder#aggregate} on top of a {@link Project} prunes
    * away expressions that are not used.
    *
@@ -2358,6 +2623,62 @@ public class RelBuilderTest {
     assertThat(root, hasTree(expected));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8084">[CALCITE-8084]
+   * GROUPING and GROUPING_ID with more than 63 arguments are accepted but
+   * return wrong results</a>.
+   *
+   * <p>A plan built by {@link RelBuilder} is not validated, so the
+   * implementation of GROUPING must reject a call whose value does not fit in
+   * a BIGINT. */
+  @Test void testRunGroupingWithTooManyArguments() throws Exception {
+    // Equivalent SQL:
+    //   SELECT GROUPING(deptno, ..., deptno) AS g
+    //   FROM emp GROUP BY ROLLUP(deptno)
+    // where GROUPING has a given number of arguments.
+    for (SqlAggFunction f
+        : ImmutableList.of(SqlStdOperatorTable.GROUPING,
+            SqlStdOperatorTable.GROUPING_ID)) {
+      for (int argCount : new int[] {63, 64, 65}) {
+        final RelBuilder b = RelBuilder.create(config().build());
+        final ImmutableBitSet deptno = ImmutableBitSet.of(7);
+        final RelNode root =
+            b.scan("EMP")
+                .aggregate(
+                    b.groupKey(deptno,
+                        ImmutableList.of(deptno, ImmutableBitSet.of())),
+                    b.aggregateCall(f,
+                        Collections.nCopies(argCount, b.field("DEPTNO")))
+                        .as("g"))
+                .project(b.field("g"))
+                .build();
+        if (argCount <= 63) {
+          // The largest value is the grand total, which has all bits set.
+          final BigInteger max =
+              BigInteger.ONE.shiftLeft(argCount).subtract(BigInteger.ONE);
+          try (PreparedStatement preparedStatement = RelRunners.run(root)) {
+            final String s =
+                CalciteAssert.toString(preparedStatement.executeQuery());
+            assertThat(s, containsString("g=" + max + "\n"));
+          }
+        } else {
+          // EnumerableRelImplementor wraps the error and keeps it as
+          // suppressed, so look for the message in the whole stack trace.
+          final Throwable e =
+              assertThrows(Throwable.class, () -> {
+                try (PreparedStatement preparedStatement =
+                         RelRunners.run(root)) {
+                  preparedStatement.executeQuery();
+                }
+              });
+          assertThat(Throwables.getStackTraceAsString(e),
+              containsString(f.getName() + " with " + argCount
+                  + " arguments does not fit in BIGINT"));
+        }
+      }
+    }
+  }
+
   @Test void testAggregateGroupingWithDistinctFails() {
     final RelBuilder builder = RelBuilder.create(config().build());
     try {
@@ -2405,6 +2726,53 @@ public class RelBuilderTest {
         + "  LogicalValues(tuples=[[{ 1, 2 }]])\n";
     assertThat(f.apply(createBuilder(c -> c.withAggregateUnique(true))),
         hasTree(plan2));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8003">[CALCITE-8003]
+   * RelBuilder.aggregate throws IndexOutOfBoundsException for a group key
+   * with an expression over an input with at most one row</a>. */
+  @Test void testAggregateOneRowExpressionKey() {
+    // SELECT a + 1 FROM (VALUES (1, 10)) AS t (a, b) GROUP BY a + 1
+    final Function<RelBuilder, RelNode> f = builder -> {
+      builder.values(new String[] {"a", "b"}, 1, 10);
+      final RexNode aPlusOne =
+          builder.call(SqlStdOperatorTable.PLUS, builder.field(0),
+              builder.literal(1));
+      return builder.aggregate(builder.groupKey(ImmutableList.of(aPlusOne)))
+          .build();
+    };
+    final String plan = "LogicalProject($f0=[+($0, 1)])\n"
+        + "  LogicalValues(tuples=[[{ 1, 10 }]])\n";
+    assertThat(f.apply(createBuilder()), hasTree(plan));
+
+    final String plan2 = "LogicalAggregate(group=[{0}])\n"
+        + "  LogicalProject($f2=[+($0, 1)])\n"
+        + "    LogicalValues(tuples=[[{ 1, 10 }]])\n";
+    assertThat(f.apply(createBuilder(c -> c.withAggregateUnique(true))),
+        hasTree(plan2));
+  }
+
+  /** Tests that the Project that replaces an Aggregate over an input with at
+   * most one row keeps the alias of a group key. */
+  @Test void testAggregateOneRowKeyAlias() {
+    // SELECT b AS y FROM (VALUES (1, 10)) AS t (a, b) GROUP BY b
+    final Function<RelBuilder, RelNode> f = builder ->
+        builder.values(new String[] {"a", "b"}, 1, 10)
+            .aggregate(builder.groupKey(builder.alias(builder.field("b"), "y")))
+            .build();
+    final RelNode project = f.apply(createBuilder());
+    final String plan = "LogicalProject(y=[$1])\n"
+        + "  LogicalValues(tuples=[[{ 1, 10 }]])\n";
+    assertThat(project, hasTree(plan));
+
+    final RelNode aggregate =
+        f.apply(createBuilder(c -> c.withAggregateUnique(true)));
+    final String plan2 = "LogicalAggregate(group=[{1}])\n"
+        + "  LogicalValues(tuples=[[{ 1, 10 }]])\n";
+    assertThat(aggregate, hasTree(plan2));
+    // The Project has the same columns as the Aggregate it replaces
+    assertThat(project.getRowType(), is(aggregate.getRowType()));
   }
 
   /** Tests that we do not convert an Aggregate to a Project if there are
@@ -2473,6 +2841,33 @@ public class RelBuilderTest {
                     .build()),
             builder.aggregateCall(SqlStdOperatorTable.GROUP_ID).as("g"))
         .build();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8019">[CALCITE-8019]
+   * Query with multiple empty grouping sets returns incorrect result</a>.
+   *
+   * <p>Each grouping set gives one row, so two empty grouping sets give two
+   * rows. The Values that replaces the Aggregate also replaces its input on
+   * the stack. */
+  @Test void testAggregateDuplicateEmptyGroupingSets() {
+    // Equivalent SQL:
+    //   SELECT /* no fields */ FROM emp GROUP BY GROUPING SETS ((), ())
+    final Function<RelBuilder, RelNode> f = builder -> {
+      final RelNode r =
+          builder.scan("EMP")
+              .aggregate(
+                  builder.groupKey(ImmutableList.of(),
+                      ImmutableList.of(ImmutableList.of(), ImmutableList.of())))
+              .build();
+      final int stackSize = builder.size();
+      assertThat(stackSize, is(0));
+      return r;
+    };
+    assertThat(f.apply(createBuilder()),
+        hasTree("LogicalValues(tuples=[[{ true }, { true }]])\n"));
+    assertThat(f.apply(createBuilder(c -> c.withPreventEmptyFieldList(false))),
+        hasTree("LogicalValues(tuples=[[{  }, {  }]])\n"));
   }
 
   @Test void testWithinDistinct() {
@@ -2652,6 +3047,29 @@ public class RelBuilderTest {
             .nullable(true)
             .build();
     assertThat(root.getRowType(), hasRelDataType(expectedRowType));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7910">[CALCITE-7910]
+   * Minus and Intersect lose StructKind of nested ROW types in row type derivation</a>. */
+  @Test void testMinusPreservesNestedStructKind() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    final RelDataTypeFactory typeFactory = builder.getTypeFactory();
+    final RelDataType inner =
+        typeFactory.createStructType(StructKind.PEEK_FIELDS_NO_EXPAND,
+            ImmutableList.of(typeFactory.createSqlType(SqlTypeName.INTEGER),
+                typeFactory.createSqlType(SqlTypeName.VARCHAR)),
+            ImmutableList.of("_1", "_2"));
+    final RelDataType rowType =
+        new RelDataTypeFactory.Builder(typeFactory)
+            .add("a", SqlTypeName.BIGINT)
+            .add("b", inner)
+            .build();
+
+    final RelNode minus =
+        builder.values(rowType).values(rowType).minus(false).build();
+
+    assertThat(minus.getRowType(), is(rowType));
   }
 
   /** Test case for
@@ -3345,7 +3763,7 @@ public class RelBuilderTest {
 
   @Test void testCorrelationFails() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     try {
       builder.scan("EMP")
           .variable(v::set)
@@ -3362,7 +3780,7 @@ public class RelBuilderTest {
 
   @Test void testCorrelationWithCondition() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     RelNode root = builder.scan("EMP")
         .variable(v::set)
         .scan("DEPT")
@@ -3387,7 +3805,7 @@ public class RelBuilderTest {
 
   @Test void testTrivialCorrelation() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     RelNode root = builder.scan("EMP")
         .variable(v::set)
         .scan("DEPT")
@@ -3490,7 +3908,7 @@ public class RelBuilderTest {
     //     FROM dept
     //     WHERE deptno = emp.deptno)
     final Function<RelBuilder, RelNode> f = b -> {
-      final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+      final Holder<RexCorrelVariable> v = Holder.empty();
       return b.scan("EMP")
           .variable(v::set)
           .filter(ImmutableList.of(v.get().id),
@@ -5074,6 +5492,46 @@ public class RelBuilderTest {
     assertThat(f.apply(createBuilder()), hasTree(expected));
   }
 
+  /** Tests that {@link RelBuilder#pivot} keeps the FILTER of an aggregate
+   * call, and adds the condition on the axis to it. */
+  @Test void testPivotKeepsFilter() throws Exception {
+    // Equivalent SQL (the SQL validator rejects FILTER in PIVOT):
+    //   SELECT *
+    //   FROM (SELECT deptno, job, sal FROM emp)
+    //   PIVOT (SUM(sal) FILTER (WHERE job = 'CLERK') AS s
+    //       FOR deptno IN (10 AS d10, 20 AS d20))
+    //
+    // translates to
+    //   SELECT
+    //     SUM(sal) FILTER (WHERE job = 'CLERK' AND deptno = 10) AS d10_s,
+    //     SUM(sal) FILTER (WHERE job = 'CLERK' AND deptno = 20) AS d20_s
+    //   FROM emp
+    final RelBuilder b = RelBuilder.create(config().build());
+    final RelNode root = b.scan("EMP")
+        .pivot(b.groupKey(),
+            Collections.singletonList(
+                b.sum(b.field("SAL"))
+                    .filter(b.equals(b.field("JOB"), b.literal("CLERK")))
+                    .as("S")),
+            Collections.singletonList(b.field("DEPTNO")),
+            ImmutableMap.<String, List<RexNode>>builder()
+                .put("D10", Collections.singletonList(b.literal(10)))
+                .put("D20", Collections.singletonList(b.literal(20)))
+                .build()
+                .entrySet())
+        .build();
+    // Each value is the sum of the salaries of the clerks in the department.
+    // If the FILTER is lost, the values are the sums of all the salaries in
+    // the department (8750.00 and 10875.00).
+    // Result validated with PostgreSQL 14.
+    final String expected = "D10_S=1300.00; D20_S=1900.00\n";
+    try (PreparedStatement preparedStatement = RelRunners.run(root)) {
+      final String s =
+          CalciteAssert.toString(preparedStatement.executeQuery());
+      assertThat(s, is(expected));
+    }
+  }
+
   @Test void testUnpivot() {
     // Equivalent SQL:
     //   SELECT *
@@ -5344,10 +5802,32 @@ public class RelBuilderTest {
         hasTree(expectedWithoutSimplify));
   }
 
+  @Test void testFilterNonFlatMixedOperatorsWithoutSimplify() {
+    final Function<RelBuilder, RelNode> f = b -> {
+      final RexBuilder rexBuilder = b.getRexBuilder();
+      b.scan("EMP");
+      final RexNode and =
+          rexBuilder.makeCall(SqlStdOperatorTable.AND,
+              rexBuilder.makeCall(SqlStdOperatorTable.AND,
+                  b.greaterThan(b.field("SAL"), b.literal(1000)),
+                  b.greaterThan(b.field("COMM"), b.literal(100))),
+              b.equals(b.field("DEPTNO"), b.literal(10)));
+      return b.filter(
+          rexBuilder.makeCall(SqlStdOperatorTable.OR, and,
+              b.greaterThan(b.field("EMPNO"), b.literal(7000))))
+          .build();
+    };
+    final String expected = ""
+        + "LogicalFilter(condition=[OR(AND(>($5, 1000), >($6, 100), =($7, 10)), >($0, 7000))])\n"
+        + "  LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(f.apply(createBuilder(c -> c.withSimplify(false))),
+        hasTree(expected));
+  }
+
   /** Tests filter builder with correlation variables. */
   @Test void testFilterWithCorrelationVariables() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     RelNode root = builder.scan("EMP")
         .variable(v::set)
         .scan("DEPT")
@@ -5432,6 +5912,63 @@ public class RelBuilderTest {
         + "LogicalFilter(condition=[=($2, 3)])\n"
         + "  LogicalTableScan(table=[[scott, EMP]])\n";
     assertThat(Util.toLinux(builder.toString()), is(expected3));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7912">[CALCITE-7912]
+   * Prune UNION ALL branches that cannot affect an enclosing aggregate</a>.
+   *
+   * <p>Unions a SMALLINT column with a BIGINT NULL column and sums it. Without
+   * the rule the plan fails at run time, because the SMALLINT branch is not
+   * cast to the union's BIGINT type. After the rule removes the NULL branch,
+   * the remaining branch must be cast, so that the sum runs as BIGINT and does
+   * not overflow SMALLINT. */
+  @Test void testAggregateUnionNullBranchRunsAtUnionType() throws Exception {
+    try (Connection connection = DriverManager.getConnection("jdbc:calcite:")) {
+      final SchemaPlus root =
+          connection.unwrap(CalciteConnection.class).getRootSchema();
+      CalciteAssert.addSchema(root, CalciteAssert.SchemaSpec.SCOTT);
+      final RelBuilder b =
+          RelBuilder.create(Frameworks.newConfigBuilder().defaultSchema(root).build());
+      final RelDataType nullableBigint =
+          b.getTypeFactory().createTypeWithNullability(
+              b.getTypeFactory().createSqlType(SqlTypeName.BIGINT), true);
+      b.scan("scott", "EMP")
+          .project(b.alias(b.cast(b.field("EMPNO"), SqlTypeName.SMALLINT), "M"));
+      b.scan("scott", "DEPT")
+          .project(b.alias(b.getRexBuilder().makeNullLiteral(nullableBigint), "M"));
+      final RelNode rel =
+          b.union(true, 2)
+              .aggregate(b.groupKey(),
+                  b.aggregateCall(SqlStdOperatorTable.SUM, b.field("M")).as("S"))
+              .build();
+
+      // The sum of the 14 EMPNO values exceeds SMALLINT. The unrewritten plan
+      // cannot run.
+      assertThrows(Exception.class, () -> {
+        try (PreparedStatement ps = RelRunners.run(rel)) {
+          ps.executeQuery();
+        }
+      });
+
+      final HepPlanner hepPlanner =
+          new HepPlanner(
+              HepProgram.builder()
+                  .addRuleInstance(CoreRules.AGGREGATE_UNION_NULL_BRANCH)
+                  .build());
+      hepPlanner.setRoot(rel);
+      final RelNode rewritten = hepPlanner.findBestExp();
+      final String expectedPlan = ""
+          + "LogicalAggregate(group=[{}], S=[SUM($0)])\n"
+          + "  LogicalProject(M=[CAST($0):BIGINT NOT NULL])\n"
+          + "    LogicalProject(M=[$0])\n"
+          + "      LogicalTableScan(table=[[scott, EMP]])\n";
+      assertThat(rewritten, hasTree(expectedPlan));
+      try (PreparedStatement ps = RelRunners.run(rewritten)) {
+        assertThat(CalciteAssert.toString(ps.executeQuery()),
+            is("S=108172\n"));
+      }
+    }
   }
 
   /**
@@ -5532,7 +6069,7 @@ public class RelBuilderTest {
 
   @Test void testCorrelate() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     RelNode root = builder.scan("EMP")
         .variable(v::set)
         .scan("DEPT")
@@ -5756,7 +6293,7 @@ public class RelBuilderTest {
   }
 
   private static RelNode buildSimpleCorrelateWithJoin(JoinRelType type, RelBuilder builder) {
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     return builder
         .scan("EMP")
         .variable(v::set)
@@ -5774,7 +6311,7 @@ public class RelBuilderTest {
 
   private static RelNode buildCorrelateWithJoin(JoinRelType type, RelBuilder builder) {
     final RexBuilder rexBuilder = builder.getRexBuilder();
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     return builder
         .scan("EMP")
         .variable(v::set)
@@ -5792,7 +6329,7 @@ public class RelBuilderTest {
 
   @Test void testCorrelateWithComplexFields() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     RelNode root = builder.scan("EMP")
         .variable(v::set)
         .scan("DEPT")

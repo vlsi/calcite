@@ -42,7 +42,7 @@ import org.apache.calcite.util.Util;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -170,6 +170,7 @@ public class EnumerableHashJoin extends Join implements EnumerableRel {
   }
 
   @Override public Result implement(EnumerableRelImplementor implementor, Prefer pref) {
+    EnumUtils.checkGeographyJoinKeys(this);
     switch (joinType) {
     case SEMI:
     case ANTI:

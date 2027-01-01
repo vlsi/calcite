@@ -17,11 +17,13 @@
 package org.apache.calcite.plan;
 
 import org.apache.calcite.adapter.enumerable.EnumerableRules;
+import org.apache.calcite.annotations.Contract;
 import org.apache.calcite.avatica.AvaticaConnection;
 import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.interpreter.Bindables;
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.linq4j.function.Experimental;
+import org.apache.calcite.plan.volcano.RelSubset;
 import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelHomogeneousShuttle;
 import org.apache.calcite.rel.RelNode;
@@ -37,8 +39,10 @@ import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
+import org.apache.calcite.rel.core.SetOp;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.externalize.RelDotWriter;
 import org.apache.calcite.rel.externalize.RelJsonWriter;
 import org.apache.calcite.rel.externalize.RelWriterImpl;
@@ -52,6 +56,7 @@ import org.apache.calcite.rel.logical.LogicalCalc;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
@@ -103,6 +108,10 @@ import org.apache.calcite.util.Litmus;
 import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.Permutation;
 import org.apache.calcite.util.Util;
+import org.apache.calcite.util.graph.DefaultDirectedGraph;
+import org.apache.calcite.util.graph.DefaultEdge;
+import org.apache.calcite.util.graph.DirectedGraph;
+import org.apache.calcite.util.graph.Graphs;
 import org.apache.calcite.util.mapping.Mapping;
 import org.apache.calcite.util.mapping.MappingType;
 import org.apache.calcite.util.mapping.Mappings;
@@ -114,10 +123,7 @@ import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 
-import org.checkerframework.checker.initialization.qual.NotOnlyInitialized;
-import org.checkerframework.checker.initialization.qual.UnknownInitialization;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
+import org.jspecify.annotations.Nullable;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -216,6 +222,100 @@ public abstract class RelOptUtil {
    */
   public static boolean isOffset(RelNode rel) {
     return (rel instanceof Sort) && ((Sort) rel).offset != null;
+  }
+
+  /** Returns {@code true} if {@code rel} is known to produce the same
+   * multiset of rows on each evaluation, or {@code false} if this
+   * cannot be established.
+   *
+   * <p>Assumes that repeated scans of a table within a statement return
+   * the same multiset of rows. The order of the rows may differ.
+   *
+   * @see RexUtil#isRepeatable */
+  public static boolean isRepeatable(RelNode rel) {
+    final DirectedGraph<RelNode, DefaultEdge> dependencies =
+        DefaultDirectedGraph.create();
+    final Deque<RelNode> toVisit = new ArrayDeque<>();
+    final Deque<RelNode> repeatable = new ArrayDeque<>();
+
+    // Edges point from operators to inputs and from subsets to members.
+    dependencies.addVertex(rel);
+    toVisit.add(rel);
+    while (!toVisit.isEmpty()) {
+      final RelNode node = toVisit.remove();
+      final List<RelNode> children;
+      if (node instanceof RelSubset) {
+        children = ((RelSubset) node).getRelList();
+      } else {
+        final RelNode op = node.stripped();
+        if (!op.getVariablesSet().isEmpty() || !preservesRepeatability(op)) {
+          continue;
+        }
+        children = op.getInputs();
+        if (children.isEmpty()) {
+          repeatable.add(node);
+        }
+      }
+      for (RelNode child : children) {
+        if (dependencies.addVertex(child)) {
+          toVisit.add(child);
+        }
+        dependencies.addEdge(node, child);
+      }
+    }
+
+    // Work up from the leaves. If a subset S contains Filter(TRUE) over S,
+    // we need another member to establish that S is repeatable.
+    while (!repeatable.isEmpty()) {
+      final RelNode node = repeatable.remove();
+      if (node == rel) {
+        return true;
+      }
+      final List<RelNode> parents =
+          ImmutableList.copyOf(Graphs.predecessorListOf(dependencies, node));
+      for (RelNode parent : parents) {
+        dependencies.removeEdge(parent, node);
+        // Any member represents the whole subset. For an operator, wait
+        // until all its inputs are repeatable.
+        if (parent instanceof RelSubset
+            || dependencies.getOutwardEdges(parent).isEmpty()) {
+          repeatable.add(parent);
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Returns whether the operator is known to produce the same output
+   * multiset given the same input multisets. */
+  private static boolean preservesRepeatability(RelNode rel) {
+    if (rel instanceof LogicalAggregate) {
+      final Aggregate aggregate = (Aggregate) rel;
+      return Aggregate.isSimple(aggregate)
+          && aggregate.getAggCallList().stream().allMatch(a ->
+              !a.isApproximate() && a.distinctKeys == null && a.rexList.isEmpty()
+                  && a.getAggregation().isDeterministic()
+                  && !a.getAggregation().isDynamicFunction()
+                  && a.getAggregation().isOrderIndependent(a.createBinding(aggregate)));
+    }
+    if (rel instanceof LogicalCalc) {
+      return ((LogicalCalc) rel).getProgram().getExprList().stream()
+          .allMatch(RexUtil::isRepeatable);
+    }
+    if (rel instanceof LogicalProject) {
+      return ((LogicalProject) rel).getProjects().stream()
+          .allMatch(RexUtil::isRepeatable);
+    }
+    if (rel instanceof LogicalFilter) {
+      return RexUtil.isRepeatable(((LogicalFilter) rel).getCondition());
+    }
+    if (rel instanceof LogicalJoin) {
+      return RexUtil.isRepeatable(((LogicalJoin) rel).getCondition());
+    }
+    return rel instanceof Values || rel instanceof LogicalTableScan
+        || rel instanceof SetOp
+        // OFFSET and FETCH may select different rows among ties.
+        || isPureOrder(rel);
   }
 
   /**
@@ -2482,8 +2582,9 @@ public abstract class RelOptUtil {
    * returns null if and only if {@code rel} is null,
    * returns expanded detail info for {@code rel} if {@code expand} is true.
    */
-  public static @PolyNull String toString(
-      final @PolyNull RelNode rel,
+  @Contract("!null, _, _ -> !null")
+  public static @Nullable String toString(
+      final @Nullable RelNode rel,
       SqlExplainLevel detailLevel,
       boolean expand) {
     if (rel == null) {
@@ -2559,15 +2660,27 @@ public abstract class RelOptUtil {
   public static void decomposeConjunction(
       @Nullable RexNode rexPredicate,
       List<RexNode> rexList) {
-    if (rexPredicate == null || rexPredicate.isAlwaysTrue()) {
+    // Use an explicit stack to avoid StackOverflowError on deeply nested ANDs
+    // (e.g. CALCITE-5845)
+    if (rexPredicate == null) {
       return;
     }
-    if (rexPredicate.isA(SqlKind.AND)) {
-      for (RexNode operand : ((RexCall) rexPredicate).getOperands()) {
-        decomposeConjunction(operand, rexList);
+    final Deque<RexNode> stack = new ArrayDeque<>();
+    stack.push(rexPredicate);
+    while (!stack.isEmpty()) {
+      final RexNode node = stack.pop();
+      if (node.isAlwaysTrue()) {
+        continue;
       }
-    } else {
-      rexList.add(rexPredicate);
+      if (node.isA(SqlKind.AND)) {
+        final List<RexNode> operands = ((RexCall) node).getOperands();
+        // Push in reverse order so that the leftmost operand is processed first
+        for (int i = operands.size() - 1; i >= 0; i--) {
+          stack.push(operands.get(i));
+        }
+      } else {
+        rexList.add(node);
+      }
     }
   }
 
@@ -2593,47 +2706,59 @@ public abstract class RelOptUtil {
       @Nullable RexNode rexPredicate,
       List<RexNode> rexList,
       List<RexNode> notList) {
-    if (rexPredicate == null || rexPredicate.isAlwaysTrue()) {
+    // Use an explicit stack to avoid StackOverflowError on deeply nested
+    // expressions (e.g. CALCITE-5845)
+    if (rexPredicate == null) {
       return;
     }
-    switch (rexPredicate.getKind()) {
-    case AND:
-      for (RexNode operand : ((RexCall) rexPredicate).getOperands()) {
-        decomposeConjunction(operand, rexList, notList);
+    final Deque<RexNode> stack = new ArrayDeque<>();
+    stack.push(rexPredicate);
+    while (!stack.isEmpty()) {
+      final RexNode node = stack.pop();
+      if (node.isAlwaysTrue()) {
+        continue;
       }
-      break;
-    case NOT:
-      final RexNode e = ((RexCall) rexPredicate).getOperands().get(0);
-      if (e.isAlwaysFalse()) {
-        return;
-      }
-      switch (e.getKind()) {
-      case OR:
-        final List<RexNode> ors = new ArrayList<>();
-        decomposeDisjunction(e, ors);
-        for (RexNode or : ors) {
-          switch (or.getKind()) {
-          case NOT:
-            rexList.add(((RexCall) or).operands.get(0));
-            break;
-          default:
-            notList.add(or);
-          }
+      switch (node.getKind()) {
+      case AND:
+        final List<RexNode> operands = ((RexCall) node).getOperands();
+        // Push in reverse order so that the leftmost operand is processed first
+        for (int i = operands.size() - 1; i >= 0; i--) {
+          stack.push(operands.get(i));
         }
         break;
+      case NOT:
+        final RexNode e = ((RexCall) node).getOperands().get(0);
+        if (e.isAlwaysFalse()) {
+          break;
+        }
+        switch (e.getKind()) {
+        case OR:
+          final List<RexNode> ors = new ArrayList<>();
+          decomposeDisjunction(e, ors);
+          for (RexNode or : ors) {
+            switch (or.getKind()) {
+            case NOT:
+              rexList.add(((RexCall) or).operands.get(0));
+              break;
+            default:
+              notList.add(or);
+            }
+          }
+          break;
+        default:
+          notList.add(e);
+        }
+        break;
+      case LITERAL:
+        if (!RexLiteral.isNullLiteral(node)
+            && RexLiteral.booleanValue(node)) {
+          break; // ignore TRUE
+        }
+        // fall through
       default:
-        notList.add(e);
+        rexList.add(node);
+        break;
       }
-      break;
-    case LITERAL:
-      if (!RexLiteral.isNullLiteral(rexPredicate)
-          && RexLiteral.booleanValue(rexPredicate)) {
-        return; // ignore TRUE
-      }
-      // fall through
-    default:
-      rexList.add(rexPredicate);
-      break;
     }
   }
 
@@ -2647,15 +2772,27 @@ public abstract class RelOptUtil {
   public static void decomposeDisjunction(
       @Nullable RexNode rexPredicate,
       List<RexNode> rexList) {
-    if (rexPredicate == null || rexPredicate.isAlwaysFalse()) {
+    // Use an explicit stack to avoid StackOverflowError on deeply nested ORs
+    // (e.g. CALCITE-5845)
+    if (rexPredicate == null) {
       return;
     }
-    if (rexPredicate.isA(SqlKind.OR)) {
-      for (RexNode operand : ((RexCall) rexPredicate).getOperands()) {
-        decomposeDisjunction(operand, rexList);
+    final Deque<RexNode> stack = new ArrayDeque<>();
+    stack.push(rexPredicate);
+    while (!stack.isEmpty()) {
+      final RexNode node = stack.pop();
+      if (node.isAlwaysFalse()) {
+        continue;
       }
-    } else {
-      rexList.add(rexPredicate);
+      if (node.isA(SqlKind.OR)) {
+        final List<RexNode> operands = ((RexCall) node).getOperands();
+        // Push in reverse order so that the leftmost operand is processed first
+        for (int i = operands.size() - 1; i >= 0; i--) {
+          stack.push(operands.get(i));
+        }
+      } else {
+        rexList.add(node);
+      }
     }
   }
 
@@ -3304,7 +3441,7 @@ public abstract class RelOptUtil {
   /**
    * Converts an expression that is based on the output fields of a
    * {@link Project} to an equivalent expression on the Project's
-   * input fields.
+   * input fields. Nested AND/OR calls in the result are flattened.
    *
    * @param node The expression to be converted
    * @param project Project underneath the expression
@@ -3317,7 +3454,7 @@ public abstract class RelOptUtil {
   /**
    * Converts a list of expressions that are based on the output fields of a
    * {@link Project} to equivalent expressions on the Project's
-   * input fields.
+   * input fields. Nested AND/OR calls in the result are flattened.
    *
    * @param nodes The expressions to be converted
    * @param project Project underneath the expression
@@ -3367,9 +3504,14 @@ public abstract class RelOptUtil {
   }
 
   private static RexShuttle pushShuttle(final Project project) {
+    final RexBuilder rexBuilder = project.getCluster().getRexBuilder();
     return new RexShuttle() {
       @Override public RexNode visitInputRef(RexInputRef ref) {
         return project.getProjects().get(ref.getIndex());
+      }
+
+      @Override public RexNode visitCall(RexCall call) {
+        return RexUtil.flatten(rexBuilder, super.visitCall(call));
       }
     };
   }
@@ -3538,6 +3680,22 @@ public abstract class RelOptUtil {
     }
   }
 
+  /** Returns whether {@code rel} or any of its inputs has an expression that
+   * is or contains a {@link RexSubQuery}. */
+  public static boolean containsSubQuery(RelNode rel) {
+    try {
+      // Visits the expressions of this node, not of its inputs
+      rel.accept(new RexShuttle() {
+        @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
+          throw Util.FoundOne.NULL;
+        }
+      });
+    } catch (Util.FoundOne e) {
+      return true;
+    }
+    return rel.getInputs().stream().anyMatch(RelOptUtil::containsSubQuery);
+  }
+
   /** Within a relational expression {@code query}, replaces occurrences of
    * {@code find} with {@code replace}. */
   public static RelNode replace(RelNode query, RelNode find, RelNode replace) {
@@ -3585,7 +3743,7 @@ public abstract class RelOptUtil {
       int joinCount;
 
       @Override public void visit(RelNode node, int ordinal,
-          @org.checkerframework.checker.nullness.qual.Nullable RelNode parent) {
+          @org.jspecify.annotations.Nullable RelNode parent) {
         if (node instanceof Join) {
           ++joinCount;
         }
@@ -4058,7 +4216,7 @@ public abstract class RelOptUtil {
   private static boolean containsGet(RexNode node) {
     try {
       node.accept(
-          new RexVisitorImpl<Void>(true) {
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitCall(RexCall call) {
               if (call.getOperator() == RexBuilder.GET_OPERATOR) {
                 throw Util.FoundOne.NULL;
@@ -4542,7 +4700,7 @@ public abstract class RelOptUtil {
     @Override public void visit(
         RelNode p,
         int ordinal,
-        @org.checkerframework.checker.nullness.qual.Nullable RelNode parent) {
+        @org.jspecify.annotations.Nullable RelNode parent) {
       super.visit(p, ordinal, parent);
       p.collectVariablesUsed(variables);
 
@@ -4557,10 +4715,9 @@ public abstract class RelOptUtil {
     public final Set<CorrelationId> variables = new LinkedHashSet<>();
     public final Multimap<CorrelationId, Integer> variableFields =
         LinkedHashMultimap.create();
-    @NotOnlyInitialized
     private final @Nullable RelShuttle relShuttle;
 
-    public VariableUsedVisitor(@UnknownInitialization @Nullable RelShuttle relShuttle) {
+    public VariableUsedVisitor(@Nullable RelShuttle relShuttle) {
       this.relShuttle = relShuttle;
     }
 
@@ -4707,7 +4864,7 @@ public abstract class RelOptUtil {
   /**
    * Visitor which builds a bitmap of the inputs used by an expression.
    */
-  public static class InputFinder extends RexVisitorImpl<Void> {
+  public static class InputFinder extends RexVisitorImpl<@Nullable Void> {
     private final ImmutableBitSet.Builder bitBuilder;
     private final @Nullable Set<RelDataTypeField> extraFields;
     /** Correlation ids whose binder is the current scope. When non-null,
@@ -4989,7 +5146,6 @@ public abstract class RelOptUtil {
    * expression, including those that are inside
    * {@link RexSubQuery sub-queries}. */
   private static class CorrelationCollector extends RelHomogeneousShuttle {
-    @SuppressWarnings("assignment.type.incompatible")
     private final VariableUsedVisitor vuv = new VariableUsedVisitor(this);
 
     @Override public RelNode visit(RelNode other) {

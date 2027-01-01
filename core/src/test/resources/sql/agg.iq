@@ -129,6 +129,35 @@ select distinct count(*) as c from emp group by deptno order by 1 desc;
 
 !ok
 
+# [CALCITE-7978] RelMdColumnUniqueness can incorrectly infer that an Aggregate
+# preserves the uniqueness of input column combinations
+select distinct min(price) as min_price, max(qty) as max_qty
+from (values ('A', 1, 2), ('B', 1, 1), ('B', 2, 2)) as sales(shop, price, qty)
+group by shop;
++-----------+---------+
+| MIN_PRICE | MAX_QTY |
++-----------+---------+
+|         1 |       2 |
++-----------+---------+
+(1 row)
+
+!ok
+
+# [CALCITE-7978] RelMdColumnUniqueness can incorrectly infer that an Aggregate
+# preserves the uniqueness of input column combinations
+select distinct min(empno) filter (where sal > 4000) as min_empno
+from (values (1, 5000, 10), (2, 3000, 20), (3, 2000, 30)) as emp(empno, sal, deptno)
+group by deptno;
++-----------+
+| MIN_EMPNO |
++-----------+
+|           |
+|         1 |
++-----------+
+(2 rows)
+
+!ok
+
 # [CALCITE-2192] RelBuilder wrongly skips creation of Aggregate that prunes
 # columns if input is unique
 select distinct deptno
@@ -1154,6 +1183,86 @@ group by deptno;
 
 !ok
 
+# [CALCITE-8019] Query with multiple empty grouping sets returns incorrect result
+# Each grouping set gives one row.
+# Result validated with PostgreSQL 14.
+select 1 as x
+from "scott".emp
+group by grouping sets ((), ());
++---+
+| X |
++---+
+| 1 |
+| 1 |
++---+
+(2 rows)
+
+!ok
+
+# As above, empty input.
+# Result validated with PostgreSQL 14.
+select 1 as x
+from "scott".emp
+where empno < 0
+group by grouping sets ((), (), ());
++---+
+| X |
++---+
+| 1 |
+| 1 |
+| 1 |
++---+
+(3 rows)
+
+!ok
+
+# As above, the cross product of (()) and ((), ()) is ((), ()).
+# Result validated with PostgreSQL 14.
+select 1 as x
+from "scott".emp
+group by grouping sets (()), grouping sets ((), ());
++---+
+| X |
++---+
+| 1 |
+| 1 |
++---+
+(2 rows)
+
+!ok
+
+# As above, GROUP_ID() gives 0 for the first grouping set
+# and 1 for its duplicate.
+select group_id() as g
+from "scott".emp
+group by grouping sets ((), ());
++---+
+| G |
++---+
+| 0 |
+| 1 |
++---+
+(2 rows)
+
+!ok
+
+# As above, with a non-empty grouping set.
+select deptno, group_id() as g
+from "scott".emp
+group by grouping sets ((), (), (deptno));
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 0 |
+|     20 | 0 |
+|     30 | 0 |
+|        | 0 |
+|        | 1 |
++--------+---+
+(5 rows)
+
+!ok
+
 # From http://rwijk.blogspot.com/2008/12/groupid.html
 select deptno
        , job
@@ -1752,6 +1861,54 @@ group by deptno;
 (3 rows)
 
 !ok
+
+# [CALCITE-8058] Type mismatch for a DISTINCT aggregate with FILTER over a
+# NOT NULL column. Result validated on Postgres, with ARRAY_AGG in place of
+# COLLECT.
+select collect(distinct x) filter (where x > 5) as d
+from (values (2), (7), (7)) as t (x);
++-----+
+| D   |
++-----+
+| [7] |
++-----+
+(1 row)
+
+!ok
+
+# [CALCITE-8058] As above, with two DISTINCT aggregates that have different
+# FILTERs, expanded to a JOIN. In group 1, the value 1 of Y is in a row that
+# passes the FILTER of C and in a row that does not; C counts it one time.
+# No row of group 2 passes the FILTER of C, thus C is 0.
+# Result validated on Postgres, with ARRAY_AGG in place of COLLECT.
+!set planner-rules "
+-AGGREGATE_EXPAND_DISTINCT_AGGREGATES,
++AGGREGATE_EXPAND_DISTINCT_AGGREGATES_TO_JOIN"
+select k, collect(distinct x) filter (where x > 5) as d,
+  count(distinct y) filter (where x < 5) as c
+from (values (1, 2, 1), (1, 7, 1), (1, 7, 2), (2, 8, 3)) as t (k, x, y)
+group by k;
++---+-----+---+
+| K | D   | C |
++---+-----+---+
+| 1 | [7] | 1 |
+| 2 | [8] | 0 |
++---+-----+---+
+(2 rows)
+
+!ok
+EnumerableCalc(expr#0..3=[{inputs}], proj#0..1=[{exprs}], C=[$t3])
+  EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($0, $2)], joinType=[inner])
+    EnumerableAggregate(group=[{0}], D=[COLLECT($1) FILTER $2])
+      EnumerableAggregate(group=[{0, 1, 2}])
+        EnumerableCalc(expr#0..2=[{inputs}], expr#3=[5], expr#4=[>($t1, $t3)], proj#0..1=[{exprs}], $f2=[$t4])
+          EnumerableValues(tuples=[[{ 1, 2, 1 }, { 1, 7, 1 }, { 1, 7, 2 }, { 2, 8, 3 }]])
+    EnumerableAggregate(group=[{0}], C=[COUNT($1) FILTER $2])
+      EnumerableAggregate(group=[{0, 1, 2}])
+        EnumerableCalc(expr#0..2=[{inputs}], expr#3=[5], expr#4=[<($t1, $t3)], K=[$t0], Y=[$t2], $f4=[$t4])
+          EnumerableValues(tuples=[[{ 1, 2, 1 }, { 1, 7, 1 }, { 1, 7, 2 }, { 2, 8, 3 }]])
+!plan
+!set planner-rules original
 
 # Convert CASE to FILTER
 select count(case x when 0 then null else -1 end) as c
@@ -3052,6 +3209,31 @@ SYY DOUBLE(15)
 
 !ok
 
+# [CALCITE-7976] AggregateReduceFunctionsRule produces incorrect results for
+# DISTINCT covariance and regression functions
+# The FILTER keeps the pairs (0, 1), (2, 3) and (NULL, 5). The functions
+# ignore (NULL, 5), because X is NULL. Before the fix, each filtered column
+# had the value of the unfiltered column next to it.
+# Result validated with DuckDB 2.0 and PostgreSQL 14 (the same up to rounding).
+select covar_pop(x, y) as cp,
+  covar_pop(x, y) filter (where y = x + 1 or x is null) as cpf,
+  covar_samp(x, y) as cs,
+  covar_samp(x, y) filter (where y = x + 1 or x is null) as csf,
+  regr_sxx(x, y) as sxx,
+  regr_sxx(x, y) filter (where y = x + 1 or x is null) as sxxf,
+  regr_syy(x, y) as syy,
+  regr_syy(x, y) filter (where y = x + 1 or x is null) as syyf
+from (values (cast(0 as double), cast(0 as double)),
+  (0, 1), (2, 1), (2, 3), (null, 5)) as t(x, y);
++------+-----+-----+-----+------+------+-----+------+
+| CP   | CPF | CS  | CSF | SXX  | SXXF | SYY | SYYF |
++------+-----+-----+-----+------+------+-----+------+
+| 0.75 | 1.0 | 1.0 | 2.0 | 4.75 |  2.0 | 4.0 |  2.0 |
++------+-----+-----+-----+------+------+-----+------+
+(1 row)
+
+!ok
+
 # [CALCITE-1776, CALCITE-2402] REGR_COUNT with group by
 SELECT SAL, regr_count(COMM, SAL) as "REGR_COUNT(COMM, SAL)",
    regr_count(EMPNO, SAL) as "REGR_COUNT(EMPNO, SAL)"
@@ -4177,6 +4359,57 @@ EnumerableAggregate(group=[{}], agg#0=[$SUM0($0)])
     EnumerableTableScan(table=[[scott, EMP]])
 !plan
 
+# [CALCITE-7944] ProjectAggregateMergeRule uses incorrect column ordinals for SUM0
+# ProjectAggregateMergeRule rewrites coalesce(sum(cast(mgr as int)), 0) to $SUM0 during the Volcano phase
+select deptno, coalesce(sum(cast(mgr as int)), 0) as m
+from emp
+group by deptno
+order by deptno;
++--------+-------+
+| DEPTNO | M     |
++--------+-------+
+|     10 | 15621 |
+|     20 | 38661 |
+|     30 | 46329 |
++--------+-------+
+(3 rows)
+
+!ok
+
+EnumerableSort(sort0=[$0], dir0=[ASC])
+  EnumerableAggregate(group=[{0}], agg#0=[$SUM0($1)])
+    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t3):INTEGER], DEPTNO=[$t7], $f1=[$t8])
+      EnumerableTableScan(table=[[scott, EMP]])
+!plan
+
+# The query returns the same rows with ProjectAggregateMergeRule disabled.
+!set planner-rules "
+-PROJECT_AGGREGATE_MERGE"
+
+select deptno, coalesce(sum(cast(mgr as int)), 0) as m
+from emp
+group by deptno
+order by deptno;
++--------+-------+
+| DEPTNO | M     |
++--------+-------+
+|     10 | 15621 |
+|     20 | 38661 |
+|     30 | 46329 |
++--------+-------+
+(3 rows)
+
+!ok
+
+EnumerableSort(sort0=[$0], dir0=[ASC])
+  EnumerableCalc(expr#0..1=[{inputs}], expr#2=[IS NOT NULL($t1)], expr#3=[CAST($t1):INTEGER NOT NULL], expr#4=[0], expr#5=[CASE($t2, $t3, $t4)], DEPTNO=[$t0], M=[$t5])
+    EnumerableAggregate(group=[{0}], agg#0=[SUM($1)])
+      EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t3):INTEGER], DEPTNO=[$t7], $f1=[$t8])
+        EnumerableTableScan(table=[[scott, EMP]])
+!plan
+
+!set planner-rules original
+
 # sum(mgr) return INTEGER, coalesce(sum(mgr),0) return BIGINT, so need CAST
 select coalesce(sum(cast(mgr as int)),cast(0 as bigint)) as m
 from emp;
@@ -5009,3 +5242,126 @@ order by deptno nulls last, ename nulls first;
 # Nested forms and restrictions are in
 # SqlValidatorTest.testGroupingSetsStarNested.
 !use post
+
+# [CALCITE-8020] RelMdMaxRowCount can return an incorrect upper bound for
+# GROUPING SETS on empty input
+SELECT EXISTS (
+  SELECT k, COUNT(*)
+  FROM (VALUES (1)) AS t(k)
+  WHERE FALSE
+  GROUP BY GROUPING SETS ((k), ())
+) AS e;
++------+
+| E    |
++------+
+| true |
++------+
+(1 row)
+
+!ok
+
+# [CALCITE-7974] Many query rewrites lose the WITHIN GROUP sort order and/or
+# FILTER and/or WITHIN DISTINCT of an Aggregate
+# AggregateCaseToFilterRule changes AGG(CASE WHEN c THEN x END) to
+# AGG(x) FILTER (WHERE c). It must keep the WITHIN GROUP sort order.
+# Result validated with PostgreSQL 14, using
+# STRING_AGG(CASE WHEN deptno = 20 THEN ename END, ',' ORDER BY ename DESC).
+!use scott
+SELECT LISTAGG(CASE WHEN deptno = 20 THEN ename END)
+  WITHIN GROUP (ORDER BY ename DESC) AS names
+FROM emp;
++------------------------------+
+| NAMES                        |
++------------------------------+
+| SMITH,SCOTT,JONES,FORD,ADAMS |
++------------------------------+
+(1 row)
+
+!ok
+
+# The rule does not change a call with WITHIN DISTINCT. Before, it dropped
+# WITHIN DISTINCT and the result was 80 (department 20 has two clerks).
+# Result validated with PostgreSQL 14, using
+# SUM(DISTINCT CASE WHEN job = 'CLERK' THEN deptno END).
+SELECT SUM(CASE WHEN job = 'CLERK' THEN deptno END)
+  WITHIN DISTINCT (deptno) AS s
+FROM emp;
++----+
+| S  |
++----+
+| 60 |
++----+
+(1 row)
+
+!ok
+
+# The validator fails on FILTER after WITHIN GROUP in PERCENTILE_DISC
+# (UnsupportedOperationException in SqlOperatorBinding.getCollationType)
+# Result validated with PostgreSQL 14.
+select percentile_disc(0.5) within group (order by sal)
+    filter (where deptno = 10) as p,
+  percentile_disc(0.5) within group (order by sal desc)
+    filter (where deptno = 10) as pd,
+  percentile_cont(0.5) within group (order by sal)
+    filter (where deptno = 10) as pc
+from emp;
++---------+---------+---------+
+| P       | PD      | PC      |
++---------+---------+---------+
+| 2450.00 | 2450.00 | 2450.00 |
++---------+---------+---------+
+(1 row)
+
+!ok
+
+# [CALCITE-8023] SqlValidatorImpl throws UnsupportedOperationException for
+# GROUP BY DISTINCT GROUPING SETS starting with an empty set
+select count(*)
+from (values (1), (2)) as t(k)
+group by distinct grouping sets ((), (k))
+order by 1;
++--------+
+| EXPR$0 |
++--------+
+|      1 |
+|      1 |
+|      2 |
++--------+
+(3 rows)
+
+!ok
+
+# [CALCITE-8030] SqlValidatorUtil.hasEmptyGroup fails to detect empty grouping sets
+# under GROUP BY DISTINCT
+# Result validated with PostgreSQL 17.
+select sum(k) is null as b
+from (values (1), (2)) as t(k)
+where false
+group by distinct grouping sets ((k), ());
++------+
+| B    |
++------+
+| true |
++------+
+(1 row)
+
+!ok
+
+# [CALCITE-8027] Join or GROUP BY with more than 6 keys and an ARRAY key
+# generates broken Java
+# GROUP BY 7 keys; key "a" is an ARRAY.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+select x1, a, count(*) as c
+from (values (1, 2, 3, 4, 5, 6, array[10, 20]),
+             (1, 2, 3, 4, 5, 6, array[10, 20]),
+             (7, 8, 9, 10, 11, 12, array[30])) as v(x1, x2, x3, x4, x5, x6, a)
+group by x1, x2, x3, x4, x5, x6, a;
++----+----------+---+
+| X1 | A        | C |
++----+----------+---+
+|  1 | [10, 20] | 2 |
+|  7 | [30]     | 1 |
++----+----------+---+
+(2 rows)
+
+!ok

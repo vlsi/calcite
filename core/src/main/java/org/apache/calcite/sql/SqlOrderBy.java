@@ -19,9 +19,13 @@ package org.apache.calcite.sql;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.util.ImmutableNullableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
+
+import static org.apache.calcite.linq4j.Nullness.castNonNull;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * Parse tree node that represents an {@code ORDER BY} on a query other than a
@@ -33,11 +37,10 @@ import java.util.List;
  */
 public class SqlOrderBy extends SqlCall {
   public static final SqlSpecialOperator OPERATOR = new Operator() {
-    @SuppressWarnings("argument.type.incompatible")
     @Override public SqlCall createCall(@Nullable SqlLiteral functionQualifier,
         SqlParserPos pos, @Nullable SqlNode... operands) {
-      return new SqlOrderBy(pos, operands[0], (SqlNodeList) operands[1],
-          operands[2], operands[3]);
+      return new SqlOrderBy(pos, castNonNull(operands[0]),
+          castNonNull((SqlNodeList) operands[1]), operands[2], operands[3]);
     }
   };
 
@@ -67,19 +70,18 @@ public class SqlOrderBy extends SqlCall {
     return OPERATOR;
   }
 
-  @SuppressWarnings("nullness")
+  @SuppressWarnings("NullAway")
   @Override public List<SqlNode> getOperandList() {
     return ImmutableNullableList.of(query, orderList, offset, fetch);
   }
 
-  @SuppressWarnings("assignment.type.incompatible")
   @Override public void setOperand(int i, @Nullable SqlNode operand) {
     switch (i) {
     case 0:
-      query = operand;
+      query = requireNonNull(operand, "operand");
       break;
     case 1:
-      orderList = (SqlNodeList) operand;
+      orderList = requireNonNull((SqlNodeList) operand, "orderList");
       break;
     case 2:
       offset = operand;
@@ -91,7 +93,6 @@ public class SqlOrderBy extends SqlCall {
       throw new AssertionError(i);
     }
   }
-
   /** Definition of {@code ORDER BY} operator. */
   private static class Operator extends SqlSpecialOperator {
     private Operator() {

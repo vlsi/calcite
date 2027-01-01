@@ -32,7 +32,7 @@ import org.apache.calcite.sql.validate.SqlValidatorScope;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -119,6 +119,7 @@ public class SqlQuantifyOperator extends SqlInOperator {
       if (SqlTypeUtil.isCollection(rightType)) {
         RelDataType componentRightType = requireNonNull(rightType.getComponentType());
         RelDataType leftType = validator.deriveType(scope, left);
+        validateGeographyOrdering(validator, call, leftType, componentRightType);
         boolean isCompatibleType = isCompatibleType(componentRightType, leftType);
         SqlCall sqlCall =
             new SqlBasicCall(call.getOperator(),
@@ -134,7 +135,7 @@ public class SqlQuantifyOperator extends SqlInOperator {
             call.setOperand(1,
                 new SqlNodeList(ImmutableList.of(callBinding.operand(1)), SqlParserPos.ZERO));
             leftType = validator.deriveType(scope, call.operand(0));
-            rightType = validator.deriveType(scope, ((SqlNodeList) right).get(0));
+            rightType = validator.deriveType(scope, callBinding.operand(1));
             componentRightType = rightType.getComponentType();
             requireNonNull(componentRightType, "componentRightType");
             isCompatibleType = isCompatibleType(componentRightType, leftType);
@@ -152,6 +153,14 @@ public class SqlQuantifyOperator extends SqlInOperator {
       }
     }
     return null;
+  }
+
+  void validateGeographyOrdering(SqlValidator validator, SqlCall call,
+      RelDataType leftType, RelDataType rightType) {
+    if (comparisonKind != SqlKind.EQUALS && comparisonKind != SqlKind.NOT_EQUALS
+        && (SqlTypeUtil.containsGeography(leftType) || SqlTypeUtil.containsGeography(rightType))) {
+      throw validator.newValidationError(call, RESOURCE.geographyOrderKey());
+    }
   }
 
   private static boolean isCompatibleType(RelDataType leftType, RelDataType rightType) {

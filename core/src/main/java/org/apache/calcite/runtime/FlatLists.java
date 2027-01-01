@@ -21,9 +21,7 @@ import org.apache.calcite.util.ImmutableNullableList;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
-import org.checkerframework.checker.nullness.qual.NonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
+import org.jspecify.annotations.Nullable;
 
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -35,7 +33,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.RandomAccess;
 
-import static org.apache.calcite.linq4j.Nullness.castNonNull;
+import static org.apache.calcite.linq4j.Nullness.castNonNullArray;
 
 /**
  * Space-efficient, comparable, immutable lists.
@@ -67,7 +65,7 @@ public class FlatLists {
    * @param <T> Element type
    * @return    List containing the given members
    */
-  public static <T> List<T> ofSingle(T t0) {
+  public static <T extends @Nullable Object> List<T> ofSingle(T t0) {
     return new Flat1List<>(t0);
   }
 
@@ -77,7 +75,7 @@ public class FlatLists {
   }
 
   /** Creates a flat list with 3 elements. */
-  public static <T> List<T> of(T t0, T t1, T t2) {
+  public static <T extends @Nullable Object> List<T> of(T t0, T t1, T t2) {
     return new Flat3List<>(t0, t1, t2);
   }
 
@@ -153,13 +151,33 @@ public class FlatLists {
 
   /**
    * Creates a memory-, CPU- and cache-efficient comparable immutable list,
+   * always copying the contents.
+   *
+   * <p>Unlike {@link #copyOf(Comparable[])}, the elements need not implement
+   * {@link Comparable}. As for {@link ComparableList}, the elements must be
+   * comparable only if {@link ComparableList#compareTo} is invoked.
+   * Generated code uses this method to build a key of more than 6 fields;
+   * a field can be an ARRAY value, which is a {@link List}.
+   * Elements may be null.
+   *
+   * @param t Array of members of list
+   * @param <T> Element type
+   * @return List containing the given members; it implements
+   * {@link ComparableList}
+   */
+  public static <T extends @Nullable Object> List<T> comparableCopyOf(T... t) {
+    return flatList_(t, true);
+  }
+
+  /**
+   * Creates a memory-, CPU- and cache-efficient comparable immutable list,
    * optionally copying the list.
    *
    * @param copy Whether to always copy the list
    * @param t Array of members of list
    * @return List containing the given members
    */
-  private static <T extends Comparable> ComparableList<T> flatList_(
+  private static <T extends @Nullable Object> ComparableList<T> flatList_(
       T[] t, boolean copy) {
     switch (t.length) {
     case 0:
@@ -226,7 +244,7 @@ public class FlatLists {
    * @param <T> Element type
    * @return List containing the given members
    */
-  public static <T> List<T> of(List<T> t) {
+  public static <T extends @Nullable Object> List<T> of(List<T> t) {
     return of_(t);
   }
 
@@ -258,12 +276,14 @@ public class FlatLists {
       //   write our own implementation and reduce creation overhead a
       //   bit.
       //noinspection unchecked
-      return new ComparableListImpl(Arrays.asList(t.toArray()));
+      // The JDK model types toArray() as @Nullable Object[]; the elements are
+      // non-null because T is.
+      return new ComparableListImpl(Arrays.asList(castNonNullArray(t.toArray())));
     }
   }
 
   /** Returns a list that consists of a given list plus an element. */
-  public static <E extends Object> List<E> append(List<E> list, E e) {
+  public static <E> List<E> append(List<E> list, E e) {
     if (list instanceof AbstractFlatList) {
       //noinspection unchecked
       return ((AbstractFlatList) list).append(e);
@@ -275,13 +295,13 @@ public class FlatLists {
 
   /** Returns a list that consists of a given list plus an element, guaranteed
    * to be an {@link ImmutableList}. */
-  public static <E extends Object> ImmutableList<E> append(ImmutableList<E> list, E e) {
+  public static <E> ImmutableList<E> append(ImmutableList<E> list, E e) {
     return ImmutableList.<E>builder().addAll(list).add(e).build();
   }
 
   /** Returns a map that consists of a given map plus an (key, value),
    * guaranteed to be an {@link ImmutableMap}. */
-  public static <K extends Object, V extends Object> ImmutableMap<K, V> append(
+  public static <K, V> ImmutableMap<K, V> append(
       Map<K, V> map, K k, V v) {
     final ImmutableMap.Builder<K, V> builder = ImmutableMap.builder();
     builder.put(k, v);
@@ -296,7 +316,7 @@ public class FlatLists {
   /** Base class for flat lists.
    *
    * @param <T> element type */
-  public abstract static class AbstractFlatList<T>
+  public abstract static class AbstractFlatList<T extends @Nullable Object>
       extends AbstractImmutableList<T> implements RandomAccess {
     @Override protected final List<T> toList() {
       //noinspection unchecked
@@ -322,7 +342,7 @@ public class FlatLists {
    *
    * @param <T> Element type
    */
-  protected static class Flat1List<T>
+  protected static class Flat1List<T extends @Nullable Object>
       extends AbstractFlatList<T>
       implements ComparableList<T> {
     private final T t0;
@@ -398,8 +418,8 @@ public class FlatLists {
     }
 
     @SuppressWarnings({"unchecked" })
-    @Override public <T2> @Nullable T2[] toArray(T2 @Nullable [] a) {
-      if (castNonNull(a).length < 1) {
+    @Override public <T2 extends @Nullable Object> T2[] toArray(T2[] a) {
+      if (a.length < 1) {
         // Make a new array of a's runtime type, but my contents:
         return (T2[]) Arrays.copyOf(toArray(), 1, a.getClass());
       }
@@ -407,8 +427,8 @@ public class FlatLists {
       return a;
     }
 
-    @Override public @PolyNull Object[] toArray(Flat1List<@PolyNull T> this) {
-      return new Object[] {castNonNull(t0)};
+    @Override public @Nullable Object[] toArray() {
+      return new Object[] {t0};
     }
 
     @Override public int compareTo(List o) {
@@ -434,7 +454,7 @@ public class FlatLists {
    *
    * @param <T> Element type
    */
-  protected static class Flat2List<T>
+  protected static class Flat2List<T extends @Nullable Object>
       extends AbstractFlatList<T>
       implements ComparableList<T> {
     private final T t0;
@@ -530,8 +550,8 @@ public class FlatLists {
     }
 
     @SuppressWarnings({"unchecked" })
-    @Override public <T2> @Nullable T2[] toArray(T2 @Nullable [] a) {
-      if (castNonNull(a).length < 2) {
+    @Override public <T2 extends @Nullable Object> T2[] toArray(T2[] a) {
+      if (a.length < 2) {
         // Make a new array of a's runtime type, but my contents:
         return (T2[]) Arrays.copyOf(toArray(), 2, a.getClass());
       }
@@ -540,8 +560,8 @@ public class FlatLists {
       return a;
     }
 
-    @Override public @PolyNull Object[] toArray(Flat2List<@PolyNull T> this) {
-      return new Object[] {castNonNull(t0), castNonNull(t1)};
+    @Override public @Nullable Object[] toArray() {
+      return new Object[] {t0, t1};
     }
 
     @Override public int compareTo(List o) {
@@ -567,7 +587,7 @@ public class FlatLists {
    *
    * @param <T> Element type
    */
-  protected static class Flat3List<T>
+  protected static class Flat3List<T extends @Nullable Object>
       extends AbstractFlatList<T>
       implements ComparableList<T> {
     private final T t0;
@@ -679,8 +699,8 @@ public class FlatLists {
     }
 
     @SuppressWarnings({"unchecked" })
-    @Override public <T2> @Nullable T2[] toArray(T2 @Nullable [] a) {
-      if (castNonNull(a).length < 3) {
+    @Override public <T2 extends @Nullable Object> T2[] toArray(T2[] a) {
+      if (a.length < 3) {
         // Make a new array of a's runtime type, but my contents:
         return (T2[]) Arrays.copyOf(toArray(), 3, a.getClass());
       }
@@ -690,8 +710,8 @@ public class FlatLists {
       return a;
     }
 
-    @Override public @PolyNull Object[] toArray(Flat3List<@PolyNull T> this) {
-      return new Object[] {castNonNull(t0), castNonNull(t1), castNonNull(t2)};
+    @Override public @Nullable Object[] toArray() {
+      return new Object[] {t0, t1, t2};
     }
 
     @Override public int compareTo(List o) {
@@ -717,7 +737,7 @@ public class FlatLists {
    *
    * @param <T> Element type
    */
-  protected static class Flat4List<T>
+  protected static class Flat4List<T extends @Nullable Object>
       extends AbstractFlatList<T>
       implements ComparableList<T> {
     private final T t0;
@@ -847,8 +867,8 @@ public class FlatLists {
     }
 
     @SuppressWarnings({"unchecked" })
-    @Override public <T2> @Nullable T2[] toArray(T2 @Nullable [] a) {
-      if (castNonNull(a).length < 4) {
+    @Override public <T2 extends @Nullable Object> T2[] toArray(T2[] a) {
+      if (a.length < 4) {
         // Make a new array of a's runtime type, but my contents:
         return (T2[]) Arrays.copyOf(toArray(), 4, a.getClass());
       }
@@ -859,9 +879,8 @@ public class FlatLists {
       return a;
     }
 
-    @Override public @PolyNull Object[] toArray(Flat4List<@PolyNull T> this) {
-      return new Object[] {castNonNull(t0), castNonNull(t1), castNonNull(t2),
-          castNonNull(t3)};
+    @Override public @Nullable Object[] toArray() {
+      return new Object[] {t0, t1, t2, t3};
     }
 
     @Override public int compareTo(List o) {
@@ -887,7 +906,7 @@ public class FlatLists {
    *
    * @param <T> Element type
    */
-  protected static class Flat5List<T>
+  protected static class Flat5List<T extends @Nullable Object>
       extends AbstractFlatList<T>
       implements ComparableList<T> {
     private final T t0;
@@ -1035,8 +1054,8 @@ public class FlatLists {
     }
 
     @SuppressWarnings({"unchecked" })
-    @Override public <T2> @Nullable T2[] toArray(T2 @Nullable [] a) {
-      if (castNonNull(a).length < 5) {
+    @Override public <T2 extends @Nullable Object> T2[] toArray(T2[] a) {
+      if (a.length < 5) {
         // Make a new array of a's runtime type, but my contents:
         return (T2[]) Arrays.copyOf(toArray(), 5, a.getClass());
       }
@@ -1048,9 +1067,8 @@ public class FlatLists {
       return a;
     }
 
-    @Override public @PolyNull Object[] toArray(Flat5List<@PolyNull T> this) {
-      return new Object[] {castNonNull(t0), castNonNull(t1), castNonNull(t2),
-          castNonNull(t3), castNonNull(t4)};
+    @Override public @Nullable Object[] toArray() {
+      return new Object[] {t0, t1, t2, t3, t4};
     }
 
     @Override public int compareTo(List o) {
@@ -1076,7 +1094,7 @@ public class FlatLists {
    *
    * @param <T> Element type
    */
-  protected static class Flat6List<T>
+  protected static class Flat6List<T extends @Nullable Object>
       extends AbstractFlatList<T>
       implements ComparableList<T> {
     private final T t0;
@@ -1243,8 +1261,8 @@ public class FlatLists {
     }
 
     @SuppressWarnings({"unchecked" })
-    @Override public <T2> @Nullable T2[] toArray(T2 @Nullable [] a) {
-      if (castNonNull(a).length < 6) {
+    @Override public <T2 extends @Nullable Object> T2[] toArray(T2[] a) {
+      if (a.length < 6) {
         // Make a new array of a's runtime type, but my contents:
         return (T2[]) Arrays.copyOf(toArray(), 6, a.getClass());
       }
@@ -1257,9 +1275,8 @@ public class FlatLists {
       return a;
     }
 
-    @Override public @PolyNull Object[] toArray(Flat6List<@PolyNull T> this) {
-      return new Object[] {castNonNull(t0), castNonNull(t1), castNonNull(t2),
-          castNonNull(t3), castNonNull(t4), castNonNull(t5)};
+    @Override public @Nullable Object[] toArray() {
+      return new Object[] {t0, t1, t2, t3, t4, t5};
     }
 
     @Override public int compareTo(List o) {
@@ -1313,14 +1330,15 @@ public class FlatLists {
    * @param <T> element type
    */
   @SuppressWarnings("ComparableType")
-  public interface ComparableList<T> extends List<T>, Comparable<List> {
+  public interface ComparableList<T extends @Nullable Object> extends List<T>, Comparable<List> {
   }
 
   /** Wrapper around a list that makes it implement the {@link Comparable}
-   * interface using lexical ordering. The elements must be comparable.
+   * interface using lexical ordering. As for {@link ComparableList}, the
+   * elements must be comparable only if {@link #compareTo} is invoked.
    *
    * @param <T> element type */
-  static class ComparableListImpl<T extends Comparable<T>>
+  static class ComparableListImpl<T extends @Nullable Object>
       extends AbstractList<T>
       implements ComparableList<T> {
     private final List<T> list;
@@ -1337,12 +1355,12 @@ public class FlatLists {
       return list.size();
     }
 
-    @Override @NonNull public Object[] toArray(@NonNull ComparableListImpl<T> this) {
+    @Override public @Nullable Object[] toArray() {
       return this.list.toArray();
     }
 
     @Override public int compareTo(List o) {
-      return compare(list, o);
+      return compare((List) list, o);
     }
 
     static <T extends Comparable<T>> int compare(List<T> list0, List<T> list1) {

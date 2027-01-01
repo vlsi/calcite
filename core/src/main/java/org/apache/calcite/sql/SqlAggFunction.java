@@ -29,7 +29,7 @@ import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.util.Optionality;
 import org.apache.calcite.util.Static;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -119,7 +119,7 @@ public abstract class SqlAggFunction extends SqlFunction implements Context {
 
   //~ Methods ----------------------------------------------------------------
 
-  @Override public <T extends Object> @Nullable T unwrap(Class<T> clazz) {
+  @Override public <T> @Nullable T unwrap(Class<T> clazz) {
     return clazz.isInstance(this) ? clazz.cast(this) : null;
   }
 
@@ -214,6 +214,20 @@ public abstract class SqlAggFunction extends SqlFunction implements Context {
   /** Returns whether this aggregate function allows specifying null treatment
    * ({@code RESPECT NULLS} or {@code IGNORE NULLS}). */
   public boolean allowsNullTreatment() {
+    return false;
+  }
+
+  /** Returns whether permuting the input rows of this aggregate call is
+   * guaranteed to leave the result unchanged.
+   *
+   * <p>For example, {@code COUNT} is independent of row order, but the
+   * result of {@code SUM} can depend on row order if the type system
+   * uses floating-point arithmetic to accumulate the sum.
+   *
+   * <p>The default is {@code false}, which makes no such guarantee.
+   * A user-defined aggregate may override this method if it guarantees
+   * order independence for the given call. */
+  public boolean isOrderIndependent(SqlOperatorBinding call) {
     return false;
   }
 

@@ -18,11 +18,11 @@ package org.apache.calcite.util.javac;
 
 import org.apache.calcite.config.CalciteSystemProperty;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.codehaus.commons.compiler.util.resource.MapResourceFinder;
 import org.codehaus.commons.compiler.util.resource.ResourceFinder;
 import org.codehaus.janino.JavaSourceClassLoader;
 import org.codehaus.janino.util.ClassFile;
+import org.jspecify.annotations.Nullable;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -178,9 +178,9 @@ public class JaninoCompiler implements JavaCompiler {
         try {
           for (Map.Entry<String, byte[]> entry : map.entrySet()) {
             File file = new File(destDir, entry.getKey() + ".class");
-            FileOutputStream fos = new FileOutputStream(file);
-            fos.write(entry.getValue());
-            fos.close();
+            try (FileOutputStream fos = new FileOutputStream(file)) {
+              fos.write(entry.getValue());
+            }
           }
         } catch (IOException e) {
           throw new RuntimeException(e);

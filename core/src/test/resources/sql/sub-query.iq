@@ -72,6 +72,171 @@ select * from dept where deptno not in (select deptno from emp);
 
 !ok
 
+# CALCITE-8043: SubQueryRemoveRule returns wrong results for an IN sub-query compared with a boolean under IS [NOT] TRUE
+# Checked in Postgres, MySQL, DuckDB
+# UNKNOWN from IN must not be treated as FALSE under a comparison
+select * from dept where ((deptno in (select deptno from emp)) = false) is true;
++--------+-------+
+| DEPTNO | DNAME |
++--------+-------+
++--------+-------+
+(0 rows)
+
+!ok
+
+select * from dept where ((deptno in (select deptno from emp)) <> true) is true;
++--------+-------+
+| DEPTNO | DNAME |
++--------+-------+
++--------+-------+
+(0 rows)
+
+!ok
+
+select * from dept where ((deptno in (select deptno from emp)) = false) is not true;
++--------+-------------+
+| DEPTNO | DNAME       |
++--------+-------------+
+|     10 | Sales       |
+|     20 | Marketing   |
+|     30 | Engineering |
+|     40 | Empty       |
++--------+-------------+
+(4 rows)
+
+!ok
+
+# [CALCITE-8061] SubQueryRemoveRule returns wrong results for a constant IN a sub-query with NULLs under IS [NOT] TRUE
+# emp.deptno contains NULL and does not contain 25, thus IN returns UNKNOWN.
+# Result validated with PostgreSQL and DuckDB
+select (25 in (select deptno from emp)) is true as p;
++-------+
+| P     |
++-------+
+| false |
++-------+
+(1 row)
+
+!ok
+
+# As above, but UNKNOWN IS NOT TRUE keeps all rows.
+# Result validated with PostgreSQL and DuckDB
+select * from dept where (25 in (select deptno from emp)) is not true;
++--------+-------------+
+| DEPTNO | DNAME       |
++--------+-------------+
+|     10 | Sales       |
+|     20 | Marketing   |
+|     30 | Engineering |
+|     40 | Empty       |
++--------+-------------+
+(4 rows)
+
+!ok
+
+# As above, with a row of two constants.
+# Result validated with PostgreSQL and DuckDB
+select ((25, 'M') in (select deptno, gender from emp)) is true as p;
++-------+
+| P     |
++-------+
+| false |
++-------+
+(1 row)
+
+!ok
+
+# As above, with a correlated sub-query. For department 10 the sub-query returns
+# NULL but not 10, thus IN returns UNKNOWN. For the other departments it returns 10.
+# Result validated with PostgreSQL and DuckDB
+select d.deptno,
+  (10 in (select e.deptno from emp as e
+          where e.deptno <> d.deptno or e.deptno is null)) is true as p
+from dept as d;
++--------+-------+
+| DEPTNO | P     |
++--------+-------+
+|     10 | false |
+|     20 | true  |
+|     30 | true  |
+|     40 | true  |
++--------+-------+
+(4 rows)
+
+!ok
+
+# As above, in a join condition. UNKNOWN IS NOT TRUE does not remove any match.
+# Result validated with PostgreSQL and DuckDB
+select d.deptno, e.ename
+from dept as d
+left join emp as e
+on d.deptno = e.deptno and (25 in (select deptno from emp)) is not true
+order by d.deptno, e.ename;
++--------+-------+
+| DEPTNO | ENAME |
++--------+-------+
+|     10 | Bob   |
+|     10 | Jane  |
+|     20 | Eric  |
+|     30 | Alice |
+|     30 | Susan |
+|     40 |       |
++--------+-------+
+(6 rows)
+
+!ok
+
+# As above, but the key is not constant. IN returns UNKNOWN only for
+# department 30, because emp.deptno does not contain 40.
+# Result validated with PostgreSQL and DuckDB
+select d.deptno, e.ename
+from dept as d
+join emp as e
+on d.deptno = e.deptno and (d.deptno + 10 in (select deptno from emp)) is not true
+order by d.deptno, e.ename;
++--------+-------+
+| DEPTNO | ENAME |
++--------+-------+
+|     30 | Alice |
+|     30 | Susan |
++--------+-------+
+(2 rows)
+
+!ok
+
+# [CALCITE-8061] A NULL constant IN a correlated sub-query. IN returns FALSE if the
+# sub-query is empty, which occurs only for department 30, and UNKNOWN otherwise.
+# Result validated with PostgreSQL and DuckDB
+select d.deptno,
+  cast(null as integer) in (select e.deptno from emp as e
+                            where e.deptno = d.deptno + 10) as p
+from dept as d;
++--------+-------+
+| DEPTNO | P     |
++--------+-------+
+|     10 |       |
+|     20 |       |
+|     30 | false |
+|     40 |       |
++--------+-------+
+(4 rows)
+
+!ok
+
+# As above, with NOT IN in a filter.
+# Result validated with PostgreSQL and DuckDB
+select * from dept as d
+where cast(null as integer) not in (select e.deptno from emp as e
+                                    where e.deptno = d.deptno + 10);
++--------+-------------+
+| DEPTNO | DNAME       |
++--------+-------------+
+|     30 | Engineering |
++--------+-------------+
+(1 row)
+
+!ok
+
 # [CALCITE-5638] Assertion Failure during planning correlated query
 SELECT "hr"."emps"."empid", "hr"."emps"."deptno",
  (SELECT count(*) FROM "hr"."emps" AS x WHERE x."salary">"hr"."emps"."salary" AND x."deptno"<"hr"."emps"."deptno")
@@ -2537,6 +2702,7 @@ EnumerableCalc(expr#0..2=[{inputs}], SAL=[$t1])
 !}
 
 # Test filter null NOT IN null correlated
+# Result validated with PostgreSQL and DuckDB
 select sal from "scott".emp e
   where cast(null as int) NOT IN (
     select cast(null as int)
@@ -2549,7 +2715,17 @@ select sal from "scott".emp e
 
 !ok
 !if (use_old_decorr) {
-EnumerableValues(tuples=[[]])
+EnumerableCalc(expr#0..5=[{inputs}], expr#6=[IS NULL($t3)], SAL=[$t1], $condition=[$t6])
+  EnumerableMergeJoin(condition=[=($2, $4)], joinType=[left])
+    EnumerableSort(sort0=[$2], dir0=[ASC])
+      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+        EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[<=($t2, $t3)], proj#0..2=[{exprs}], $condition=[$t4])
+      EnumerableSort(sort0=[$1], dir0=[ASC])
+        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[false], cs=[$t2], DEPTNO=[$t0], rn=[$t1])
+          EnumerableWindow(window#0=[window(partition {0} rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])], constants=[[false]])
+            EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+              EnumerableTableScan(table=[[scott, DEPT]])
 !plan
 !}
 
@@ -2581,6 +2757,7 @@ EnumerableCalc(expr#0..5=[{inputs}], expr#6=[NOT($t3)], expr#7=[IS NOT NULL($t3)
 !}
 
 # Test filter null NOT IN literal correlated
+# Result validated with PostgreSQL and DuckDB
 select sal from "scott".emp e
   where cast(null as int) NOT IN (
     select 1
@@ -2593,11 +2770,22 @@ select sal from "scott".emp e
 
 !ok
 !if (use_old_decorr) {
-EnumerableValues(tuples=[[]])
+EnumerableCalc(expr#0..5=[{inputs}], expr#6=[IS NULL($t3)], SAL=[$t1], $condition=[$t6])
+  EnumerableMergeJoin(condition=[=($2, $4)], joinType=[left])
+    EnumerableSort(sort0=[$2], dir0=[ASC])
+      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+        EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[<=($t2, $t3)], proj#0..2=[{exprs}], $condition=[$t4])
+      EnumerableSort(sort0=[$1], dir0=[ASC])
+        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[true], cs=[$t2], DEPTNO=[$t0], rn=[$t1])
+          EnumerableWindow(window#0=[window(partition {0} rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])], constants=[[true]])
+            EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+              EnumerableTableScan(table=[[scott, DEPT]])
 !plan
 !}
 
 # Test filter null NOT IN required correlated
+# Result validated with PostgreSQL and DuckDB
 select sal from "scott".emp e
   where cast(null as int) NOT IN (
     select deptno
@@ -2610,11 +2798,22 @@ select sal from "scott".emp e
 
 !ok
 !if (use_old_decorr) {
-EnumerableValues(tuples=[[]])
+EnumerableCalc(expr#0..5=[{inputs}], expr#6=[IS NULL($t3)], SAL=[$t1], $condition=[$t6])
+  EnumerableMergeJoin(condition=[=($2, $4)], joinType=[left])
+    EnumerableSort(sort0=[$2], dir0=[ASC])
+      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+        EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[<=($t2, $t3)], proj#0..2=[{exprs}], $condition=[$t4])
+      EnumerableSort(sort0=[$1], dir0=[ASC])
+        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[true], cs=[$t2], DEPTNO=[$t0], rn=[$t1])
+          EnumerableWindow(window#0=[window(partition {0} rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])], constants=[[true]])
+            EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+              EnumerableTableScan(table=[[scott, DEPT]])
 !plan
 !}
 
 # Test filter null NOT IN nullable correlated
+# Result validated with PostgreSQL and DuckDB
 select sal from "scott".emp e
   where cast(null as int) NOT IN (
     select case when deptno > 0 then deptno else null end
@@ -2627,7 +2826,17 @@ select sal from "scott".emp e
 
 !ok
 !if (use_old_decorr) {
-EnumerableValues(tuples=[[]])
+EnumerableCalc(expr#0..5=[{inputs}], expr#6=[IS NULL($t3)], SAL=[$t1], $condition=[$t6])
+  EnumerableMergeJoin(condition=[=($2, $4)], joinType=[left])
+    EnumerableSort(sort0=[$2], dir0=[ASC])
+      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+        EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[<=($t2, $t3)], proj#0..2=[{exprs}], $condition=[$t4])
+      EnumerableSort(sort0=[$1], dir0=[ASC])
+        EnumerableCalc(expr#0..2=[{inputs}], cs=[$t1], DEPTNO=[$t0], rn=[$t2])
+          EnumerableWindow(window#0=[window(partition {0} order by [1 DESC] rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])])
+            EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[0], expr#5=[>($t3, $t4)], expr#6=[null:TINYINT], expr#7=[CASE($t5, $t0, $t6)], expr#8=[IS NOT NULL($t7)], DEPTNO=[$t0], cs=[$t8])
+              EnumerableTableScan(table=[[scott, DEPT]])
 !plan
 !}
 
@@ -2708,6 +2917,7 @@ EnumerableCalc(expr#0..5=[{inputs}], expr#6=[NOT($t3)], expr#7=[IS NOT NULL($t3)
 !}
 
 # Test filter null IN required is unknown correlated
+# Result validated with PostgreSQL and DuckDB
 select sal from "scott".emp e
   where cast(null as int) IN (
     select deptno
@@ -2734,8 +2944,17 @@ select sal from "scott".emp e
 
 !ok
 !if (use_old_decorr) {
-EnumerableCalc(expr#0..7=[{inputs}], SAL=[$t5])
-  EnumerableTableScan(table=[[scott, EMP]])
+EnumerableCalc(expr#0..5=[{inputs}], expr#6=[null:BOOLEAN], expr#7=[IS NOT NULL($t3)], expr#8=[AND($t6, $t7)], expr#9=[IS NULL($t8)], SAL=[$t1], $condition=[$t9])
+  EnumerableMergeJoin(condition=[=($2, $4)], joinType=[left])
+    EnumerableSort(sort0=[$2], dir0=[ASC])
+      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+        EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[<=($t2, $t3)], proj#0..2=[{exprs}], $condition=[$t4])
+      EnumerableSort(sort0=[$1], dir0=[ASC])
+        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[true], cs=[$t2], DEPTNO=[$t0], rn=[$t1])
+          EnumerableWindow(window#0=[window(partition {0} rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])], constants=[[true]])
+            EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+              EnumerableTableScan(table=[[scott, DEPT]])
 !plan
 !}
 
@@ -3359,6 +3578,60 @@ from "scott".emp emp1;
 |  7934 | MILLER | CLERK     | 7782 | 1982-01-23 | 1300.00 |         |     10 |       |
 +-------+--------+-----------+------+------------+---------+---------+--------+-------+
 (14 rows)
+
+!ok
+
+# [CALCITE-7943] SubQueryRemoveRule gives wrong results for "<> SOME" and
+# "= ALL" when another sub-query comes first
+select empno, sal > all (select sal from emp where deptno = 10) as x,
+  comm <> some (select comm from emp where empno = 7499) as y
+from emp where deptno = 30;
++-------+-------+-------+
+| EMPNO | X     | Y     |
++-------+-------+-------+
+|  7499 | false | false |
+|  7521 | false | true  |
+|  7654 | false | true  |
+|  7698 | false |       |
+|  7844 | false | true  |
+|  7900 | false |       |
++-------+-------+-------+
+(6 rows)
+
+!ok
+
+# "= ALL" after an IN sub-query
+select empno, comm in (select comm from emp where deptno = 30) as s,
+  comm = all (select comm from emp where empno = 7499) as a
+from emp where deptno = 30;
++-------+------+-------+
+| EMPNO | S    | A     |
++-------+------+-------+
+|  7499 | true | true  |
+|  7521 | true | false |
+|  7654 | true | false |
+|  7698 |      |       |
+|  7844 | true | false |
+|  7900 |      |       |
++-------+------+-------+
+(6 rows)
+
+!ok
+
+# Correlated "<> SOME" after another sub-query
+select dname, 1000 > all (select comm from emp where emp.deptno = dept.deptno) as x,
+  300 <> some (select comm from emp
+               where emp.deptno = dept.deptno and emp.comm = 300) as y
+from dept;
++------------+-------+-------+
+| DNAME      | X     | Y     |
++------------+-------+-------+
+| ACCOUNTING |       | false |
+| OPERATIONS | true  | false |
+| RESEARCH   |       | false |
+| SALES      | false | false |
++------------+-------+-------+
+(4 rows)
 
 !ok
 
@@ -8837,8 +9110,8 @@ order by 1,2,3,4,5;
 !ok
 
 !if (use_old_decorr) {
-EnumerableSort(sort0=[$0], sort1=[$1], sort2=[$2], sort3=[$3], sort4=[$4], dir0=[ASC], dir1=[ASC], dir2=[ASC], dir3=[ASC], dir4=[ASC])
-  EnumerableCalc(expr#0..5=[{inputs}], proj#0..4=[{exprs}])
+EnumerableCalc(expr#0..5=[{inputs}], proj#0..4=[{exprs}])
+  EnumerableSort(sort0=[$0], sort1=[$1], sort2=[$2], sort3=[$3], sort4=[$4], dir0=[ASC], dir1=[ASC], dir2=[ASC], dir3=[ASC], dir4=[ASC])
     EnumerableHashJoin(condition=[=($1, $5)], joinType=[inner])
       EnumerableValues(tuples=[[{ 'val1a', 6, 8, 10 }, { 'val1b', 8, 16, 19 }, { 'val1a', 16, 12, 21 }, { 'val1a', 16, 12, 10 }, { 'val1c', 8, 16, 19 }, { 'val1d', null, 16, 22 }, { 'val1d', null, 16, 19 }, { 'val1e', 10, null, 25 }, { 'val1e', 10, null, 19 }, { 'val1d', 10, null, 12 }, { 'val1a', 6, 8, 10 }, { 'val1e', 10, null, 19 }]])
       EnumerableCalc(expr#0..3=[{inputs}], expr#4=[0:BIGINT], expr#5=[>($t2, $t4)], expr#6=[null:SMALLINT], expr#7=[CASE($t5, $t3, $t6)], WINDOW_SUM=[$t7], T1B=[$t1])
@@ -11166,5 +11439,923 @@ ORDER BY empno;
 |  7934 | 3 |
 +-------+---+
 (14 rows)
+
+!ok
+
+# [CALCITE-7882] JOIN ON condition with an uncorrelated sub-query followed by
+# a correlated EXISTS fails with "Unable to implement"
+# Result validated against PostgreSQL 18.6.
+# max(sal) is 5000, so KING is excluded.
+# The EXISTS keeps employees who are someone's manager:
+# BLAKE, CLARK, FORD, JONES and SCOTT.
+select e.ename
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal < (select max(s.sal) from emp as s)
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+order by e.ename;
++-------+
+| ENAME |
++-------+
+| BLAKE |
+| CLARK |
+| FORD  |
+| JONES |
+| SCOTT |
++-------+
+(5 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$0], dir0=[ASC])
+  EnumerableCalc(expr#0..4=[{inputs}], ENAME=[$t1])
+    EnumerableHashJoin(condition=[AND(=($3, $5), <($2, $6))], joinType=[semi])
+      EnumerableMergeJoin(condition=[=($0, $4)], joinType=[inner])
+        EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], SAL=[$t5], DEPTNO=[$t7])
+          EnumerableTableScan(table=[[scott, EMP]])
+        EnumerableSort(sort0=[$0], dir0=[ASC])
+          EnumerableAggregate(group=[{3}])
+            EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NOT NULL($t3)], proj#0..7=[{exprs}], $condition=[$t8])
+              EnumerableTableScan(table=[[scott, EMP]])
+      EnumerableNestedLoopJoin(condition=[true], joinType=[left])
+        EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+          EnumerableTableScan(table=[[scott, DEPT]])
+        EnumerableAggregate(group=[{}], EXPR$0=[MAX($5)])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# The correlated EXISTS comes before the uncorrelated scalar sub-query.
+# Result validated against PostgreSQL 18.6.
+select e.ename
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+  and e.sal < (select max(s.sal) from emp as s)
+order by e.ename;
++-------+
+| ENAME |
++-------+
+| BLAKE |
+| CLARK |
+| FORD  |
+| JONES |
+| SCOTT |
++-------+
+(5 rows)
+
+!ok
+
+# NOT IN removes the managers of clerks (BLAKE 7698, CLARK 7782, SCOTT 7788
+# and FORD 7902). Only JONES remains.
+# Result validated against PostgreSQL 18.6.
+select e.ename, d.dname
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and e.sal < (select max(s.sal) from emp as s)
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+  and e.empno not in (select s.mgr from emp as s where s.job = 'CLERK')
+order by e.ename;
++-------+----------+
+| ENAME | DNAME    |
++-------+----------+
+| JONES | RESEARCH |
++-------+----------+
+(1 row)
+
+!ok
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$0], dir0=[ASC])
+  EnumerableCalc(expr#0..11=[{inputs}], ENAME=[$t1], DNAME=[$t10])
+    EnumerableHashJoin(condition=[AND(=($3, $9), <($2, $11))], joinType=[inner])
+      EnumerableCalc(expr#0..8=[{inputs}], expr#9=[IS NULL($t8)], expr#10=[>=($t6, $t5)], expr#11=[AND($t9, $t10)], expr#12=[0], expr#13=[=($t5, $t12)], expr#14=[OR($t11, $t13)], proj#0..8=[{exprs}], $condition=[$t14])
+        EnumerableHashJoin(condition=[=($0, $7)], joinType=[left])
+          EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+            EnumerableMergeJoin(condition=[=($0, $4)], joinType=[inner])
+              EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], SAL=[$t5], DEPTNO=[$t7])
+                EnumerableTableScan(table=[[scott, EMP]])
+              EnumerableSort(sort0=[$0], dir0=[ASC])
+                EnumerableAggregate(group=[{3}])
+                  EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NOT NULL($t3)], proj#0..7=[{exprs}], $condition=[$t8])
+                    EnumerableTableScan(table=[[scott, EMP]])
+            EnumerableAggregate(group=[{}], c=[COUNT()], ck=[COUNT($3)])
+              EnumerableCalc(expr#0..7=[{inputs}], expr#8=['CLERK':VARCHAR(9)], expr#9=[=($t2, $t8)], proj#0..7=[{exprs}], $condition=[$t9])
+                EnumerableTableScan(table=[[scott, EMP]])
+          EnumerableAggregate(group=[{3}], i=[LITERAL_AGG(true)])
+            EnumerableCalc(expr#0..7=[{inputs}], expr#8=['CLERK':VARCHAR(9)], expr#9=[=($t2, $t8)], proj#0..7=[{exprs}], $condition=[$t9])
+              EnumerableTableScan(table=[[scott, EMP]])
+      EnumerableNestedLoopJoin(condition=[true], joinType=[left])
+        EnumerableCalc(expr#0..2=[{inputs}], proj#0..1=[{exprs}])
+          EnumerableTableScan(table=[[scott, DEPT]])
+        EnumerableAggregate(group=[{}], EXPR$0=[MAX($5)])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# The IN references only the left input, so its rewrite appends auxiliary
+# fields there and the EXISTS must see DEPTNO at its shifted index.
+# Every employee deptno occurs in EMP, and every such department has an
+# employee, so this is the same as joining EMP to DEPT on deptno.
+# Result validated against PostgreSQL 18.6.
+select e.ename, d.dname
+from emp as e
+left join dept as d
+on e.deptno in (select s.deptno from emp as s)
+  and e.deptno = d.deptno
+  and exists (select 1 from emp as s where s.deptno = d.deptno)
+order by e.ename;
++--------+------------+
+| ENAME  | DNAME      |
++--------+------------+
+| ADAMS  | RESEARCH   |
+| ALLEN  | SALES      |
+| BLAKE  | SALES      |
+| CLARK  | ACCOUNTING |
+| FORD   | RESEARCH   |
+| JAMES  | SALES      |
+| JONES  | RESEARCH   |
+| KING   | ACCOUNTING |
+| MARTIN | SALES      |
+| MILLER | ACCOUNTING |
+| SCOTT  | RESEARCH   |
+| SMITH  | RESEARCH   |
+| TURNER | SALES      |
+| WARD   | SALES      |
++--------+------------+
+(14 rows)
+
+!ok
+
+# [CALCITE-7882] Both EXISTS clauses are correlated through the same join
+# variable. Rewriting the first one must give it a fresh id; the join keeps
+# the original id for the second. No employee name equals a department name,
+# so the result is empty. Without the rename, the second reference is left
+# undefined and the join multiplies out to 336 rows.
+# Result validated against PostgreSQL 18.6.
+select e.ename
+from emp as e join dept as d
+on exists (select 1 from emp as s where s.mgr = e.empno)
+  and exists (select 1 from emp as s where s.ename = d.dname)
+order by e.ename;
++-------+
+| ENAME |
++-------+
++-------+
+(0 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableCalc(expr#0..5=[{inputs}], ENAME=[$t1])
+  EnumerableSort(sort0=[$1], dir0=[ASC])
+    EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+      EnumerableMergeJoin(condition=[=($0, $2)], joinType=[inner])
+        EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}])
+          EnumerableTableScan(table=[[scott, EMP]])
+        EnumerableSort(sort0=[$0], dir0=[ASC])
+          EnumerableAggregate(group=[{3}])
+            EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NOT NULL($t3)], proj#0..7=[{exprs}], $condition=[$t8])
+              EnumerableTableScan(table=[[scott, EMP]])
+      EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])
+        EnumerableCalc(expr#0..2=[{inputs}], proj#0..1=[{exprs}])
+          EnumerableTableScan(table=[[scott, DEPT]])
+        EnumerableAggregate(group=[{1}])
+          EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t1):VARCHAR(14)], expr#9=[IS NOT NULL($t1)], EMPNO=[$t0], ENAME0=[$t8], $condition=[$t9])
+            EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# Both EXISTS clauses use the join's correlation variable. Rewriting one
+# must give it a fresh id, so the other can keep the original id.
+# KING is included: JONES, BLAKE and CLARK report to KING, and this query
+# does not compare salaries.
+# Result validated against PostgreSQL 18.6.
+select e.ename, d.dname
+from emp as e join dept as d
+on exists (select 1 from emp as s where s.mgr = e.empno)
+  and exists (select 1 from emp as s where s.deptno = d.deptno)
+  and e.deptno = d.deptno
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(6 rows)
+
+!ok
+
+# The same two EXISTS clauses, with the right-side one rewritten first.
+# Result validated against PostgreSQL 18.6.
+select e.ename, d.dname
+from emp as e join dept as d
+on exists (select 1 from emp as s where s.deptno = d.deptno)
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+  and e.deptno = d.deptno
+order by e.ename;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| SCOTT | RESEARCH   |
++-------+------------+
+(6 rows)
+
+!ok
+
+# The operand of SOME is itself a correlated scalar sub-query. The rewrite
+# of SOME leaves that operand in the join condition, so the operand keeps
+# the join's original correlation variable.
+# Result validated against PostgreSQL 18.6.
+select e.ename
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and (select max(s.sal) from emp as s where s.mgr = e.empno)
+    > some (select t.sal from emp as t where t.deptno = e.deptno)
+order by e.ename;
++-------+
+| ENAME |
++-------+
+| BLAKE |
+| JONES |
+| KING  |
+| SCOTT |
++-------+
+(4 rows)
+
+!ok
+
+# The same scalar sub-query occurs once by itself and once inside the
+# operand of SOME. Replacing the first occurrence does not remove the copy
+# inside the operand, so the join must keep that copy's correlation variable.
+# Result validated against PostgreSQL 18.6.
+select e.ename
+from emp as e join dept as d
+on e.deptno = d.deptno
+  and (select max(s.sal) from emp as s where s.mgr = e.empno) > 100
+  and (select max(s.sal) from emp as s where s.mgr = e.empno)
+    > some (select t.sal from emp as t where t.job = 'CLERK')
+order by e.ename;
++-------+
+| ENAME |
++-------+
+| BLAKE |
+| CLARK |
+| JONES |
+| KING  |
+| SCOTT |
++-------+
+(5 rows)
+
+!ok
+
+# [CALCITE-7882] Both EXISTS clauses are correlated through the join's
+# variable, with the first depending on both sides and the second on the left.
+# Result validated against PostgreSQL 18.6.
+select e.ename, d.dname
+from emp as e join dept as d
+on exists (select 1 from emp as s where s.mgr = e.empno and s.deptno = d.deptno)
+  and exists (select 1 from emp as s where s.mgr = e.empno)
+order by e.ename, d.dname;
++-------+------------+
+| ENAME | DNAME      |
++-------+------------+
+| BLAKE | SALES      |
+| CLARK | ACCOUNTING |
+| FORD  | RESEARCH   |
+| JONES | RESEARCH   |
+| KING  | ACCOUNTING |
+| KING  | RESEARCH   |
+| KING  | SALES      |
+| SCOTT | RESEARCH   |
++-------+------------+
+(8 rows)
+
+!ok
+
+# [CALCITE-7887] SubQueryRemoveRule fails for a sub-query inside a window function
+# SELECT list with a sub-query correlated to the current scope followed by
+# one correlated to an outer scope. SubQueryRemoveRule used to rewrite one
+# sub-query of a Project per call, so the second one was bound to the inner
+# input instead of DEPT ("Correlation variable $cor1 should be defined").
+select d.dname,
+  (select max((select count(*) from emp as s where s.mgr = e.empno)
+       + (select count(*) from emp as s where s.deptno = d.deptno))
+   from emp as e) as c
+from dept as d
+order by d.dname;
++------------+----+
+| DNAME      | C  |
++------------+----+
+| ACCOUNTING |  8 |
+| OPERATIONS |  5 |
+| RESEARCH   | 10 |
+| SALES      | 11 |
++------------+----+
+(4 rows)
+
+!ok
+
+# The same sub-queries in the other order
+select d.dname,
+  (select max((select count(*) from emp as s where s.deptno = d.deptno)
+       + (select count(*) from emp as s where s.mgr = e.empno))
+   from emp as e) as c
+from dept as d
+order by d.dname;
++------------+----+
+| DNAME      | C  |
++------------+----+
+| ACCOUNTING |  8 |
+| OPERATIONS |  5 |
+| RESEARCH   | 10 |
+| SALES      | 11 |
++------------+----+
+(4 rows)
+
+!ok
+
+# Several sub-queries of different kinds in one SELECT list, each adding
+# auxiliary fields to the input
+select e.ename,
+  (select count(*) from emp as s where s.mgr = e.empno) as c1,
+  e.sal < (select max(s.sal) from emp as s) as c2,
+  exists (select 1 from emp as s where s.mgr = e.empno) as c3,
+  e.deptno in (select d.deptno from dept as d where d.loc = 'DALLAS') as c4,
+  e.mgr not in (select s.mgr from emp as s where s.job = 'CLERK') as c5
+from emp as e
+order by e.ename;
++--------+----+-------+-------+-------+-------+
+| ENAME  | C1 | C2    | C3    | C4    | C5    |
++--------+----+-------+-------+-------+-------+
+| ADAMS  |  0 | true  | false | true  | false |
+| ALLEN  |  0 | true  | false | false | false |
+| BLAKE  |  5 | true  | true  | false | true  |
+| CLARK  |  1 | true  | true  | false | true  |
+| FORD   |  1 | true  | true  | true  | true  |
+| JAMES  |  0 | true  | false | false | false |
+| JONES  |  2 | true  | true  | true  | true  |
+| KING   |  3 | false | true  | false |       |
+| MARTIN |  0 | true  | false | false | false |
+| MILLER |  0 | true  | false | false | false |
+| SCOTT  |  1 | true  | true  | true  | true  |
+| SMITH  |  0 | true  | false | true  | false |
+| TURNER |  0 | true  | false | false | false |
+| WARD   |  0 | true  | false | false | false |
++--------+----+-------+-------+-------+-------+
+(14 rows)
+
+!ok
+
+# [CALCITE-2136] SubQueryRemoveRule.Project generated error plan
+# This sql program was validated in PostgreSQL
+select t1.ename as name,
+  (select count(1) from emp t2 where t2.ename = t1.ename) as c
+from emp t1
+order by t1.ename;
++--------+---+
+| NAME   | C |
++--------+---+
+| ADAMS  | 1 |
+| ALLEN  | 1 |
+| BLAKE  | 1 |
+| CLARK  | 1 |
+| FORD   | 1 |
+| JAMES  | 1 |
+| JONES  | 1 |
+| KING   | 1 |
+| MARTIN | 1 |
+| MILLER | 1 |
+| SCOTT  | 1 |
+| SMITH  | 1 |
+| TURNER | 1 |
+| WARD   | 1 |
++--------+---+
+(14 rows)
+
+!ok
+
+# [CALCITE-7930] Correlated sub-query with ROLLUP or GROUPING SETS loses the
+# () group when the sub-query input is empty
+# The next 4 queries belong to CALCITE-7930: 2 queries, each run with
+# expand false and with expand true, because the top-down decorrelator
+# fails in both modes.
+# G is the number of groups for each department. DEPT 40 has no employees,
+# so only the () group remains, and G is 1.
+!set expand false
+
+# Query 1 of 4: ROLLUP(job), expand false.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by rollup(job)) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 4 |
+|     20 | 4 |
+|     30 | 4 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+# Query 2 of 4: GROUPING SETS ((job), (mgr), ()), expand false.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by grouping sets ((job), (mgr), ())) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 7 |
+|     20 | 8 |
+|     30 | 6 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+!set expand true
+
+# Query 3 of 4: ROLLUP(job), expand true.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by rollup(job)) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 4 |
+|     20 | 4 |
+|     30 | 4 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+# Query 4 of 4: GROUPING SETS ((job), (mgr), ()), expand true.
+# Validated: PostgreSQL 14 gives the same rows.
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by grouping sets ((job), (mgr), ())) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 7 |
+|     20 | 8 |
+|     30 | 6 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+!set expand false
+
+# [CALCITE-7929] RelDecorrelator replaces an uncorrelated EXISTS with TRUE
+# when the query also has a correlated sub-query.
+# The expected output of each of the next 5 queries was validated in two
+# ways: PostgreSQL 14 with the same EMP and DEPT rows gives the same
+# result, and so does Calcite with the top-down decorrelator.
+
+# No employee earns more than 10000, so E is FALSE in each row
+select deptno,
+  exists (select 1 from emp where sal > 10000) as e,
+  exists (select 1 from emp where emp.deptno = dept.deptno) as ec
+from dept;
++--------+-------+-------+
+| DEPTNO | E     | EC    |
++--------+-------+-------+
+|     10 | false | true  |
+|     20 | false | true  |
+|     30 | false | true  |
+|     40 | false | false |
++--------+-------+-------+
+(4 rows)
+
+!ok
+
+# Same sub-queries in WHERE: the uncorrelated EXISTS is FALSE, so no rows
+select deptno
+from dept
+where exists (select 1 from emp where sal > 10000)
+  and exists (select 1 from emp where emp.deptno = dept.deptno);
++--------+
+| DEPTNO |
++--------+
++--------+
+(0 rows)
+
+!ok
+
+# GROUP BY a constant over an empty input gives no group, so C is NULL.
+# PostgreSQL rejects GROUP BY 'a', so it ran with GROUP BY 'a'::text.
+select deptno,
+  (select count(*) from emp where sal > 10000 group by 'a') as c,
+  exists (select 1 from emp where emp.deptno = dept.deptno) as ec
+from dept;
++--------+---+-------+
+| DEPTNO | C | EC    |
++--------+---+-------+
+|     10 |   | true  |
+|     20 |   | true  |
+|     30 |   | true  |
+|     40 |   | false |
++--------+---+-------+
+(4 rows)
+
+!ok
+
+# The uncorrelated EXISTS inside the correlated sub-query is FALSE,
+# so EC is FALSE in each row
+select deptno,
+  exists (select 1 from emp where emp.deptno = dept.deptno
+          and exists (select 1 from emp where sal > 10000)) as ec
+from dept;
++--------+-------+
+| DEPTNO | EC    |
++--------+-------+
+|     10 | false |
+|     20 | false |
+|     30 | false |
+|     40 | false |
++--------+-------+
+(4 rows)
+
+!ok
+
+# ROLLUP mixes a constant key and a non-constant key. The sub-query is
+# uncorrelated, so the constant key must stay; dropping it made the
+# grouping sets invalid. PostgreSQL ran it with ROLLUP('a'::text, job).
+select deptno,
+  (select count(*) from (select job from emp
+                         group by rollup('a', job)) t) as c,
+  exists (select 1 from emp where emp.deptno = dept.deptno) as ec
+from dept;
++--------+---+-------+
+| DEPTNO | C | EC    |
++--------+---+-------+
+|     10 | 7 | true  |
+|     20 | 7 | true  |
+|     30 | 7 | true  |
+|     40 | 7 | false |
++--------+---+-------+
+(4 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, 1), (1, 3)),
+     s(a, b) as (values (1, 2))
+select t.x, t.y,
+  (t.x, t.y) < some (select a, b from s) as lt_some,
+  (t.x, t.y) <> some (select a, b from s) as ne_some,
+  (t.x, t.y) = all (select a, b from s) as eq_all,
+  (t.x, t.y) >= all (select a, b from s) as ge_all
+from t;
++---+---+---------+---------+--------+--------+
+| X | Y | LT_SOME | NE_SOME | EQ_ALL | GE_ALL |
++---+---+---------+---------+--------+--------+
+| 1 | 1 | true    | true    | false  | false  |
+| 1 | 3 | false   | true    | false  | true   |
++---+---+---------+---------+--------+--------+
+(2 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# With correlated sub-queries.
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, 1), (1, 3)),
+     s(a, b) as (values (1, 2))
+select t.x, t.y,
+  (t.x, t.y) < some (select a, b from s where s.a = t.x) as lt_some,
+  (t.x, t.y) <> some (select a, b from s where s.a = t.x) as ne_some,
+  (t.x, t.y) >= all (select a, b from s where s.a = t.x) as ge_all
+from t;
++---+---+---------+---------+--------+
+| X | Y | LT_SOME | NE_SOME | GE_ALL |
++---+---+---------+---------+--------+
+| 1 | 1 | true    | true    | false  |
+| 1 | 3 | false   | true    | true   |
++---+---+---------+---------+--------+
+(2 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# With NULL values. The first column that is not equal decides
+# a row comparison: (1, NULL) < (2, 0) is TRUE, (2, 1) < (2, NULL) is UNKNOWN,
+# and (NULL, 1) <> (2, 0) is TRUE.
+# The result of this query was validated using Postgres.
+with t(x, y) as (values (1, cast(null as int)), (2, 1), (cast(null as int), 1)),
+     s(a, b) as (values (2, 0), (2, cast(null as int)))
+select t.x, t.y,
+  (t.x, t.y) < some (select a, b from s) as lt_some,
+  (t.x, t.y) <> some (select a, b from s) as ne_some,
+  (t.x, t.y) >= all (select a, b from s) as ge_all
+from t;
++---+---+---------+---------+--------+
+| X | Y | LT_SOME | NE_SOME | GE_ALL |
++---+---+---------+---------+--------+
+| 1 |   | true    | true    | false  |
+| 2 | 1 |         | true    |        |
+|   | 1 |         | true    |        |
++---+---+---------+---------+--------+
+(3 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+# With three columns. (1, 2, 3) < SOME is TRUE only because
+# of (1, 2, 4), where the third column decides.
+# The result of this query was validated using Postgres.
+with t(x, y, z) as (values (1, 2, 3), (1, 3, 0), (2, 0, 0)),
+     s(a, b, c) as (values (1, 2, 4), (0, 9, 9))
+select t.x, t.y, t.z,
+  (t.x, t.y, t.z) < some (select a, b, c from s) as lt_some,
+  (t.x, t.y, t.z) <= all (select a, b, c from s) as le_all,
+  (t.x, t.y, t.z) > some (select a, b, c from s) as gt_some
+from t;
++---+---+---+---------+--------+---------+
+| X | Y | Z | LT_SOME | LE_ALL | GT_SOME |
++---+---+---+---------+--------+---------+
+| 1 | 2 | 3 | true    | false  | true    |
+| 1 | 3 | 0 | false   | false  | true    |
+| 2 | 0 | 0 | false   | false  | true    |
++---+---+---+---------+--------+---------+
+(3 rows)
+
+!ok
+
+# [CALCITE-7894] Quantified comparisons with SOME and ALL compare only the first column of a row
+select "c", "d", "d" <> some (select 4) as ne_some
+from (values (1, 2), (3, 4)) as v("c", "d");
++---+---+---------+
+| c | d | NE_SOME |
++---+---+---------+
+| 1 | 2 | true    |
+| 3 | 4 | false   |
++---+---+---------+
+(2 rows)
+
+!ok
+
+# [CALCITE-7931] RelDecorrelator gives wrong results for a correlated
+# sub-query with GROUPING SETS that contain a constant key
+# Each department with employees has 2 groups, ('a') and (). DEPT 40 has
+# no employees, so only the () group remains. PostgreSQL 14 gives the same
+# result (with 'a'::text).
+select deptno,
+  (select count(*) from
+     (select count(*) as n from emp where emp.deptno = dept.deptno
+      group by grouping sets (('a'), ())) as t) as g
+from dept;
++--------+---+
+| DEPTNO | G |
++--------+---+
+|     10 | 2 |
+|     20 | 2 |
+|     30 | 2 |
+|     40 | 1 |
++--------+---+
+(4 rows)
+
+!ok
+
+# [CALCITE-7974] Many query rewrites lose the WITHIN GROUP sort order and/or
+# FILTER and/or WITHIN DISTINCT of an Aggregate
+# All results validated with PostgreSQL 14.
+# PostgreSQL query: STRING_AGG(e.ename, ',' ORDER BY e.ename DESC).
+SELECT d.deptno,
+  (SELECT LISTAGG(e.ename) WITHIN GROUP (ORDER BY e.ename DESC)
+   FROM emp e WHERE e.deptno = d.deptno) AS names
+FROM dept d
+ORDER BY d.deptno;
++--------+--------------------------------------+
+| DEPTNO | NAMES                                |
++--------+--------------------------------------+
+|     10 | MILLER,KING,CLARK                    |
+|     20 | SMITH,SCOTT,JONES,FORD,ADAMS         |
+|     30 | WARD,TURNER,MARTIN,JAMES,BLAKE,ALLEN |
+|     40 |                                      |
++--------+--------------------------------------+
+(4 rows)
+
+!ok
+
+# Same, with an expression over the aggregate
+SELECT d.deptno,
+  (SELECT LOWER(LISTAGG(e.ename) WITHIN GROUP (ORDER BY e.ename DESC))
+   FROM emp e WHERE e.deptno = d.deptno) AS names
+FROM dept d
+ORDER BY d.deptno;
++--------+--------------------------------------+
+| DEPTNO | NAMES                                |
++--------+--------------------------------------+
+|     10 | miller,king,clark                    |
+|     20 | smith,scott,jones,ford,adams         |
+|     30 | ward,turner,martin,james,blake,allen |
+|     40 |                                      |
++--------+--------------------------------------+
+(4 rows)
+
+!ok
+
+# The type of PERCENTILE_DISC is the type of its sort key. A wrong sort
+# key gave "Decorrelation produced a relation with a different type".
+SELECT d.deptno,
+  (SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY e.sal)
+   FROM emp e WHERE e.deptno = d.deptno) AS median_sal
+FROM dept d
+ORDER BY d.deptno;
++--------+------------+
+| DEPTNO | MEDIAN_SAL |
++--------+------------+
+|     10 |    2450.00 |
+|     20 |    2975.00 |
+|     30 |    1250.00 |
+|     40 |            |
++--------+------------+
+(4 rows)
+
+!ok
+
+# ENAME is unique, so SUM(e.sal) WITHIN DISTINCT (e.ename) is SUM(e.sal).
+# With the wrong key it was SUM(DISTINCT e.sal): 7875.00 for DEPTNO 20.
+# PostgreSQL query: SUM(x.sal) FROM (SELECT DISTINCT e.ename, e.sal ...) AS x.
+SELECT d.deptno,
+  (SELECT SUM(e.sal) WITHIN DISTINCT (e.ename)
+   FROM emp e WHERE e.deptno = d.deptno) AS total_sal
+FROM dept d
+ORDER BY d.deptno;
++--------+-----------+
+| DEPTNO | TOTAL_SAL |
++--------+-----------+
+|     10 |   8750.00 |
+|     20 |  10875.00 |
+|     30 |   9400.00 |
+|     40 |           |
++--------+-----------+
+(4 rows)
+
+!ok
+
+# Same, with an expression over the aggregate
+SELECT d.deptno,
+  (SELECT CAST(SUM(e.sal) WITHIN DISTINCT (e.ename) AS INTEGER)
+   FROM emp e WHERE e.deptno = d.deptno) AS total_sal
+FROM dept d
+ORDER BY d.deptno;
++--------+-----------+
+| DEPTNO | TOTAL_SAL |
++--------+-----------+
+|     10 |      8750 |
+|     20 |     10875 |
+|     30 |      9400 |
+|     40 |           |
++--------+-----------+
+(4 rows)
+
+!ok
+
+# TopDownGeneralDecorrelator gives a wrong result when the input of an
+# Aggregate is a Join whose left input gets the correlation columns.
+# The correlation columns move the columns of the right input, but the
+# decorrelator finds the group key at its old position. Here DNO was read
+# from the correlation column D.DEPTNO, which gave 20 for DEPTNO 10 and 20.
+# Result validated with PostgreSQL 14.
+SELECT d.deptno,
+  (SELECT SUM(t.dno)
+   FROM (SELECT DISTINCT e.deptno, d2.deptno AS dno
+         FROM (SELECT deptno FROM emp WHERE deptno > d.deptno) AS e
+         JOIN dept AS d2 ON e.deptno = d2.deptno) AS t) AS s
+FROM dept AS d
+ORDER BY d.deptno;
++--------+----+
+| DEPTNO | S  |
++--------+----+
+|     10 | 50 |
+|     20 | 30 |
+|     30 |    |
+|     40 |    |
++--------+----+
+(4 rows)
+
+!ok
+
+# [CALCITE-8028] RelDecorrelator rewrites an uncorrelated Sort with OFFSET or FETCH to ROW_NUMBER
+# The limit does not use the correlation, so it selects the same employees for
+# every outer row: the three lowest salaries, 800, 950 and 1100.
+# Result validated with PostgreSQL
+SELECT e.empno, e.ename, e.sal
+FROM "scott".emp AS e
+WHERE EXISTS (
+  SELECT 1
+  FROM (SELECT empno FROM "scott".emp ORDER BY sal LIMIT 3) AS s
+  WHERE s.empno = e.empno)
+ORDER BY e.sal;
++-------+-------+---------+
+| EMPNO | ENAME | SAL     |
++-------+-------+---------+
+|  7369 | SMITH |  800.00 |
+|  7900 | JAMES |  950.00 |
+|  7876 | ADAMS | 1100.00 |
++-------+-------+---------+
+(3 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$2], dir0=[ASC])
+  EnumerableHashJoin(condition=[=($0, $3)], joinType=[semi])
+    EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], SAL=[$t5])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0])
+      EnumerableLimit(fetch=[3])
+        EnumerableSort(sort0=[$5], dir0=[ASC])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# The same limit with an offset still does not depend on the outer row.
+# Result validated with PostgreSQL
+SELECT e.empno, e.ename, e.sal
+FROM "scott".emp AS e
+WHERE EXISTS (
+  SELECT 1
+  FROM (SELECT empno FROM "scott".emp ORDER BY sal LIMIT 2 OFFSET 1) AS s
+  WHERE s.empno = e.empno)
+ORDER BY e.sal;
++-------+-------+---------+
+| EMPNO | ENAME | SAL     |
++-------+-------+---------+
+|  7900 | JAMES |  950.00 |
+|  7876 | ADAMS | 1100.00 |
++-------+-------+---------+
+(2 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$2], dir0=[ASC])
+  EnumerableHashJoin(condition=[=($0, $3)], joinType=[semi])
+    EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], SAL=[$t5])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0])
+      EnumerableLimit(offset=[1], fetch=[2])
+        EnumerableSort(sort0=[$5], dir0=[ASC])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# [CALCITE-8049] RexImplicationChecker fails on a predicate that contains a sub-query
+# Result validated with DuckDB, Spark and PostgreSQL
+select count(*) as c from (
+  select distinct ename from (
+    select empno, ename from emp where exists (select 1 from dept) and empno > 1
+    intersect
+    select empno, ename from emp) as n) as m;
++----+
+| C  |
++----+
+| 14 |
++----+
+(1 row)
+
+!ok
+
+# As above, but the predicate uses a column of the outer query instead of a sub-query.
+# Result validated with DuckDB and PostgreSQL
+select dname from dept as d where exists (
+  select distinct ename from (
+    select empno, ename from emp where d.dname = 'SALES' and empno > 1
+    intersect
+    select empno, ename from emp) as n);
++-------+
+| DNAME |
++-------+
+| SALES |
++-------+
+(1 row)
 
 !ok

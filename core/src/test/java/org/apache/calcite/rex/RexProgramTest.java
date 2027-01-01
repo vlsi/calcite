@@ -18,9 +18,13 @@ package org.apache.calcite.rex;
 
 import org.apache.calcite.avatica.util.ByteString;
 import org.apache.calcite.avatica.util.TimeUnit;
+import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.Strong;
+import org.apache.calcite.plan.volcano.VolcanoPlanner;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rel.metadata.NullSentinel;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -59,8 +63,8 @@ import com.google.common.collect.Multimap;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matcher;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
@@ -73,6 +77,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Supplier;
 
+import static org.apache.calcite.test.Matchers.hasRex;
 import static org.apache.calcite.test.Matchers.isRangeSet;
 
 import static org.hamcrest.CoreMatchers.equalTo;
@@ -82,10 +87,12 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.hasToString;
+import static org.hamcrest.Matchers.lessThan;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import static java.util.Objects.requireNonNull;
@@ -1132,6 +1139,34 @@ class RexProgramTest extends RexProgramTestBase {
         "IS NOT NULL(?0.int1)");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7263">[CALCITE-7263]
+   * Combine RexSimplify.simplifyIsNull and simplifyIsNotNull</a>. */
+  @Test void testSimplifyIs() {
+    // "null is null" to "true"; "null is not null" to "false"
+    checkSimplify(isNull(nullInt), "true");
+    checkSimplify(isNotNull(nullInt), "false");
+
+    // "1 is null" to "false"; "1 is not null" to "true"
+    checkSimplify(isNull(literal(1)), "false");
+    checkSimplify(isNotNull(literal(1)), "true");
+
+    // "(CASE WHEN FALSE THEN 1 ELSE 2) is null" to "false";
+    // "(CASE WHEN FALSE THEN 1 ELSE 2) is not null" to "true":
+    // the argument is simplified first
+    checkSimplify(isNull(case_(falseLiteral, literal(1), literal(2))), "false");
+    checkSimplify(isNotNull(case_(falseLiteral, literal(1), literal(2))), "true");
+
+    // "(x * y) is null" simplifies to "x is null or y is null";
+    // "(x * y) is not null" simplifies to "x is not null and y is not null"
+    checkSimplify(isNull(mul(vInt(0), vInt(1))),
+        "OR(IS NULL(?0.int0), IS NULL(?0.int1))");
+    checkSimplify(isNotNull(mul(vInt(0), vInt(1))),
+        "AND(IS NOT NULL(?0.int0), IS NOT NULL(?0.int1))");
+    checkSimplify(isNull(mul(vIntNotNull(0), vInt(1))), "IS NULL(?0.int1)");
+    checkSimplify(isNotNull(mul(vIntNotNull(0), vInt(1))), "IS NOT NULL(?0.int1)");
+  }
+
   @Test void simplifyStrong() {
     checkSimplify(ge(trueLiteral, falseLiteral), "true");
     checkSimplify3(ge(trueLiteral, nullBool), "null:BOOLEAN", "false", "true");
@@ -1895,6 +1930,123 @@ class RexProgramTest extends RexProgramTestBase {
   }
 
   /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8066">[CALCITE-8066]
+   * RexSimplify output grows quadratically when simplifying a boolean CASE
+   * with many equality branches on a nullable operand</a>. */
+  @Test void testSimplifyLargeBooleanCaseOnVarcharEquality() {
+    final int n = 400;
+    final List<RexNode> operands = new ArrayList<>();
+    for (int i = 0; i < n; i++) {
+      operands.add(eq(vVarchar(), rexBuilder.makeLiteral("K" + i)));
+      operands.add(i % 8 == 0 ? trueLiteral : falseLiteral);
+    }
+    operands.add(falseLiteral);
+    final RexNode simplified = simplify.simplifyUnknownAsFalse(case_(operands));
+    assertThat(simplified.toString().length(), lessThan(50 * n));
+  }
+
+  /** A small instance of the boolean CASE in
+   * {@link #testSimplifyLargeBooleanCaseOnVarcharEquality()}: the later branch
+   * is implied by its own condition, so the earlier conditions drop out. */
+  @Test void testSimplifySmallBooleanCaseOnIntEquality() {
+    final List<RexNode> operands = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      operands.add(eq(vInt(), literal(i)));
+      operands.add(i % 8 == 0 ? trueLiteral : falseLiteral);
+    }
+    operands.add(falseLiteral);
+    checkSimplifyFilter(case_(operands), "SEARCH(?0.int0, Sarg[0, 8])");
+  }
+
+  /** Small instance of the CASE in CALCITE-8066 on a nullable VARCHAR
+   * operand; the earlier false branches must not leave conjuncts behind. */
+  @Test void testSimplifySmallBooleanCaseOnVarcharEquality() {
+    final List<RexNode> operands = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      operands.add(eq(vVarchar(), rexBuilder.makeLiteral("K" + i)));
+      operands.add(i % 8 == 0 ? trueLiteral : falseLiteral);
+    }
+    operands.add(falseLiteral);
+    checkSimplifyFilter(case_(operands), "SEARCH(?0.varchar0, Sarg['K0', 'K8']:CHAR(2))");
+  }
+
+  /** Tests {@link RelOptPredicateList#isEffectivelyNotNull(RexNode)} for
+   * CALCITE-8066: a true comparison implies its operands are not null. */
+  @Test void testIsEffectivelyNotNullFromComparison() {
+    final RexNode x = vInt();
+    final RexNode y = vInt(1);
+    for (RexNode p : ImmutableList.of(eq(x, literal(1)), ne(x, literal(1)),
+        gt(x, literal(1)), ge(x, literal(1)), lt(x, literal(1)),
+        le(x, literal(1)))) {
+      final RelOptPredicateList predicates =
+          RelOptPredicateList.of(rexBuilder, ImmutableList.of(p));
+      assertTrue(predicates.isEffectivelyNotNull(x), p::toString);
+      assertFalse(predicates.isEffectivelyNotNull(y), p::toString);
+    }
+    // IS NOT DISTINCT FROM can be true when the operand is null
+    final RelOptPredicateList notDistinct =
+        RelOptPredicateList.of(rexBuilder,
+            ImmutableList.of(isNotDistinctFrom(x, literal(1))));
+    assertFalse(notDistinct.isEffectivelyNotNull(x));
+  }
+
+  /** Tests that a SEARCH is effectively not null only if its operand is. */
+  @Test void testIsEffectivelyNotNullOfSearch() {
+    final RexNode x = vInt();
+    final RexNode search =
+        rexBuilder.makeIn(x, ImmutableList.of(literal(1), literal(2)));
+    assertThat(search.getKind(), is(SqlKind.SEARCH));
+    assertFalse(RelOptPredicateList.EMPTY.isEffectivelyNotNull(search));
+    final RelOptPredicateList predicates =
+        RelOptPredicateList.of(rexBuilder, ImmutableList.of(isNotNull(x)));
+    assertTrue(predicates.isEffectivelyNotNull(search));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8061">[CALCITE-8061]
+   * SubQueryRemoveRule returns wrong results for a constant IN a sub-query with
+   * NULLs under IS [NOT] TRUE</a>. */
+  @Test void testIsEffectivelyNotNullOfInSubQuery() {
+    final RelOptCluster cluster =
+        RelOptCluster.create(new VolcanoPlanner(), rexBuilder);
+    final RelNode nullableColumn =
+        LogicalValues.createEmpty(cluster,
+            typeFactory.builder().add("C", tInt(true)).build());
+    final RelNode notNullColumn =
+        LogicalValues.createEmpty(cluster,
+            typeFactory.builder().add("C", tInt(false)).build());
+
+    // "1 IN (sub-query)" can be UNKNOWN if the sub-query can return a NULL,
+    // thus IS NOT TRUE cannot become NOT
+    final RexNode in =
+        RexSubQuery.in(nullableColumn, ImmutableList.of(literal(1)));
+    assertFalse(RelOptPredicateList.EMPTY.isEffectivelyNotNull(in));
+    assertThat(simplify.simplify(isNotTrue(in)), is(isNotTrue(in)));
+
+    // "x IN (sub-query)" with a NOT NULL column is UNKNOWN only if x is NULL
+    final RexNode x = vInt();
+    final RexNode xIn = RexSubQuery.in(notNullColumn, ImmutableList.of(x));
+    assertFalse(RelOptPredicateList.EMPTY.isEffectivelyNotNull(xIn));
+    final RelOptPredicateList predicates =
+        RelOptPredicateList.of(rexBuilder, ImmutableList.of(isNotNull(x)));
+    assertTrue(predicates.isEffectivelyNotNull(xIn));
+  }
+
+  /** As {@link #testSimplifyLargeBooleanCaseOnVarcharEquality()} but each
+   * branch value is a non-literal condition. */
+  @Test void testSimplifyLargeBooleanCaseWithNonLiteralValues() {
+    final int n = 400;
+    final List<RexNode> operands = new ArrayList<>();
+    for (int i = 0; i < n; i++) {
+      operands.add(eq(vInt(), literal(i)));
+      operands.add(gt(vInt(1), literal(i)));
+    }
+    operands.add(falseLiteral);
+    final RexNode simplified = simplify.simplifyUnknownAsFalse(case_(operands));
+    assertThat(simplified.toString().length(), lessThan(200 * n));
+  }
+
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7867">[CALCITE-7867]
    * RexSimplify takes cubic time on long IN and NOT IN lists</a>. An IN list
    * on a NOT NULL operand turns into a large OR of equalities. */
@@ -2288,6 +2440,37 @@ class RexProgramTest extends RexProgramTestBase {
   }
 
   /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8064">[CALCITE-8064]
+   * RexSimplify throws ClassCastException when it combines comparisons with an
+   * exact and an approximate literal</a>. The value of 1 is a BigDecimal and
+   * the value of 0.01E0 is a Double, so RexSimplify cannot compare them, and
+   * it keeps the comparisons as they are. */
+  @Test void testSimplifyExactAndApproximateBounds() {
+    // Paranoid mode cannot enumerate the values of a DOUBLE
+    simplify = this.simplify.withParanoid(false);
+    final RexNode x = input(tDouble(true), 0);
+    final RexNode one = literal(1);
+    final RexNode cent = literal(0.01d);
+    checkSimplifyUnchanged(and(gt(x, one), gt(x, cent)));
+    checkSimplifyUnchanged(or(gt(x, one), le(x, cent)));
+    checkSimplifyUnchanged(and(ne(x, one), ne(x, cent)));
+    checkSimplifyUnchanged(or(ne(x, one), ne(x, cent)));
+    checkSimplifyUnchanged(and(eq(x, one), gt(x, cent)));
+    checkSimplifyUnchanged(and(in(x, one, literal(2)), gt(x, cent)));
+
+    // "x > 1" as a predicate does not decide "x > 0.01E0"
+    final RelOptPredicateList predicates =
+        RelOptPredicateList.of(rexBuilder, ImmutableList.of(gt(x, one)));
+    checkSimplifyFilter(gt(x, cent), predicates, ">($0, 0.01E0)");
+
+    // A DOUBLE literal can also hold a BigDecimal value
+    final RexNode exactOne =
+        rexBuilder.makeExactLiteral(BigDecimal.ONE, tDouble());
+    checkSimplifyUnchanged(eq(exactOne, cent));
+    checkSimplifyUnchanged(lt(exactOne, cent));
+  }
+
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7194">[CALCITE-7194]
    * Simplify comparisons between function calls and literals to SEARCH</a>. */
   @Test void testSimplifyComparisonsOfCallsWithLiteralsToSearch() {
@@ -2475,6 +2658,19 @@ class RexProgramTest extends RexProgramTestBase {
     checkSimplify(and(isNotDistinctFrom(aRef, l10), isNotDistinctFrom(aRef, l20)), "false");
     checkSimplify(and(isNotDistinctFrom(aRef, l10), isNotDistinctFrom(aRef, l20), eq(aRef, l30)),
         "false");
+  }
+
+  /** Unit test for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8050">[CALCITE-8050]
+   * RexSimplify.simplifyComparison leaves a comparison with a NULL literal
+   * when an operand simplifies to NULL</a>. */
+  @Test void testSimplifyComparisonWithOperandSimplifiedToNull() {
+    final RexNode k = vInt();
+    final RexNode y = vIntNotNull();
+    // (CASE WHEN -1 >= 1 AND -1 <= k THEN 0 END) < y; the CASE simplifies to NULL
+    final RexNode e =
+        lt(case_(and(ge(literal(-1), literal(1)), le(literal(-1), k)), literal(0), nullInt), y);
+    checkSimplify2(e, "null:BOOLEAN", "false");
   }
 
   /** Unit test for
@@ -4312,6 +4508,48 @@ class RexProgramTest extends RexProgramTestBase {
     assertThat(s3.getType().isNullable(), is(true));
   }
 
+  /** Simplifies a BOOLEAN NOT NULL expression and checks that the result is
+   * not NULL for the given values, unless its type is nullable. */
+  private void checkSimplifyIsNotNull(RexNode e, RexUnknownAs unknownAs,
+      Map<RexNode, Comparable> values) {
+    assertThat(e.getType().isNullable(), is(false));
+    final RexNode simplified = simplify.simplifyUnknownAs(e, unknownAs);
+    final Comparable value = RexInterpreter.evaluate(simplified, values);
+    assertThat(simplified + " : " + simplified.getType().getFullTypeString()
+            + " evaluates to " + value,
+        simplified.getType().isNullable() || value != NullSentinel.INSTANCE,
+        is(true));
+  }
+
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-8047">[CALCITE-8047]
+   * RexSimplify casts a nullable BOOLEAN to BOOLEAN NOT NULL when it simplifies
+   * a boolean CASE with UNKNOWN as FALSE</a>. */
+  @Test void testSimplifyBooleanCaseCastsToNotNull() {
+    final RexNode b = vBool();
+    final RexNode v = vIntNotNull();
+    final RexNode negative = lt(v, literal(0));
+    // b = NULL, v = -1
+    final Map<RexNode, Comparable> values =
+        ImmutableMap.of(b, NullSentinel.INSTANCE, v, BigDecimal.valueOf(-1));
+    // CASE WHEN b THEN v < 0 ELSE FALSE END
+    final RexNode elseFalse = case_(b, negative, falseLiteral);
+    // CASE WHEN b THEN v < 0 ELSE TRUE END
+    final RexNode elseTrue = case_(b, negative, trueLiteral);
+
+    // CASE WHEN v < 0 THEN elseFalse ELSE FALSE END
+    checkSimplifyIsNotNull(case_(negative, elseFalse, falseLiteral),
+        RexUnknownAs.FALSE, values);
+    // CASE WHEN v < 0 THEN elseTrue ELSE TRUE END
+    checkSimplifyIsNotNull(case_(negative, elseTrue, trueLiteral),
+        RexUnknownAs.TRUE, values);
+    // CASE WHEN TRUE THEN elseFalse ELSE FALSE END; only one branch is left
+    checkSimplifyIsNotNull(case_(trueLiteral, elseFalse, falseLiteral),
+        RexUnknownAs.FALSE, values);
+    // CASE WHEN TRUE THEN elseTrue ELSE TRUE END; only one branch is left
+    checkSimplifyIsNotNull(case_(trueLiteral, elseTrue, trueLiteral),
+        RexUnknownAs.TRUE, values);
+  }
+
   @Test void testSimplifyNot() {
     // "NOT(NOT(x))" => "x"
     checkSimplify(not(not(vBool())), "?0.bool0");
@@ -4565,6 +4803,161 @@ class RexProgramTest extends RexProgramTestBase {
     values.add(unknown);
     values.add(falseSarg);
     assertThat(values, hasSize(2));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6787">[CALCITE-6787]
+   * Simplification process fails to remove the 'is not null' predicate</a>. */
+  @Test void testExpandSearchUnknownAs() {
+    final RexNode ref = input(tInt(true), 0);
+    final Sarg<BigDecimal> nullAsFalseSarg =
+        Sarg.of(
+            RexUnknownAs.FALSE, ImmutableRangeSet.of(
+            Range.closed(BigDecimal.ZERO, new BigDecimal(100))));
+    final RexNode nullAsFalseSearch =
+        rexBuilder.makeCall(SqlStdOperatorTable.SEARCH, ref,
+        rexBuilder.makeSearchArgumentLiteral(nullAsFalseSarg, ref.getType()));
+    // Treating UNKNOWN as UNKNOWN requires the 'IS NOT NULL' guard
+    assertThat(RexUtil.expandSearch(rexBuilder, null, nullAsFalseSearch),
+        hasRex("AND(IS NOT NULL($0), AND(>=($0, 0), <=($0, 100)))"));
+    // Treating UNKNOWN as FALSE makes the 'IS NOT NULL' guard redundant
+    assertThat(
+        RexUtil.expandSearch(rexBuilder, null, nullAsFalseSearch, -1,
+            RexUnknownAs.FALSE),
+        hasRex("AND(>=($0, 0), <=($0, 100))"));
+
+    final Sarg<BigDecimal> nullAsTrueSarg =
+        Sarg.of(RexUnknownAs.TRUE, ImmutableRangeSet.of(Range.greaterThan(BigDecimal.ZERO)));
+    final RexNode nullAsTrueSearch =
+        rexBuilder.makeCall(SqlStdOperatorTable.SEARCH, ref,
+        rexBuilder.makeSearchArgumentLiteral(nullAsTrueSarg, ref.getType()));
+    // Treating UNKNOWN as UNKNOWN requires the 'IS NULL' disjunct
+    assertThat(RexUtil.expandSearch(rexBuilder, null, nullAsTrueSearch),
+        hasRex("OR(IS NULL($0), >($0, 0))"));
+    // Treating UNKNOWN as TRUE makes the 'IS NULL' disjunct redundant
+    assertThat(
+        RexUtil.expandSearch(rexBuilder, null, nullAsTrueSearch, -1,
+            RexUnknownAs.TRUE),
+        hasRex(">($0, 0)"));
+
+    // Descending through NOT negates the context: UNKNOWN is treated as TRUE
+    // inside NOT, so the 'IS NOT NULL' guard is restored; without it,
+    // NOT(SEARCH) would evaluate to UNKNOWN (rather than TRUE) for NULL
+    // input, and a FILTER would drop a row it previously kept
+    final RexNode notNullAsFalseSearch =
+        rexBuilder.makeCall(SqlStdOperatorTable.NOT, nullAsFalseSearch);
+    assertThat(
+        RexUtil.expandSearch(rexBuilder, null, notNullAsFalseSearch, -1,
+            RexUnknownAs.FALSE),
+        hasRex("NOT(AND(IS NOT NULL($0), AND(>=($0, 0), <=($0, 100))))"));
+    // Descending through NOT negates the context: UNKNOWN is treated as TRUE
+    // inside NOT, so the 'IS NULL' disjunct is dropped
+    final RexNode notNullAsTrueSearch =
+        rexBuilder.makeCall(SqlStdOperatorTable.NOT, nullAsTrueSearch);
+    assertThat(
+        RexUtil.expandSearch(rexBuilder, null, notNullAsTrueSearch, -1,
+            RexUnknownAs.FALSE),
+        hasRex("NOT(>($0, 0))"));
+    // Evaluating with $0 = NULL confirms that the expanded NOT expression
+    // keeps the value of the original expression
+    final Map<RexNode, Comparable> nullInput =
+        ImmutableMap.of(ref, NullSentinel.INSTANCE);
+    assertThat(RexInterpreter.evaluate(notNullAsFalseSearch, nullInput),
+        is(true));
+    assertThat(
+        RexInterpreter.evaluate(
+            RexUtil.expandSearch(rexBuilder, null, notNullAsFalseSearch, -1,
+                RexUnknownAs.FALSE), nullInput),
+        is(true));
+
+    // A SEARCH below an operator that distinguishes FALSE from UNKNOWN (here,
+    // IS FALSE) is expanded faithfully, as if UNKNOWN were UNKNOWN
+    final RexNode isFalseSearch =
+        rexBuilder.makeCall(SqlStdOperatorTable.IS_FALSE, nullAsFalseSearch);
+    assertThat(
+        RexUtil.expandSearch(rexBuilder, null, isFalseSearch, -1,
+            RexUnknownAs.FALSE),
+        hasRex("IS FALSE(AND(IS NOT NULL($0), AND(>=($0, 0), <=($0, 100))))"));
+  }
+
+  private <C extends Comparable<C>> RexNode search(RexNode operand,
+      Sarg<C> sarg) {
+    return rexBuilder.makeCall(SqlStdOperatorTable.SEARCH, operand,
+        rexBuilder.makeSearchArgumentLiteral(sarg, operand.getType()));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8054">[CALCITE-8054]
+   * RexUtil.expandSearch does not expand a SEARCH in the operand of a
+   * SEARCH</a>. */
+  @Test void testExpandSearchInSearchOperand() {
+    final RexNode ref = input(tInt(true), 0);
+    final RangeSet<BigDecimal> zeroTo100 =
+        ImmutableRangeSet.of(Range.closed(BigDecimal.ZERO, new BigDecimal(100)));
+    // "x IS NOT FALSE", that is, Sarg[(-∞..false), (false..+∞); NULL AS TRUE]
+    final Sarg<Boolean> notFalse =
+        Sarg.of(RexUnknownAs.TRUE,
+            ImmutableRangeSet.of(Range.singleton(false)).complement());
+
+    final RexNode inner = search(ref, Sarg.of(RexUnknownAs.UNKNOWN, zeroTo100));
+    assertThat(RexUtil.expandSearch(rexBuilder, null, search(inner, notFalse)),
+        hasRex("OR(IS NULL(AND(>=($0, 0), <=($0, 100))), "
+            + "<>(AND(>=($0, 0), <=($0, 100)), false))"));
+    // A SEARCH nested two levels deep is expanded too
+    final RexNode twice = search(search(inner, notFalse), notFalse);
+    final String twiceExpanded =
+        RexUtil.expandSearch(rexBuilder, null, twice).toString();
+    assertFalse(twiceExpanded.contains("SEARCH"), twiceExpanded);
+
+    // The operand of a SEARCH is a value, so the inner SEARCH keeps its
+    // 'IS NOT NULL' guard even in a context that treats UNKNOWN as FALSE.
+    // With $0 = NULL the inner SEARCH is FALSE, so the outer one is FALSE;
+    // without the guard the inner one would be UNKNOWN, and the outer TRUE.
+    final RexNode outer =
+        search(search(ref, Sarg.of(RexUnknownAs.FALSE, zeroTo100)), notFalse);
+    final RexNode expanded =
+        RexUtil.expandSearch(rexBuilder, null, outer, -1, RexUnknownAs.FALSE);
+    assertThat(expanded,
+        hasRex("OR(IS NULL(AND(IS NOT NULL($0), AND(>=($0, 0), <=($0, 100)))), "
+            + "<>(AND(IS NOT NULL($0), AND(>=($0, 0), <=($0, 100))), false))"));
+    final Map<RexNode, Comparable> nullInput =
+        ImmutableMap.of(ref, NullSentinel.INSTANCE);
+    assertThat(RexInterpreter.evaluate(outer, nullInput), is(false));
+    assertThat(RexInterpreter.evaluate(expanded, nullInput), is(false));
+  }
+
+  /** Checks that expanding a SEARCH in the operand of a SEARCH preserves
+   * three-valued logic, for every combination of outer context and input
+   * value, including when the operand contains a NOT(SEARCH(...)). */
+  @Test void testExpandSearchInSearchOperandEquivalence() {
+    final RexNode ref = input(tInt(true), 0);
+    final RangeSet<BigDecimal> zeroTo100 =
+        ImmutableRangeSet.of(Range.closed(BigDecimal.ZERO, new BigDecimal(100)));
+    final Sarg<Boolean> notFalse =
+        Sarg.of(RexUnknownAs.TRUE,
+            ImmutableRangeSet.of(Range.singleton(false)).complement());
+    final RexNode inner =
+        search(ref, Sarg.of(RexUnknownAs.FALSE, zeroTo100));
+    final RexNode outer = search(inner, notFalse);
+    final RexNode notOperand =
+        search(rexBuilder.makeCall(SqlStdOperatorTable.NOT, inner), notFalse);
+    final List<Comparable> values =
+        ImmutableList.of(-1, 0, 50, 100, 101, NullSentinel.INSTANCE);
+
+    for (RexUnknownAs unknownAs : RexUnknownAs.values()) {
+      for (RexNode original : ImmutableList.of(outer, notOperand)) {
+        final RexNode expanded =
+            RexUtil.expandSearch(rexBuilder, null, original, -1, unknownAs);
+        assertFalse(expanded.toString().contains("SEARCH"),
+            "context " + unknownAs + ": " + expanded);
+        for (Comparable value : values) {
+          final Map<RexNode, Comparable> input = ImmutableMap.of(ref, value);
+          assertThat("context " + unknownAs + ", input " + value,
+              RexInterpreter.evaluate(expanded, input),
+              is(RexInterpreter.evaluate(original, input)));
+        }
+      }
+    }
   }
 
   @Test void testInterpreter() {
@@ -5165,5 +5558,43 @@ class RexProgramTest extends RexProgramTestBase {
     RexNode search = in(operand, literal(1), literal(2), literal(3));
 
     checkSimplify(search, "SEARCH(/($0, 5), Sarg[1, 2, 3])");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8048">[CALCITE-8048]
+   * RexSimplify.simplifySearch incorrectly simplifies the operand of SEARCH</a>. */
+  @Test void testSimplifySearchOperandWithNullAsTrue() {
+    final RexNode a = vIntNotNull();
+    final RexNode x = vInt();
+    // a BETWEEN -1 AND 2 AND (x = x) IS DISTINCT FROM FALSE
+    final RexNode e =
+        and(ge(a, literal(-1)), le(a, literal(2)),
+            isDistinctFrom(eq(x, x), falseLiteral));
+    final RexNode once = simplify.simplifyUnknownAs(e, RexUnknownAs.FALSE);
+    // For a NULL x, "x = x" is UNKNOWN and "UNKNOWN IS DISTINCT FROM FALSE"
+    // is TRUE: the SEARCH must keep "NULL AS TRUE" for its operand
+    assertThat(once,
+        hasToString("AND(SEARCH(?0.notNullInt0, Sarg[[-1..2]]), "
+            + "SEARCH(OR(null, IS NOT NULL(?0.int0)), "
+            + "Sarg[(-∞..false), (false..+∞); NULL AS TRUE]))"));
+    // The paranoid simplifier checks that the result is the same
+    final RexNode twice = simplify.simplifyUnknownAs(once, RexUnknownAs.FALSE);
+    assertThat(twice, hasToString(once.toString()));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8048">[CALCITE-8048]
+   * RexSimplify.simplifySearch incorrectly simplifies the operand of SEARCH</a>. */
+  @Test void testSimplifyNotSearchKeepsUnknownAs() {
+    final RexNode x = vInt();
+    final RangeSet<Integer> setAll = ImmutableRangeSet.<Integer>of().complement();
+    final Sarg<Integer> sarg = Sarg.of(RexUnknownAs.UNKNOWN, setAll);
+    // SEARCH(x, Sarg[=]) is "x = x": TRUE for a non-NULL x, UNKNOWN for a NULL x
+    final RexNode search =
+        rexBuilder.makeCall(SqlStdOperatorTable.SEARCH, x,
+            rexBuilder.makeSearchArgumentLiteral(sarg, x.getType()));
+    // NOT (x = x) is FALSE for a non-NULL x, UNKNOWN for a NULL x
+    checkSimplify3(not(search), "AND(null, IS NULL(?0.int0))", "false",
+        "IS NULL(?0.int0)");
   }
 }

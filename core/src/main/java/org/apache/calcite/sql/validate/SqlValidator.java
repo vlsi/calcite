@@ -53,9 +53,8 @@ import org.apache.calcite.sql.validate.implicit.TypeCoercionFactory;
 import org.apache.calcite.sql.validate.implicit.TypeCoercions;
 
 import org.apiguardian.api.API;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.dataflow.qual.Pure;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -125,7 +124,6 @@ public interface SqlValidator {
    *
    * @return catalog reader
    */
-  @Pure
   SqlValidatorCatalogReader getCatalogReader();
 
   /**
@@ -133,7 +131,6 @@ public interface SqlValidator {
    *
    * @return operator table
    */
-  @Pure
   SqlOperatorTable getOperatorTable();
 
   /**
@@ -322,6 +319,16 @@ public interface SqlValidator {
     return false;
   }
 
+  /** Returns whether the validator is currently validating the operand of
+   * an {@code OVER} clause via {@link #validateCallInWindow}. Unlike
+   * {@link #isInWindow}, this does not allow nested aggregates; it only
+   * records that the {@code OVER} clause is present. Implementors that
+   * override {@code validateCallInWindow} should override this method
+   * too. */
+  default boolean isWindowOperand() {
+    return false;
+  }
+
   /**
    * Validates a MATCH_RECOGNIZE clause.
    *
@@ -348,6 +355,20 @@ public interface SqlValidator {
   void validateCall(
       SqlCall call,
       SqlValidatorScope scope);
+
+  /**
+   * Validates a call that is the operand of an {@code OVER} clause, such
+   * as a {@code FILTER} or {@code IGNORE NULLS} wrapper around a window
+   * function.
+   *
+   * @param call  Operator call
+   * @param scope Naming scope
+   */
+  default void validateCallInWindow(
+      SqlCall call,
+      SqlValidatorScope scope) {
+    validateCall(call, scope);
+  }
 
   /**
    * Validates parameters for aggregate function.
@@ -511,7 +532,6 @@ public interface SqlValidator {
    *
    * @return type factory
    */
-  @Pure
   RelDataTypeFactory getTypeFactory();
 
   /**

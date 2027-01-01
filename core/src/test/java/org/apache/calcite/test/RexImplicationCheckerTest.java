@@ -19,6 +19,7 @@ import org.apache.calcite.avatica.util.TimeUnitRange;
 import org.apache.calcite.plan.RexImplicationChecker;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexSimplify;
@@ -206,6 +207,23 @@ public class RexImplicationCheckerTest {
     f.checkNotImplies(xGeA, xGeB);
   }
 
+  /** SQL CHAR bounds must retain all characters, even when the two
+   * literals have the same first character. */
+  @Test void testMultiCharacterBound() {
+    final Fixture f = new Fixture();
+    final RelDataType rowType = f.typeFactory.builder()
+        .add("c", SqlTypeName.CHAR, 3).nullable(true).build();
+    final RexImplicationChecker checker =
+        new RexImplicationChecker(f.rexBuilder, f.executor, rowType);
+    final RexNode c = RexInputRef.of(0, rowType);
+    final RexNode abc = f.charLiteral("abc");
+    final RexNode leAaa = f.le(c, f.charLiteral("aaa"));
+    final RexNode leAbc = f.le(c, abc);
+    assertThat(checker.implies(leAbc, leAaa), is(false));
+    assertThat(checker.implies(leAaa, leAbc), is(true));
+    assertThat(checker.implies(f.eq(c, abc), f.ne(c, abc)), is(false));
+  }
+
   @Test void testSimpleString() {
     final Fixture f = new Fixture();
     final RexNode node1 = f.eq(f.str, f.rexBuilder.makeLiteral("en"));
@@ -276,6 +294,24 @@ public class RexImplicationCheckerTest {
     f.checkImplies(iGe50AndLt60, iGe30);
   }
 
+  /** Both endpoints differ from 20, but the interval includes 20. */
+  @Test void testRangeDoesNotExcludeInteriorValue() {
+    final Fixture f = new Fixture();
+    final RexNode range = f.and(f.ge(f.i, f.literal(10)), f.le(f.i, f.literal(30)));
+    f.checkNotImplies(range, f.ne(f.i, f.literal(20)));
+    f.checkNotImplies(range, f.ne(f.i, f.literal(10)));
+    f.checkImplies(range, f.ne(f.i, f.literal(5)));
+    f.checkImplies(range, f.ne(f.i, f.literal(40)));
+  }
+
+  /** Reversing the bounds and negating equality must give the same result. */
+  @Test void testOpenRangeWithNegatedEquality() {
+    final Fixture f = new Fixture();
+    final RexNode range = f.and(f.lt(f.i, f.literal(30)), f.gt(f.i, f.literal(10)));
+    f.checkNotImplies(range, f.not(f.eq(f.literal(20), f.i)));
+    f.checkImplies(range, f.not(f.eq(f.literal(40), f.i)));
+  }
+
   @Test void testSimpleBetweenCornerCases() {
     final Fixture f = new Fixture();
     final RexNode node1 = f.gt(f.i, f.literal(30));
@@ -321,6 +357,19 @@ public class RexImplicationCheckerTest {
     f.checkNotImplies(node2, node1);
     f.checkImplies(node3, node2);
     f.checkImplies(node2, node2);
+  }
+
+  /** An unbound parameter is not necessarily null. A non-null binding
+   * and i = 10 disprove both implications. */
+  @Test void testDynamicParamIsNull() {
+    final Fixture f = new Fixture();
+    final RexNode param = f.rexBuilder.makeDynamicParam(f.i.getType(), 0);
+    final RexNode isNull = f.isNull(param);
+    final RexNode iGe10 = f.ge(f.i, f.literal(10));
+    f.checkNotImplies(iGe10, isNull);
+    f.checkNotImplies(iGe10, f.or(isNull, f.ge(f.i, f.literal(30))));
+    f.checkImplies(f.and(iGe10, isNull), isNull);
+    f.checkImplies(iGe10, f.or(isNull, f.ge(f.i, f.literal(5))));
   }
 
   @Test void testIsNull() {

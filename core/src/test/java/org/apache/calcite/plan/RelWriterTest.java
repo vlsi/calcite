@@ -28,6 +28,7 @@ import org.apache.calcite.rel.RelDistributions;
 import org.apache.calcite.rel.RelInput;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelShuttleImpl;
+import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.TableModify;
@@ -86,8 +87,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matcher;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -1267,6 +1268,87 @@ class RelWriterTest {
     assertThat(s, isLinux(expected));
   }
 
+  /** RelJsonWriter does not write the FILTER, WITHIN DISTINCT and WITHIN
+   * GROUP of an aggregate call, so the plan that RelJsonReader reads back
+   * computes other values. */
+  @Test void testAggregateCallFieldsRoundTrip() {
+    final FrameworkConfig config = RelBuilderTest.config().build();
+    final RelBuilder builder = RelBuilder.create(config);
+    // Equivalent SQL:
+    //   SELECT deptno,
+    //     COUNT(*) FILTER (WHERE comm IS NOT NULL) AS c,
+    //     SUM(sal) WITHIN DISTINCT (job) AS s,
+    //     COLLECT(ename) WITHIN GROUP (ORDER BY sal) AS l
+    //   FROM emp
+    //   GROUP BY deptno
+    final RelNode rel = builder
+        .scan("EMP")
+        .aggregate(builder.groupKey("DEPTNO"),
+            builder.count()
+                .filter(builder.isNotNull(builder.field("COMM"))).as("C"),
+            builder.sum(builder.field("SAL"))
+                .unique(builder.field("JOB")).as("S"),
+            builder.aggregateCall(SqlStdOperatorTable.COLLECT,
+                builder.field("ENAME")).sort(builder.field("SAL")).as("L"))
+        .build();
+    final String expected = ""
+        + "LogicalAggregate(group=[{3}], C=[COUNT() FILTER $4], "
+        + "S=[SUM($2) WITHIN DISTINCT ($1)], "
+        + "L=[COLLECT($0) WITHIN GROUP ([2])])\n"
+        + "  LogicalProject(ENAME=[$1], JOB=[$2], SAL=[$5], DEPTNO=[$7], "
+        + "$f8=[IS NOT NULL($6)])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(RelOptUtil.toString(rel), isLinux(expected));
+    final RelJsonWriter jsonWriter = new RelJsonWriter();
+    rel.explain(jsonWriter);
+    final String s =
+        deserializeAndDumpToTextFormat(getSchema(rel), jsonWriter.asString());
+    assertThat(s, isLinux(expected));
+  }
+
+  /** Describes the calls of an Aggregate, including IGNORE NULLS, which
+   * {@link AggregateCall#toString()} does not print. */
+  private static String describeAggCalls(RelNode rel) {
+    final StringBuilder b = new StringBuilder();
+    for (AggregateCall call : ((Aggregate) rel).getAggCallList()) {
+      b.append(call).append(call.ignoreNulls() ? " IGNORE NULLS" : "")
+          .append("\n");
+    }
+    return b.toString();
+  }
+
+  /** RelJsonWriter does not write APPROXIMATE and IGNORE NULLS of an
+   * aggregate call. */
+  @Test void testAggregateCallFlagsRoundTrip() {
+    final FrameworkConfig config = RelBuilderTest.config().build();
+    final RelBuilder builder = RelBuilder.create(config);
+    final RelNode rel = builder
+        .scan("EMP")
+        .aggregate(builder.groupKey("DEPTNO"),
+            builder.count(true, "C", builder.field("JOB")).approximate(true),
+            builder.aggregateCall(SqlLibraryOperators.ARRAY_AGG,
+                builder.field("COMM")).ignoreNulls(true).as("A"))
+        .build();
+    final String expected = "COUNT(APPROXIMATE DISTINCT $2)\n"
+        + "ARRAY_AGG($6) IGNORE NULLS\n";
+    assertThat(describeAggCalls(rel), is(expected));
+    final RelJsonWriter jsonWriter = new RelJsonWriter();
+    rel.explain(jsonWriter);
+    final String relJson = jsonWriter.asString();
+    final String s =
+        Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
+          final RelJsonReader reader =
+              new RelJsonReader(cluster, getSchema(rel), rootSchema,
+                  RelJson::withLibraryOperatorTable);
+          try {
+            return describeAggCalls(reader.read(relJson));
+          } catch (IOException e) {
+            throw TestUtil.rethrow(e);
+          }
+        });
+    assertThat(s, is(expected));
+  }
+
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-4804">[CALCITE-4804]
    * Support Snapshot operator serialization and deserialization</a>. */
@@ -1631,10 +1713,47 @@ class RelWriterTest {
         .assertThatPlan(isLinux(expected));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7608">[CALCITE-7608]
+   * Enhance Uncollect to support pass-through fields</a>. The input of the
+   * second Uncollect has two fields named "A"; the JSON plan must keep the
+   * one that is passed through. */
+  @Test void testUncollectDuplicateFieldNames() {
+    final FrameworkConfig config = RelBuilderTest.config().build();
+    final RelBuilder b = RelBuilder.create(config);
+    final RelNode rel = b.scan("EMP")
+        .project(b.field("EMPNO"),
+            b.alias(
+                b.call(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
+                    b.field("ENAME")), "A"))
+        // Output: EMPNO, A (the array), A (an element of the array)
+        .uncollect(ImmutableBitSet.of(0, 1), ImmutableBitSet.of(1), false, true,
+            false)
+        // Pass through the element A, not the array A
+        .uncollect(ImmutableBitSet.of(0, 2), ImmutableBitSet.of(1), false, true,
+            false)
+        .build();
+    final String relJson =
+        RelOptUtil.dumpPlan("", rel, SqlExplainFormat.JSON,
+            SqlExplainLevel.EXPPLAN_ATTRIBUTES);
+    final String roundTripType =
+        Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
+          final RelJsonReader reader =
+              new RelJsonReader(cluster, getSchema(rel), rootSchema);
+          try {
+            return reader.read(relJson).getRowType().getFullTypeString();
+          } catch (IOException e) {
+            throw TestUtil.rethrow(e);
+          }
+        });
+    // The second column is still a VARCHAR, not a VARCHAR ARRAY
+    assertThat(roundTripType, is(rel.getRowType().getFullTypeString()));
+  }
+
   /** Returns the schema of a {@link org.apache.calcite.rel.core.TableScan}
    * in this plan, or null if there are no scans. */
   private static RelOptSchema getSchema(RelNode rel) {
-    final Holder<@Nullable RelOptSchema> schemaHolder = Holder.empty();
+    final Holder<RelOptSchema> schemaHolder = Holder.empty();
     rel.accept(
         new RelShuttleImpl() {
           @Override public RelNode visit(TableScan scan) {

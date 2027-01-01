@@ -20,9 +20,13 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlSetOperator;
 import org.apache.calcite.util.Util;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.apache.calcite.util.Static.RESOURCE;
 
@@ -105,17 +109,33 @@ public class SetopNamespace extends AbstractNamespace {
       final SqlValidatorScope scope =
           requireNonNull(validator.scopes.get(call),
               () -> "scope for " + call);
+      final List<FilterRequirement.Group> filterGroups = new ArrayList<>();
       for (SqlNode operand : call.getOperandList()) {
         if (!operand.isA(SqlKind.QUERY)) {
           throw validator.newValidationError(operand,
               RESOURCE.needQueryOp(operand.toString()));
         }
         validator.validateQuery(operand, scope, targetRowType);
+
+        // Propagate the operands' filter requirements to this namespace. The
+        // operands' columns are positionally the columns of the set operation,
+        // so each group keeps its ordinals, and its bypass fields keep
+        // defusing only that group's requirements.
+        final SqlValidatorNamespace operandNamespace =
+            requireNonNull(validator.getNamespace(operand),
+                () -> "namespace for " + operand);
+        filterGroups.addAll(operandNamespace.getFilterRequirement().groups);
       }
-      return call.getOperator().deriveType(
-          validator,
+      filterRequirement = new FilterRequirement(filterGroups);
+      final SqlSetOperator op = (SqlSetOperator) call.getOperator();
+      final RelDataType type =
+          op.deriveType(validator,
           scope,
           call);
+      if (!op.isAll() || call.getKind() != SqlKind.UNION) {
+        SqlValidatorUtil.validateGeographyHashKey(validator, call, type, op.getName());
+      }
+      return type;
     default:
       throw new AssertionError("Not a query: " + call.getKind());
     }

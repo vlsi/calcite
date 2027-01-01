@@ -16,12 +16,12 @@
  */
 package org.apache.calcite.rex;
 
+import org.apache.calcite.annotations.Contract;
 import org.apache.calcite.sql.SqlAggFunction;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -41,7 +41,7 @@ public class RexShuttle implements RexVisitor<RexNode> {
   @Override public RexNode visitOver(RexOver over) {
     boolean[] update = {false};
     List<RexNode> clonedOperands = visitList(over.operands, update);
-    SqlAggFunction overAggregator = visitOverAggFunction(over.getAggOperator());
+    SqlAggFunction overAggregator = visitOverAggFunction(over);
     RexWindow window = visitWindow(over.getWindow());
     if (update[0] || (window != over.getWindow()) || overAggregator != over.getAggOperator()) {
       // REVIEW jvs 8-Mar-2005:  This doesn't take into account
@@ -60,6 +60,12 @@ public class RexShuttle implements RexVisitor<RexNode> {
     } else {
       return over;
     }
+  }
+
+  /** Visits the aggregate function of a window call, allowing a rewrite
+   * to depend on the call's result type or frame. */
+  protected SqlAggFunction visitOverAggFunction(RexOver over) {
+    return visitOverAggFunction(over.getAggOperator());
   }
 
   public SqlAggFunction visitOverAggFunction(SqlAggFunction op) {
@@ -277,7 +283,8 @@ public class RexShuttle implements RexVisitor<RexNode> {
    *
    * <p>Returns null if and only if {@code exprList} is null.
    */
-  public final <T extends @Nullable RexNode> @PolyNull List<T> apply(@PolyNull List<T> exprList) {
+  @Contract("!null -> !null")
+  public final <T extends @Nullable RexNode> @Nullable List<T> apply(@Nullable List<T> exprList) {
     if (exprList == null) {
       return exprList;
     }
@@ -293,7 +300,8 @@ public class RexShuttle implements RexVisitor<RexNode> {
    * Applies this shuttle to an expression, or returns null if the expression
    * is null.
    */
-  public final @PolyNull RexNode apply(@PolyNull RexNode expr) {
+  @Contract("!null -> !null")
+  public final @Nullable RexNode apply(@Nullable RexNode expr) {
     return (expr == null) ? expr : expr.accept(this);
   }
 }

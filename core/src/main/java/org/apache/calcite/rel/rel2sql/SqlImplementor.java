@@ -124,8 +124,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 
-import org.checkerframework.checker.initialization.qual.UnknownInitialization;
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.util.AbstractList;
@@ -135,7 +134,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -296,7 +294,7 @@ public abstract class SqlImplementor {
 
   private void addSelect(List<SqlNode> selectList, SqlNode node,
       String name) {
-    @Nullable String alias = SqlValidatorUtil.alias(node);
+    String alias = SqlValidatorUtil.alias(node);
     if (alias == null || !alias.equals(name)) {
       node = as(node, name);
     }
@@ -482,7 +480,7 @@ public abstract class SqlImplementor {
         || aliases instanceof LinkedHashMap
         || aliases instanceof ImmutableMap
         : "must use a Map implementation that preserves order";
-    final @Nullable String alias2 = SqlValidatorUtil.alias(node);
+    final String alias2 = SqlValidatorUtil.alias(node);
     final String alias3 = alias2 != null ? alias2 : "t";
     final String alias4 =
         SqlValidatorUtil.uniquify(
@@ -822,9 +820,11 @@ public abstract class SqlImplementor {
         }
 
       case LITERAL:
+        literal = (RexLiteral) rex;
         return preservesLiteralTypes()
-            ? SqlImplementor.toSql(program, (RexLiteral) rex, dialect)
-            : SqlImplementor.toSql(program, (RexLiteral) rex);
+            || (literal.isNull() && SqlTypeUtil.containsGeography(literal.getType()))
+            ? SqlImplementor.toSql(program, literal, dialect)
+            : SqlImplementor.toSql(program, literal);
 
       case CASE:
         final RexCall caseCall = (RexCall) rex;
@@ -1320,7 +1320,10 @@ public abstract class SqlImplementor {
         if (rexWindowBound.isUnbounded()) {
           return SqlWindow.createUnboundedPreceding(POS);
         } else {
-          SqlNode literal = toSql(null, rexWindowBound.getOffset());
+          SqlNode literal =
+              toSql(null,
+                  requireNonNull(rexWindowBound.getOffset(),
+                      () -> "offset for window bound " + rexWindowBound));
           return SqlWindow.createPreceding(literal, POS);
         }
       }
@@ -1328,7 +1331,10 @@ public abstract class SqlImplementor {
         if (rexWindowBound.isUnbounded()) {
           return SqlWindow.createUnboundedFollowing(POS);
         } else {
-          SqlNode literal = toSql(null, rexWindowBound.getOffset());
+          SqlNode literal =
+              toSql(null,
+                  requireNonNull(rexWindowBound.getOffset(),
+                      () -> "offset for window bound " + rexWindowBound));
           return SqlWindow.createFollowing(literal, POS);
         }
       }
@@ -1416,15 +1422,16 @@ public abstract class SqlImplementor {
       return toSql(aggCall.getAggregation(), aggCall.isDistinct(),
           Util.transform(aggCall.rexList, e -> toSql(null, e)),
           Util.transform(aggCall.getArgList(), this::field),
-          aggCall.filterArg, aggCall.collation, aggCall.isApproximate());
+          aggCall.filterArg, aggCall.distinctKeys, aggCall.collation,
+          aggCall.isApproximate());
     }
 
     /** Converts a call to an aggregate function, with a given list of operands,
      * to an expression. */
     private SqlNode toSql(SqlOperator op, boolean distinct,
         List<SqlNode> preOperandList, List<SqlNode> operandList,
-        int filterArg, RelCollation collation,
-        boolean approximate) {
+        int filterArg, @Nullable ImmutableBitSet distinctKeys,
+        RelCollation collation, boolean approximate) {
       final SqlLiteral qualifier =
           distinct ? SqlSelectKeyword.DISTINCT.symbol(POS) : null;
 
@@ -1435,7 +1442,7 @@ public abstract class SqlImplementor {
       if (op instanceof SqlSumEmptyIsZeroAggFunction) {
         final SqlNode node =
             toSql(SqlStdOperatorTable.SUM, distinct, preOperandList,
-                operandList, filterArg, collation, approximate);
+                operandList, filterArg, distinctKeys, collation, approximate);
         return SqlStdOperatorTable.COALESCE.createCall(POS, node, ZERO);
       }
 
@@ -1460,7 +1467,7 @@ public abstract class SqlImplementor {
           newOperandList.addAll(Util.skip(operandList));
         }
         return toSql(op, distinct, preOperandList, newOperandList, -1,
-            collation, approximate);
+            distinctKeys, collation, approximate);
       }
 
       if (op instanceof SqlCountAggFunction && operandList.isEmpty()) {
@@ -1468,8 +1475,13 @@ public abstract class SqlImplementor {
         // to it.
         operandList = ImmutableList.of(SqlIdentifier.STAR);
       }
-      final SqlCall call =
+      final SqlCall call0 =
           op.createCall(qualifier, POS, operandList);
+      final SqlCall call = distinctKeys == null
+          ? call0
+          : SqlStdOperatorTable.WITHIN_DISTINCT.createCall(POS, call0,
+              new SqlNodeList(Util.transform(distinctKeys.asList(), this::field),
+                  POS));
 
       // Handle filter by generating FILTER (WHERE ...)
       final SqlCall call2;
@@ -1495,7 +1507,7 @@ public abstract class SqlImplementor {
       }
       final List<SqlNode> orderByList = new ArrayList<>();
       for (RelFieldCollation field : collation.getFieldCollations()) {
-        addOrderItem(orderByList, field);
+        addOrderItem(orderByList, field, false);
       }
       return SqlStdOperatorTable.WITHIN_GROUP.createCall(POS, call,
           new SqlNodeList(orderByList, POS));
@@ -1740,7 +1752,7 @@ public abstract class SqlImplementor {
         if (!defaultCharset.equals(charsetName)) {
           // Set the charset only if it is not the same as the default charset
           return SqlLiteral.createCharString(
-              castNonNull(value).getValue(), charsetName, POS);
+              value.getValue(), charsetName, POS);
         }
       }
       // Create a string without specifying a charset
@@ -2125,7 +2137,7 @@ public abstract class SqlImplementor {
         final String name = ((SqlIdentifier) node).getSimple();
         for (Ord<SqlNode> selectItem : Ord.zip(selectList)) {
           if (selectItem.i != ordinal) {
-            final @Nullable String alias =
+            final String alias =
                 SqlValidatorUtil.alias(selectItem.e);
             if (name.equalsIgnoreCase(alias) && dialect.getConformance().isSortByAlias()) {
               return SqlLiteral.createExactNumeric(
@@ -2298,7 +2310,7 @@ public abstract class SqlImplementor {
       final List<String> fieldNames = rowType.getFieldNames();
       // Project internal aliases back to the row type field names.
       for (int i = 0; i < context.fieldCount; i++) {
-        final @Nullable String name = SqlValidatorUtil.alias(context.field(i));
+        final String name = SqlValidatorUtil.alias(context.field(i));
         if (name == null || !name.equals(fieldNames.get(i))) {
           final List<SqlNode> selectList = new ArrayList<>();
           for (int j = 0; j < context.fieldCount; j++) {
@@ -2312,7 +2324,6 @@ public abstract class SqlImplementor {
 
     /** Returns whether a new sub-query is required. */
     private boolean needNewSubQuery(
-        @UnknownInitialization Result this,
         RelNode rel, List<Clause> clauses,
         Set<Clause> expectedClauses) {
       if (clauses.isEmpty()) {
@@ -2422,8 +2433,7 @@ public abstract class SqlImplementor {
      * Returns whether any grouping key of {@code aggregate} is represented by
      * a literal expression in this result's {@code SELECT} list.
      */
-    private boolean hasGroupByLiteral(
-        @UnknownInitialization Result this, Aggregate aggregate) {
+    private boolean hasGroupByLiteral(Aggregate aggregate) {
       if (!(node instanceof SqlSelect)) {
         return false;
       }
@@ -2452,8 +2462,7 @@ public abstract class SqlImplementor {
      *
      * @param sqlNode SqlNode to check
      */
-    private boolean hasSortByOrdinal(@UnknownInitialization Result this,
-                                     @Nullable SqlNode sqlNode) {
+    private boolean hasSortByOrdinal(@Nullable SqlNode sqlNode) {
       if (sqlNode == null) {
         return false;
       }
@@ -2480,14 +2489,13 @@ public abstract class SqlImplementor {
       return false;
     }
 
-    private boolean containsOver(@UnknownInitialization Result this,
-        @Nullable SqlNode node) {
+    private boolean containsOver(@Nullable SqlNode node) {
       if (node == null) {
         return false;
       }
       final boolean[] result = {false};
-      node.accept(new SqlBasicVisitor<Void>() {
-        @Override public Void visit(SqlCall call) {
+      node.accept(new SqlBasicVisitor<@Nullable Void>() {
+        @Override public @Nullable Void visit(SqlCall call) {
           if (result[0]) {
             return null;
           }
@@ -2513,17 +2521,15 @@ public abstract class SqlImplementor {
      * @param operandPredicate Predicate for the nested operands
      * @return whether any nested operands matches the predicate */
     private boolean hasNested(
-        @UnknownInitialization Result this,
         Aggregate aggregate,
         Predicate<SqlNode> operandPredicate) {
       final boolean[] result = {false};
       if (node instanceof SqlSelect) {
         SqlNodeList selectList = ((SqlSelect) node).getSelectList();
         if (!selectList.equals(SqlNodeList.SINGLETON_STAR)) {
-          final Set<Integer> aggregatesArgs = new HashSet<>();
-          for (AggregateCall aggregateCall : aggregate.getAggCallList()) {
-            aggregatesArgs.addAll(aggregateCall.getArgList());
-          }
+          final Set<Integer> aggregatesArgs =
+              RelOptUtil.getAllFields2(ImmutableBitSet.of(),
+                  aggregate.getAggCallList());
           for (int aggregatesArg : aggregatesArgs) {
             if (selectList.get(aggregatesArg) instanceof SqlBasicCall) {
               final SqlBasicCall call = (SqlBasicCall) selectList.get(aggregatesArg);

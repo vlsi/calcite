@@ -557,6 +557,35 @@ class AggregationAndSortTest {
   }
 
   /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5589">[CALCITE-5589]
+   * ElasticsearchFilterRule cannot filter aggregate query</a>.
+   */
+  @Test void testFilterOnAggregateResult() {
+    // filter on the aggregated value cannot be pushed down; it is evaluated
+    // by Calcite on top of the aggregation
+    CalciteAssert.that()
+        .with(AggregationAndSortTest::createConnection)
+        .query("select * from (select cat5, sum(val1) as s from view group by cat5) t where s > 1")
+        .returns("cat5=2; s=7.0\n");
+
+    // filter on a grouping column is transposed below the aggregate and can
+    // still be pushed down to Elasticsearch
+    CalciteAssert.that()
+        .with(AggregationAndSortTest::createConnection)
+        .query("select * from (select cat5, sum(val1) as s from view group by cat5) t"
+            + " where cat5 = 2")
+        .queryContains(
+            ElasticsearchChecker.elasticsearchChecker(
+                "'query.constant_score.filter.term.cat5': 2",
+                "_source:false",
+                "size:0",
+                "'stored_fields': '_none_'",
+                "aggregations:{'g_cat5':{'terms':{'field':'cat5','missing':-2147483648},"
+                    + "'aggregations':{'s':{'sum':{'field':'val1'}}}}}"))
+        .returns("cat5=2; s=7.0\n");
+  }
+
+  /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6757">[CALCITE-6757]
    * Elasticsearch adapter returns wrong result when aggregating sub-query with aggregation</a>.
    */
@@ -565,6 +594,45 @@ class AggregationAndSortTest {
         .with(AggregationAndSortTest::createConnection)
         .query("select count(*) from (select cat5, sum(val1) from view group by cat5) as alias")
         .returns("EXPR$0=3\n");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-4985">[CALCITE-4985]
+   * Elasticsearch adapter fails to prepare a statement with dynamic
+   * parameters in a filter</a>.
+   */
+  @Test void testPrepareWithDynamicParam() {
+    // Bound variables are not known at planning time, so the filter is not
+    // pushed down to Elasticsearch; it is evaluated by Calcite at runtime
+    // once the parameter is bound.
+    CalciteAssert.that()
+        .with(AggregationAndSortTest::createConnection)
+        .query("select cat1 from view where cat5 = ?")
+        .consumesPreparedStatement(p -> p.setInt(1, 1))
+        .returns("cat1=a\n");
+
+    CalciteAssert.that()
+        .with(AggregationAndSortTest::createConnection)
+        .query("select cat1 from view where cat5 = ?")
+        .consumesPreparedStatement(p -> p.setInt(1, 2))
+        .returns("cat1=b\n");
+
+    // multiple dynamic parameters
+    CalciteAssert.that()
+        .with(AggregationAndSortTest::createConnection)
+        .query("select cat1 from view where cat5 = ? and cat2 = ?")
+        .consumesPreparedStatement(p -> {
+          p.setInt(1, 1);
+          p.setString(2, "g");
+        })
+        .returns("cat1=a\n");
+
+    // parameter that matches no document
+    CalciteAssert.that()
+        .with(AggregationAndSortTest::createConnection)
+        .query("select cat1 from view where cat5 = ?")
+        .consumesPreparedStatement(p -> p.setInt(1, 42))
+        .returnsCount(0);
   }
 
   /** Test case for

@@ -545,7 +545,8 @@ public class CoreRules {
   public static final MarkToSemiOrAntiJoinRule MARK_TO_SEMI_OR_ANTI_JOIN_RULE =
       MarkToSemiOrAntiJoinRule.Config.DEFAULT.toRule();
 
-  /** Rule that converts SUM to SUM0 in OVER clauses in a project list. */
+  /** Rule that converts a windowed SUM to SUM0 in a {@link Project}
+   * if the result of the SUM is not nullable. */
   public static final ProjectOverSumToSum0Rule PROJECT_OVER_SUM_TO_SUM0_RULE =
       ProjectOverSumToSum0Rule.Config.DEFAULT.toRule();
 
@@ -896,6 +897,10 @@ public class CoreRules {
   public static final UnionEliminatorRule UNION_REMOVE =
       UnionEliminatorRule.Config.DEFAULT.toRule();
 
+  /** Rule that removes UNION ALL branches that cannot affect an enclosing Aggregate. */
+  public static final AggregateUnionNullBranchRule AGGREGATE_UNION_NULL_BRANCH =
+      AggregateUnionNullBranchRule.Config.DEFAULT.toRule();
+
   /** Rule that pulls up constants through a Union operator. */
   public static final UnionPullUpConstantsRule UNION_PULL_UP_CONSTANTS =
        UnionPullUpConstantsRule.Config.DEFAULT.toRule();
@@ -948,6 +953,11 @@ public class CoreRules {
       WINDOW_REDUCE_EXPRESSIONS =
       ReduceExpressionsRule.WindowReduceExpressionsRule.WindowReduceExpressionsRuleConfig
           .DEFAULT.toRule();
+
+  /** Rule that converts a {@link LogicalWindow} over entire partitions
+   * to an {@link Aggregate} and a {@link Join}. */
+  public static final WindowToAggregateJoinRule WINDOW_TO_AGGREGATE_JOIN =
+      WindowToAggregateJoinRule.Config.DEFAULT.toRule();
 
   /** Rule that flattens a tree of {@link LogicalJoin}s
    * into a single {@link HyperGraph} with N inputs. */
@@ -1016,8 +1026,19 @@ public class CoreRules {
   /** Rule that moves the outer join semantics of a {@link Correlate} over an
    * {@link Uncollect} onto the {@code Uncollect}, leaving an inner
    * {@code Correlate} that {@link #UNNEST_DECORRELATE} may then remove. */
-  public static final CorrelateUncollectOuterRule CORRELATE_UNCOLLECT_OUTER =
-      CorrelateUncollectOuterRule.Config.DEFAULT.toRule();
+  public static final CorrelateUncollectMergeRule CORRELATE_UNCOLLECT_OUTER =
+      CorrelateUncollectMergeRule.Config.OUTER.toRule();
+
+  /** Rule that converts a {@link Correlate} over an {@link Uncollect} into a
+   * single, generalized {@link Uncollect} that preserves the correlate's full
+   * output via passthrough fields. */
+  public static final CorrelateUncollectMergeRule CORRELATE_UNCOLLECT_MERGE =
+      CorrelateUncollectMergeRule.Config.DEFAULT.toRule();
+
+  /** Rule that narrows an {@link Uncollect} to the columns referenced by the
+   * {@link Project} above it. */
+  public static final ProjectUncollectMergeRule PROJECT_UNCOLLECT_MERGE =
+      ProjectUncollectMergeRule.Config.DEFAULT.toRule();
 
   /** Rule that converts a {@link Correlate} after an {@link Uncollect} into a simple
    * Uncollect, if possible. */

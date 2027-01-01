@@ -23,6 +23,8 @@ import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.Strong;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgram;
+import org.apache.calcite.rel.CorrelateInvariantChecker;
+import org.apache.calcite.rel.CorrelationIdRenamer;
 import org.apache.calcite.rel.RelCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
@@ -33,6 +35,7 @@ import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.SetOp;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.rules.CoreRules;
@@ -55,6 +58,7 @@ import org.apache.calcite.sql2rel.RelDecorrelator.CorDef;
 import org.apache.calcite.sql2rel.RelDecorrelator.Frame;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.apache.calcite.util.Litmus;
 import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.ReflectUtil;
 import org.apache.calcite.util.ReflectiveVisitor;
@@ -63,7 +67,7 @@ import org.apache.calcite.util.mapping.Mappings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -137,7 +141,6 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
 
   // invokes using reflection a method named unnestInternal based on the
   // runtime type of the argument.
-  @SuppressWarnings("method.invocation.invalid")
   private final ReflectUtil.MethodDispatcher<RelNode> dispatcher =
       ReflectUtil.createMethodDispatcher(
           RelNode.class, getVisitor(), "unnestInternal", RelNode.class, boolean.class);
@@ -153,7 +156,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
    *                                        expressions
    * @param parentMapRelToUnnestedQuery       a map from RelNode to its UnnestedQuery
    */
-  @SuppressWarnings("initialization.fields.uninitialized")
+  @SuppressWarnings("NullAway")
   private TopDownGeneralDecorrelator(
       RelBuilder builder,
       boolean hasParent,
@@ -198,6 +201,10 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
    * @return  Equivalent node without correlation
    */
   public static RelNode decorrelateQuery(RelNode rel, RelBuilder builder) {
+    // Code outside Calcite can give one id to two variables
+    final RelNode plan = CorrelationIdRenamer.makeIdsUnique(rel);
+    CorrelateInvariantChecker.isValid(plan, Litmus.THROW);
+
     // Use a custom FILTER_PROJECT_TRANSPOSE that does not push filters through
     // projects containing V2M (measure) expressions. Pushing a filter past a
     // V2M-carrying project changes the scope of the measure computation and
@@ -229,17 +236,35 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     HepPlanner prePlanner =
         new HepPlanner(preProgram, null, true,
             null, RelOptCostImpl.FACTORY);
-    prePlanner.setRoot(rel);
+    prePlanner.setRoot(plan);
     RelNode preparedRel = prePlanner.findBestExp();
 
+    // Extract computations over correlated variables from the right side of
+    // a Correlate into its left input, like RelDecorrelator does. Rewrites
+    // that require the right side to access correlated fields directly (such
+    // as CorrelateUncollectMergeRule) can then apply.
+    preparedRel = preparedRel.accept(new CorrelateProjectExtractor(RelFactories.LOGICAL_BUILDER));
+
+    // Merge each Correlate over an Uncollect into a generalized Uncollect
+    // before the main pass: correlateElimination does not support Uncollect,
+    // and one such Correlate would otherwise make the whole query bail out.
+    HepProgram uncollectProgram = HepProgram.builder()
+        .addRuleInstance(CoreRules.CORRELATE_UNCOLLECT_MERGE)
+        .build();
+    HepPlanner uncollectPlanner =
+        new HepPlanner(uncollectProgram, null, true, null, RelOptCostImpl.FACTORY);
+    uncollectPlanner.setRoot(preparedRel);
+    preparedRel = uncollectPlanner.findBestExp();
+
     // start decorrelating
-    RelNode decorrelateNode = rel;
+    RelNode decorrelateNode = preparedRel;
     if (canDecorrelateOffsetFetch(preparedRel, false)) {
       TopDownGeneralDecorrelator decorrelator = createEmptyDecorrelator(builder);
       try {
         decorrelateNode = decorrelator.correlateElimination(preparedRel, true);
       } catch (UnsupportedOperationException e) {
-        // if the correlation exists in an unsupported operator, retain the original plan.
+        // The correlation exists in an unsupported operator. Retain the
+        // prepared plan
       }
     }
 
@@ -250,19 +275,27 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
                 CoreRules.FILTER_INTO_JOIN,
                 CoreRules.MARK_TO_SEMI_OR_ANTI_JOIN_RULE,
                 CoreRules.PROJECT_MERGE,
+                CoreRules.PROJECT_UNCOLLECT_MERGE,
                 CoreRules.PROJECT_REMOVE))
         .build();
     HepPlanner postPlanner = new HepPlanner(postProgram);
     postPlanner.setRoot(decorrelateNode);
-    return postPlanner.findBestExp();
+    final RelNode result = postPlanner.findBestExp();
+    CorrelateInvariantChecker.isValid(result, Litmus.THROW);
+    return result;
   }
 
   /** Returns whether correlated Sorts in a tree have OFFSET and FETCH values
-   * that can be decorrelated without changing their row-count semantics. */
+   * that can be decorrelated without changing their row-count semantics.
+   *
+   * <p>A Sort that uses no correlation variable from outside its subtree
+   * gives the same rows for each correlation value, so its OFFSET and FETCH
+   * are not checked. */
   private static boolean canDecorrelateOffsetFetch(RelNode rel,
       boolean isCorVarDefined) {
     if (isCorVarDefined && rel instanceof Sort
-        && !RelDecorrelator.canDecorrelateOffsetFetch((Sort) rel)) {
+        && !RelDecorrelator.canDecorrelateOffsetFetch((Sort) rel)
+        && !RelOptUtil.getVariablesUsed(rel).isEmpty()) {
       return false;
     }
     if (rel instanceof Correlate) {
@@ -281,6 +314,29 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
   }
 
   /**
+   * Eliminates the Correlates in the inputs of a RelNode that is not a Correlate.
+   *
+   * @param rel                           RelNode that is not a Correlate
+   * @param allowEmptyOutputFromRewrite   whether allow empty output resulting from
+   *                                      decorrelate rewriting.
+   * @return  the same RelNode, with inputs without Correlate
+   */
+  private RelNode correlateEliminationInInputs(RelNode rel,
+      boolean allowEmptyOutputFromRewrite) {
+    for (int i = 0; i < rel.getInputs().size(); i++) {
+      RelNode input = rel.getInput(i);
+      // A Correlate here does not depend on the other inputs. Decorrelate it with a new
+      // decorrelator, so that the CorDefs of a Correlate in one input (for example, of a Join
+      // or a SetOp) are not visible in another input.
+      TopDownGeneralDecorrelator decorrelator =
+          input instanceof Correlate ? createEmptyDecorrelator(builder) : this;
+      rel.replaceInput(i,
+          decorrelator.correlateElimination(input, allowEmptyOutputFromRewrite));
+    }
+    return rel;
+  }
+
+  /**
    * Eliminates Correlate.
    *
    * @param rel                           RelNode
@@ -290,10 +346,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
    */
   private RelNode correlateElimination(RelNode rel, boolean allowEmptyOutputFromRewrite) {
     if (!(rel instanceof Correlate)) {
-      for (int i = 0; i < rel.getInputs().size(); i++) {
-        rel.replaceInput(i, correlateElimination(rel.getInput(i), allowEmptyOutputFromRewrite));
-      }
-      return rel;
+      return correlateEliminationInInputs(rel, allowEmptyOutputFromRewrite);
     }
 
     final Correlate correlate = (Correlate) rel;
@@ -330,7 +383,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
 
     // decorrelate right side
     detectCorrelatedExpressions(correlate.getRight());
-    allowEmptyOutputFromRewrite &= correlate.getJoinType() != JoinRelType.LEFT_MARK;
+    allowEmptyOutputFromRewrite &= correlate.getJoinType() == JoinRelType.LEFT;
     RelNode newRight = unnest(correlate.getRight(), allowEmptyOutputFromRewrite);
     UnnestedQuery rightInfo = requireNonNull(mapRelToUnnestedQuery.get(correlate.getRight()));
 
@@ -480,7 +533,8 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     // try to replace all free variables to input refs according to equi-conditions
     if (tryReplaceFreeVarsToInputRef(filter, corDefOutputs, newConditions)) {
       // all free variables can be replaced, no need to push down D, that is, D is eliminated.
-      builder.push(filter.getInput()).filter(newConditions);
+      // the input uses no variable from above, but it can contain its own Correlates
+      builder.push(decorrelateQuery(filter.getInput(), builder)).filter(newConditions);
       for (int i = 0; i < filter.getRowType().getFieldCount(); i++) {
         oldToNewOutputs.put(i, i);
       }
@@ -531,7 +585,16 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
   }
 
   public RelNode unnestInternal(Aggregate aggregate, boolean allowEmptyOutputFromRewrite) {
-    RelNode newInput = unnest(aggregate.getInput(), allowEmptyOutputFromRewrite);
+    // The rewrite of the input can give an empty output in place of a row
+    // of NULL values only if this Aggregate gives the same result for both.
+    // Example, for an outer table t:
+    //   SELECT COUNT(*) FROM (SELECT COUNT(*) FROM s
+    //     WHERE s.k = t.k GROUP BY ROLLUP(s.a))
+    // For a row of t that matches no row of s, the () group of ROLLUP
+    // gives one row, so the result is 1, not 0.
+    final boolean allowEmptyInputFromRewrite = allowEmptyOutputFromRewrite
+        && RelDecorrelator.isSameForNoRowsAndNullRow(aggregate);
+    RelNode newInput = unnest(aggregate.getInput(), allowEmptyInputFromRewrite);
     UnnestedQuery inputUnnestedQuery =
         requireNonNull(mapRelToUnnestedQuery.get(aggregate.getInput()));
     builder.push(newInput);
@@ -573,7 +636,9 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     Map<Integer, Integer> oldToNewOutputs = new HashMap<>();
     for (int groupKey : aggregate.getGroupSet()) {
       int oriIndex = aggregate.getGroupSet().indexOf(groupKey);
-      int newIndex = newGroupSet.indexOf(groupKey);
+      int newIndex =
+          newGroupSet.indexOf(
+              requireNonNull(inputUnnestedQuery.oldToNewOutputs.get(groupKey)));
       oldToNewOutputs.put(oriIndex, newIndex);
     }
     for (int i = 0; i < aggregate.getAggCallList().size(); i++) {
@@ -748,7 +813,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
     } else {
       // when neither the left nor the right side has correlation,
       // but the join condition has correlation, domain D is pushed down to the left by default.
-      newLeft = unnest(join.getLeft(), allowEmptyOutputFromRewrite);
+      newLeft = unnest(join.getLeft(), join.getJoinType() == JoinRelType.RIGHT);
       pushDownToLeft = true;
       leftInfo = requireNonNull(mapRelToUnnestedQuery.get(join.getLeft()));
     }
@@ -770,8 +835,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
       rightInfo =
           new UnnestedQuery(join.getRight(), newRight, new TreeMap<>(), rightOldToNewOutputs);
     } else {
-      allowEmptyOutputFromRewrite &= join.getJoinType() != JoinRelType.LEFT_MARK;
-      newRight = unnest(join.getRight(), allowEmptyOutputFromRewrite);
+      newRight = unnest(join.getRight(), join.getJoinType() == JoinRelType.LEFT);
       pushDownToRight = true;
       rightInfo = requireNonNull(mapRelToUnnestedQuery.get(join.getRight()));
     }

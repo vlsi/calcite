@@ -23,6 +23,7 @@ import org.apache.calcite.rel.RelShuttleImpl;
 import org.apache.calcite.rel.SingleRel;
 import org.apache.calcite.rel.convert.Converter;
 import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.Exchange;
@@ -46,7 +47,6 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexProgram;
-import org.apache.calcite.rex.RexSlot;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
@@ -58,13 +58,12 @@ import org.apache.calcite.util.Util;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * RelMdColumnUniqueness supplies a default implementation of
@@ -77,9 +76,10 @@ public class RelMdColumnUniqueness
           new RelMdColumnUniqueness(), BuiltInMetadata.ColumnUniqueness.Handler.class);
 
   /**
-   * The set of aggregate functions A such that if x is unique then A(x) will also be unique.
+   * The set of aggregate functions for which an unfiltered call {@code A(x)} returns
+   * the value of {@code x} from one row of a non-empty group.
    * An aggregate function with this property is called 'passthrough'. This quality is not
-   * guaranteed in the presence of an OVER clause. NOTE: if a multi-argument function is added,
+   * guaranteed with a FILTER or OVER clause. NOTE: if a multi-argument function is added,
    * methods that use this Set must be enhanced to select the appropriate column to pass through.
    */
   static final Set<SqlKind> PASSTHROUGH_AGGREGATIONS =
@@ -298,11 +298,6 @@ public class RelMdColumnUniqueness
     final RelNode left = rel.getLeft();
     final RelNode right = rel.getRight();
 
-    // Semi or anti join should ignore uniqueness of the right input.
-    if (!rel.getJoinType().projectsRight()) {
-      return mq.areColumnsUnique(left, columns, ignoreNulls);
-    }
-
     final int leftColumnCount = rel.getLeft().getRowType().getFieldCount();
     // Divide up the input column mask into column masks for the left and
     // right sides of the join
@@ -311,10 +306,13 @@ public class RelMdColumnUniqueness
     ImmutableBitSet leftColumns = leftAndRightColumns.left;
     ImmutableBitSet rightColumns = leftAndRightColumns.right;
 
-    // for FULL OUTER JOIN if columns contain column from both inputs it is not
-    // guaranteed that the result will be unique
-    if (!ignoreNulls && rel.getJoinType() == JoinRelType.FULL
-        && leftColumns.cardinality() > 0 && rightColumns.cardinality() > 0) {
+    // Semi, anti and left mark joins should ignore the uniqueness of the right input.
+    if (!rel.getJoinType().projectsRight()) {
+      return mq.areColumnsUnique(left, leftColumns, ignoreNulls);
+    }
+
+    final boolean fullJoin = rel.getJoinType() == JoinRelType.FULL;
+    if (fullJoin && !canCombineFullJoinKeys(rel, leftColumns, rightColumns, ignoreNulls)) {
       return false;
     }
 
@@ -331,13 +329,11 @@ public class RelMdColumnUniqueness
       }
     }
 
-    // If the original column mask contains columns from both the left and
-    // right hand side, then the columns are unique if (but not only if) they're
-    // unique for their respective join inputs
+    // Check whether the columns form a key on each input. For a full join,
+    // one input may contribute the empty key if it has at most one row.
     Boolean leftUnique = mq.areColumnsUnique(left, leftColumns, ignoreNulls);
     Boolean rightUnique = mq.areColumnsUnique(right, rightColumns, ignoreNulls);
-    if ((leftColumns.cardinality() > 0)
-        && (rightColumns.cardinality() > 0)) {
+    if (fullJoin || (!leftColumns.isEmpty() && !rightColumns.isEmpty())) {
       if ((leftUnique == null) || (rightUnique == null)) {
         return null;
       } else if (leftUnique && rightUnique) {
@@ -387,6 +383,19 @@ public class RelMdColumnUniqueness
     return false;
   }
 
+  /** Returns whether two input keys can form a key of a full join.
+   * Unmatched rows from opposite sides can both have an all-null key
+   * unless some key column is non-nullable before the join.
+   * When ignoring nulls, only the empty key still causes a collision. */
+  static boolean canCombineFullJoinKeys(Join rel, ImmutableBitSet leftKey,
+      ImmutableBitSet rightKey, boolean ignoreNulls) {
+    if (ignoreNulls) {
+      return !leftKey.isEmpty() || !rightKey.isEmpty();
+    }
+    return leftKey.anyMatch(i -> !rel.getLeft().fieldIsNullable(i))
+        || rightKey.anyMatch(i -> !rel.getRight().fieldIsNullable(i));
+  }
+
   public @Nullable Boolean areColumnsUnique(Aggregate rel, RelMetadataQuery mq,
       ImmutableBitSet columns, boolean ignoreNulls) {
     Double maxRowCount = mq.getMaxRowCount(rel);
@@ -406,18 +415,40 @@ public class RelMdColumnUniqueness
 
       if (Aggregate.isSimple(rel)) {
         // Map columns to input columns
-        ImmutableBitSet inputCols = ImmutableBitSet.builder()
-            .addAll(columns.intersect(rel.getGroupSet()))
-            .addAll(columns.toList()
-                .stream()
-                .map(col -> col - rel.getGroupSet().length())
-                .filter(col -> col >= 0)
-                .map(col -> rel.getAggCallList().get(col))
-                .filter(call -> PASSTHROUGH_AGGREGATIONS.contains(call.getAggregation().getKind()))
-                .map(call -> call.getArgList().get(0))
-                .collect(Collectors.toSet()))
-            .build();
-        return mq.areColumnsUnique(rel.getInput(), inputCols, ignoreNulls);
+        final ImmutableBitSet.Builder inputColumns = ImmutableBitSet.builder();
+        for (int column : columns) {
+          if (column < rel.getGroupCount()) {
+            inputColumns.set(rel.getGroupSet().nth(column));
+          } else {
+            final AggregateCall call =
+                rel.getAggCallList().get(column - rel.getGroupCount());
+            if (PASSTHROUGH_AGGREGATIONS.contains(call.getAggregation().getKind())
+                && !call.hasFilter()) {
+              inputColumns.set(call.getArgList().get(0));
+            }
+          }
+        }
+        final ImmutableBitSet mappedColumns = inputColumns.build();
+        final ImmutableBitSet nonGroupColumns = mappedColumns.except(rel.getGroupSet());
+        // Check the input columns together if their values come from the same row.
+        if (canPassThroughKey(rel, mq, nonGroupColumns)) {
+          return mq.areColumnsUnique(rel.getInput(), mappedColumns, ignoreNulls);
+        }
+
+        // Each aggregate value can still form a key with the grouping columns.
+        final ImmutableBitSet groupColumns = mappedColumns.intersect(rel.getGroupSet());
+        Boolean anyUnique = false;
+        for (int column : nonGroupColumns) {
+          Boolean unique =
+              mq.areColumnsUnique(rel.getInput(), groupColumns.set(column), ignoreNulls);
+          if (Boolean.TRUE.equals(unique)) {
+            return true;
+          }
+          if (unique == null) {
+            anyUnique = null;
+          }
+        }
+        return anyUnique;
       }
 
       final ImmutableBitSet commonKeys = columns.intersect(groupKey);
@@ -432,6 +463,19 @@ public class RelMdColumnUniqueness
       return mq.areColumnsUnique(rel.getInput(), targetColumns.build(), ignoreNulls);
     }
     return null;
+  }
+
+  /** Returns whether a simple aggregate can pass through an input key
+   * using values from a single row in each group. Either condition suffices.
+   *
+   * <ul>
+   * <li>At most one input key column is outside the group set.
+   * <li>The grouping columns are known to be unique in the input.
+   * </ul> */
+  static boolean canPassThroughKey(Aggregate rel, RelMetadataQuery mq,
+      ImmutableBitSet nonGroupColumns) {
+    return nonGroupColumns.cardinality() <= 1
+        || RelMdUtil.areColumnsDefinitelyUnique(mq, rel.getInput(), rel.getGroupSet());
   }
 
   public Boolean areColumnsUnique(Values rel, RelMetadataQuery mq,
@@ -537,8 +581,7 @@ public class RelMdColumnUniqueness
     relOptPredicateList.constantMap.keySet()
         .stream()
         .filter(RexInputRef.class::isInstance)
-        .map(RexInputRef.class::cast)
-        .map(RexSlot::getIndex)
+        .map(ref -> ((RexInputRef) ref).getIndex())
         .forEach(builder::set);
 
     relOptPredicateList.pulledUpPredicates.forEach(rex -> {

@@ -25,7 +25,7 @@ import org.apache.calcite.rel.convert.ConverterRule;
 import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.trace.CalciteTrace;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.util.ArrayDeque;
@@ -91,10 +91,7 @@ class TopDownRuleDriver implements RuleDriver {
     TaskDescriptor description = new TaskDescriptor();
 
     // Starting from the root's OptimizeGroup task.
-    tasks.push(
-        new OptimizeGroup(
-            requireNonNull(planner.root, "planner.root"),
-            planner.infCost));
+    optimizeRoot();
 
     // Ensure materialized view roots get explored.
     // Note that implementation rules or enforcement rules are not applied
@@ -103,14 +100,30 @@ class TopDownRuleDriver implements RuleDriver {
 
     try {
       // Iterates until the root is fully optimized.
-      while (!tasks.isEmpty()) {
-        Task task = tasks.pop();
-        description.log(task);
-        task.perform();
+      for (;;) {
+        while (!tasks.isEmpty()) {
+          Task task = tasks.pop();
+          description.log(task);
+          task.perform();
+        }
+        if (root().taskState != null) {
+          break;
+        }
+        // The RelSet of the root was merged into another RelSet, and the root
+        // is a new RelSubset now, which is not optimized yet.
+        optimizeRoot();
       }
     } catch (VolcanoTimeoutException ex) {
       LOGGER.warn("Volcano planning times out, cancels the subsequent optimization.");
     }
+  }
+
+  private RelSubset root() {
+    return requireNonNull(planner.root, "planner.root");
+  }
+
+  private void optimizeRoot() {
+    tasks.push(new OptimizeGroup(root(), planner.infCost));
   }
 
   private void exploreMaterializationRoots() {
@@ -212,16 +225,21 @@ class TopDownRuleDriver implements RuleDriver {
         RelSet set = subset.getSet();
         List<RelSubset> subsetsToPassThrough = new ArrayList<>();
         for (RelSubset otherSubset : set.subsets) {
-          if (!otherSubset.isRequired() || otherSubset != planner.root
+          if (otherSubset != planner.root
               && otherSubset.taskState != RelSubset.OptimizeState.OPTIMIZING) {
             continue;
           }
           if (node.getTraitSet().satisfies(otherSubset.getTraitSet())) {
+            // The subset may be not required. For example, it is optimized as
+            // the input of an enforcer for a required subset, or it is the
+            // root. The node must be optimized for such a subset too.
             if (upperBound.isLt(otherSubset.upperBound)) {
               upperBound = otherSubset.upperBound;
               optimizingGroup = otherSubset;
             }
-          } else if (canPassThrough) {
+          } else if (canPassThrough && otherSubset.isRequired()) {
+            // Traits are passed through only to the subsets that parents
+            // require.
             subsetsToPassThrough.add(otherSubset);
           }
         }
@@ -406,7 +424,7 @@ class TopDownRuleDriver implements RuleDriver {
       // 1. explore input.
       // 2. apply other rules.
       tasks.push(new ApplyRules(mExpr, group, explore));
-      for (int i = mExpr.getInputs().size() - 1; i >= 0; --i) {
+      for (int i = mExpr.getInputCount() - 1; i >= 0; --i) {
         tasks.push(new ExploreInput(mExpr, i));
       }
     }
@@ -498,10 +516,18 @@ class TopDownRuleDriver implements RuleDriver {
       Pair<RelNode, Predicate<VolcanoRuleMatch>> category =
           exploring ? Pair.of(mExpr, planner::isTransformationRule)
               : Pair.of(mExpr, m -> true);
-      VolcanoRuleMatch match = ruleQueue.popMatch(category);
-      while (match != null) {
+      // Take one match and apply it at once. If all the matches were taken
+      // first, a match could wait on the stack while the tasks above it
+      // complete other subsets of the same RelSet. Then the rule would add its
+      // nodes to subsets that are optimized already, and nobody would
+      // optimize these nodes. The matches that stay in the queue are applied
+      // by the next ApplyRules task of the same rel, whichever group it
+      // optimizes.
+      VolcanoRuleMatch match = ruleQueue.popLastMatch(category);
+      if (match != null) {
+        // Continue with the other matches after this one.
+        tasks.push(this);
         tasks.push(new ApplyRule(match, group, exploring));
-        match = ruleQueue.popMatch(category);
       }
     }
 
@@ -557,8 +583,9 @@ class TopDownRuleDriver implements RuleDriver {
       rel = passThroughRel;
     }
     boolean unProcess = false;
-    for (RelNode input : rel.getInputs()) {
-      RelOptCost winner = ((RelSubset) input).getWinnerCost();
+    final int inputCount = rel.getInputCount();
+    for (int i = 0; i < inputCount; i++) {
+      RelOptCost winner = ((RelSubset) rel.getInput(i)).getWinnerCost();
       if (winner == null) {
         unProcess = true;
         break;
@@ -570,7 +597,7 @@ class TopDownRuleDriver implements RuleDriver {
     }
     // If part of the inputs are not optimized, schedule for the node an OptimizeInput task,
     // which tried to optimize the inputs first and derive traits for further execution.
-    if (rel.getInputs().size() == 1) {
+    if (inputCount == 1) {
       return new OptimizeInput1(rel, group);
     }
     return new OptimizeInputs(rel, group);
@@ -679,7 +706,7 @@ class TopDownRuleDriver implements RuleDriver {
       this.group = group;
       this.upperBound = group.upperBound;
       this.upperForInput = planner.infCost;
-      this.childCount = rel.getInputs().size();
+      this.childCount = rel.getInputCount();
       this.processingChild = 0;
     }
 
@@ -702,8 +729,8 @@ class TopDownRuleDriver implements RuleDriver {
             upperForInput = planner.upperBoundForInputs(mExpr, upperBound);
           }
           List<RelOptCost> lowerBounds = this.lowerBounds = new ArrayList<>(childCount);
-          for (RelNode input : mExpr.getInputs()) {
-            RelOptCost lb = planner.getLowerBound(input);
+          for (int i = 0; i < childCount; i++) {
+            RelOptCost lb = planner.getLowerBound(mExpr.getInput(i));
             lowerBounds.add(lb);
             lowerBoundSum = lowerBoundSum == null ? lb : lowerBoundSum.plus(lb);
           }
@@ -835,9 +862,8 @@ class TopDownRuleDriver implements RuleDriver {
     }
 
     @Override public void perform() {
-      List<RelNode> inputs = mExpr.getInputs();
-      for (RelNode input : inputs) {
-        if (((RelSubset) input).getWinnerCost() == null) {
+      for (int i = 0, n = mExpr.getInputCount(); i < n; i++) {
+        if (((RelSubset) mExpr.getInput(i)).getWinnerCost() == null) {
           // Fail to optimize input, then no need to deliver traits.
           return;
         }
@@ -861,7 +887,7 @@ class TopDownRuleDriver implements RuleDriver {
 
       PhysicalNode rel = (PhysicalNode) mExpr;
       DeriveMode mode = rel.getDeriveMode();
-      int arity = rel.getInputs().size();
+      int arity = rel.getInputCount();
       // For OMAKASE.
       List<List<RelTraitSet>> inputTraits = new ArrayList<>(arity);
 

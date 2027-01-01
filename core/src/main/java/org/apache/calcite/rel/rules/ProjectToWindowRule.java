@@ -32,11 +32,13 @@ import org.apache.calcite.rex.RexBiVisitorImpl;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexFieldAccess;
+import org.apache.calcite.rex.RexLambda;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexLocalRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexOver;
 import org.apache.calcite.rex.RexProgram;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexWindow;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
@@ -51,6 +53,7 @@ import org.apache.calcite.util.graph.TopologicalOrderIterator;
 import com.google.common.collect.ImmutableList;
 
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -146,6 +149,13 @@ public abstract class ProjectToWindowRule
       this(ProjectToLogicalProjectAndWindowRuleConfig.DEFAULT
           .withRelBuilderFactory(relBuilderFactory)
           .as(ProjectToLogicalProjectAndWindowRuleConfig.class));
+    }
+
+    @Override public boolean matches(RelOptRuleCall call) {
+      final Project project = call.rel(0);
+      // This rule puts expressions in a RexProgram, which cannot contain a
+      // sub-query
+      return !RexUtil.SubQueryFinder.containsSubQuery(project);
     }
 
     @Override public void onMatch(RelOptRuleCall call) {
@@ -254,6 +264,10 @@ public abstract class ProjectToWindowRule
 
           @Override protected boolean canImplement(RexCall call) {
             return call instanceof RexOver;
+          }
+
+          @Override protected boolean canImplement(RexLambda lambda) {
+            return false;
           }
 
           @Override protected boolean supportsCondition() {
@@ -381,7 +395,7 @@ public abstract class ProjectToWindowRule
         graph.addVertex(i);
       }
 
-      new RexBiVisitorImpl<Void, Integer>(true) {
+      new RexBiVisitorImpl<@Nullable Void, Integer>(true) {
         @Override public Void visitLocalRef(RexLocalRef localRef, Integer i) {
           graph.addEdge(localRef.getIndex(), i);
           return null;

@@ -34,7 +34,7 @@ import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeTransforms;
 import org.apache.calcite.util.Litmus;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -49,9 +49,9 @@ public abstract class SqlInternalOperators {
   private SqlInternalOperators() {
   }
 
-  /** Appends a key tuple to the path of a recursive CTE. */
-  public static final SqlInternalOperator CYCLE_PATH_APPEND =
-      new SqlInternalOperator("$CYCLE_PATH_APPEND", SqlKind.OTHER_FUNCTION,
+  /** Appends a key tuple to a recursive CTE path used by SEARCH or CYCLE. */
+  public static final SqlInternalOperator RECURSIVE_PATH_APPEND =
+      new SqlInternalOperator("$RECURSIVE_PATH_APPEND", SqlKind.OTHER_FUNCTION,
           2, true, ReturnTypes.ARG0, null, OperandTypes.ANY_ANY);
 
   /** Tests whether a key tuple occurs in a recursive CTE's path. */
@@ -67,7 +67,7 @@ public abstract class SqlInternalOperators {
       new SqlRowOperator("$ANONYMOUS_ROW") {
         @Override public void unparse(SqlWriter writer, SqlCall call,
             int leftPrec, int rightPrec) {
-          @SuppressWarnings("assignment.type.incompatible")
+          @SuppressWarnings("NullAway")
           List<@Nullable SqlNode> operandList = call.getOperandList();
           writer.list(SqlWriter.FrameTypeEnum.PARENTHESES, SqlWriter.COMMA,
               SqlNodeList.of(call.getParserPosition(), operandList));

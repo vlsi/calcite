@@ -18,6 +18,7 @@ package org.apache.calcite.adapter.java;
 
 import org.apache.calcite.DataContext;
 import org.apache.calcite.adapter.enumerable.EnumUtils;
+import org.apache.calcite.annotations.MonotonicNonNull;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Enumerator;
 import org.apache.calcite.linq4j.Linq4j;
@@ -53,8 +54,7 @@ import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 
-import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -148,11 +148,15 @@ public class ReflectiveSchema
           // This enables to keep the same Statistics.of below
           referentialConstraints = ImmutableList.of();
         }
+        final Statistic before = table.getStatistic();
         table.statistic =
             Statistics.of(
+                before.getRowCount(),
+                before.getKeys(),
                 ImmutableList.copyOf(
                     Iterables.concat(referentialConstraints,
-                        Collections.singleton(rc))));
+                        Collections.singleton(rc))),
+                before.getCollations());
       }
     }
     return tableMap;

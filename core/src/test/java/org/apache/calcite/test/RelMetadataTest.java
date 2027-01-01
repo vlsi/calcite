@@ -88,6 +88,7 @@ import org.apache.calcite.rel.metadata.RelMdExplainVisibility;
 import org.apache.calcite.rel.metadata.RelMdMaxRowCount;
 import org.apache.calcite.rel.metadata.RelMdPopulationSize;
 import org.apache.calcite.rel.metadata.RelMdPredicates;
+import org.apache.calcite.rel.metadata.RelMdSize;
 import org.apache.calcite.rel.metadata.RelMdUniqueKeys;
 import org.apache.calcite.rel.metadata.RelMdUtil;
 import org.apache.calcite.rel.metadata.RelMetadataProvider;
@@ -97,6 +98,7 @@ import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rel.type.RelDataTypeSystemImpl;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCorrelVariable;
@@ -115,6 +117,7 @@ import org.apache.calcite.sql.test.SqlTestFactory;
 import org.apache.calcite.sql.test.SqlValidatorTester;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.test.catalog.MockCatalogReaderSimple;
 import org.apache.calcite.tools.Frameworks;
@@ -131,11 +134,13 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.NonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
@@ -1736,6 +1741,41 @@ public class RelMetadataTest {
     sql(sql).assertThatRowCount(is(1D), is(1D), is(1D));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7973">[CALCITE-7973]
+   * RelBuilder can incorrectly skip DISTINCT when getMaxRowCount underestimates
+   * FULL JOIN cardinality</a>. */
+  @ParameterizedTest
+  @CsvSource(useHeadersInDisplayName = true, value = {
+      "leftLimit, rightLimit, maxRowCount",
+      "1, 1, 2",
+      "1, 3, 4",
+      "2, 3, 6",
+      "0, 3, 3",
+      "0, 0, 0",
+      "0, ALL, Infinity",
+      "ALL, 0, Infinity"
+  })
+  void testMaxRowCountFullJoin(String leftLimit, String rightLimit, double maxRowCount) {
+    final String sql = "select * from (select deptno from emp limit " + leftLimit + ") e\n"
+        + "full join (select deptno from dept limit " + rightLimit + ") d on e.deptno = d.deptno";
+    sql(sql).assertThatRowCount(notNullValue(Number.class), is(0D), is(maxRowCount));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8020">[CALCITE-8020]
+   * RelMdMaxRowCount can return an incorrect upper bound for GROUPING SETS
+   * on empty input</a>. */
+  @ParameterizedTest
+  @CsvSource({"false, 1", "true, 4"})
+  void testMaxRowCountGroupingSetsWithEmptyGroup(boolean keepRows, double maxRowCount) {
+    final String sql = "select k, count(*) from (values (1), (2), (3)) as t(k)\n"
+        + "where " + keepRows + "\n"
+        + "group by grouping sets ((k), ())";
+    sql(sql).assertThatRowCount(notNullValue(Number.class), notNullValue(Number.class),
+        is(maxRowCount));
+  }
+
   // ----------------------------------------------------------------------
   // Tests for computeSelfCost.cpu
   // ----------------------------------------------------------------------
@@ -1948,6 +1988,41 @@ public class RelMetadataTest {
   @Test void testJoinUniqueKeys() {
     sql("select * from emp join bonus using (ename)")
         .assertThatUniqueKeysAre(); // no unique keys
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7979">[CALCITE-7979]
+   * RelMdUniqueKeys can report an invalid combined key for FULL JOIN</a>. */
+  @Test void testFullJoinUniqueKeys() {
+    sql("select l.k, r.k from (values (cast(null as integer)), (1)) as l(k)\n"
+        + "full join (values (cast(null as integer)), (2)) as r(k) on l.k = r.k")
+        .assertThatAreColumnsUnique(bitSetOf(0, 1), is(false))
+        .assertThatUniqueKeysAre()
+        .assertThatUniqueKeysAre(true, bitSetOf(0, 1));
+
+    sql("select l.k, r.k from (values (1), (2)) as l(k)\n"
+        + "full join (values (1), (3)) as r(k) on l.k = r.k")
+        .assertThatUniqueKeysAre(bitSetOf(0, 1));
+
+    // A non-nullable key column on either input suffices.
+    sql("select l.k, r.k from (values (cast(null as integer)), (1)) as l(k)\n"
+        + "full join (values (1), (3)) as r(k) on l.k = r.k")
+        .assertThatUniqueKeysAre(bitSetOf(0, 1));
+  }
+
+  @Test void testFullJoinUniqueKeysWithEmptyInputKeys() {
+    sql("select l.k, r.k from (values (1)) as l(k)\n"
+        + "full join (values (2)) as r(k) on l.k = r.k")
+        .assertThatAreColumnsUnique(bitSetOf(), is(false))
+        .assertThatUniqueKeysAre()
+        .assertThatUniqueKeysAre(true);
+
+    // Only the left input has the empty key.
+    sql("select l.k, r.k from (values (1)) as l(k)\n"
+        + "full join (values (2), (3)) as r(k) on l.k = r.k")
+        .assertThatAreColumnsUnique(bitSetOf(0), is(false))
+        .assertThatUniqueKeysAre(bitSetOf(1))
+        .assertThatUniqueKeysAre(true, bitSetOf(1));
   }
 
   @Test void testCorrelateUniqueKeys() {
@@ -2193,6 +2268,19 @@ public class RelMetadataTest {
         .assertThatUniqueKeysAre(bitSetOf());
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8053">[CALCITE-8053]
+   * RelMdColumnUniqueness can throw IndexOutOfBoundsException for LEFT MARK JOIN</a>. */
+  @Test void testColumnUniquenessForLeftMarkJoin() {
+    fixture().withRelFn(b ->
+        b.values(new String[]{"x"}, 1, 2)
+            .values(new String[]{"y"}, 2)
+            .join(JoinRelType.LEFT_MARK, b.literal(true))
+            .build())
+        .assertThatAreColumnsUnique(bitSetOf(1), is(false))
+        .assertThatAreColumnsUnique(bitSetOf(0, 1), is(true));
+  }
+
   @Test void testColumnUniquenessForConstantKey() {
     final String sql = ""
         + "select *\n"
@@ -2270,7 +2358,7 @@ public class RelMetadataTest {
               .distinct()
               .filter(b.equals(b.field("SAL"), b.literal(1)))
               .build();
-          final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+          final Holder<RexCorrelVariable> v = Holder.empty();
           final RelNode rel1 = b.scan("EMP")
               .variable(v::set)
               .project(b.field("DEPTNO"), b.field("SAL"))
@@ -2318,7 +2406,48 @@ public class RelMetadataTest {
         .assertThatAreColumnsUnique(bitSetOf(0), is(true))
         .assertThatAreColumnsUnique(bitSetOf(1), is(false))
         .assertThatAreColumnsUnique(bitSetOf(2), is(true))
+        .assertThatAreColumnsUnique(bitSetOf(1, 2), is(true))
         .assertThatUniqueKeysAre(bitSetOf(0), bitSetOf(2));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7934">[CALCITE-7934]
+   * Aggregate uniqueness metadata uses incorrect column ordinals</a>. */
+  @Test void testAggregateUniquenessAfterAggregateProjectMerge() {
+    sql("select sal, max(empno) from emp group by sal")
+        .withRelTransform(RelMetadataTest::applyAggregateProjectMerge)
+        .withRelTransform(rel -> {
+          assertThat(rel, is(instanceOf(Aggregate.class)));
+          assertThat(((Aggregate) rel).getGroupSet(), is(bitSetOf(5)));
+          return rel;
+        })
+        .assertThatAreColumnsUnique(bitSetOf(1), is(true))
+        .assertThatUniqueKeysAre(bitSetOf(0), bitSetOf(1));
+
+    sql("select ename, sal, count(*) from emp where sal = 1000 group by ename, sal")
+        .withRelTransform(RelMetadataTest::applyAggregateProjectMerge)
+        .assertThatUniqueKeysAre(bitSetOf(0));
+
+    sql("select ename, sal, count(*) from emp\n"
+        + "group by grouping sets ((ename), (ename, sal))")
+        .withRelTransform(RelMetadataTest::applyAggregateProjectMerge)
+        .assertThatUniqueKeysAre(true, bitSetOf(0, 1));
+
+    sql("select d.name, e.empno, count(*)\n"
+        + "from dept as d join emp as e on d.deptno = e.deptno\n"
+        + "group by d.name, e.empno")
+        .withRelTransform(RelMetadataTest::applyAggregateProjectMerge)
+        .assertThatAreColumnsUnique(bitSetOf(0), is(false))
+        .assertThatAreColumnsUnique(bitSetOf(1), is(true))
+        .assertThatUniqueKeysAre(bitSetOf(1));
+  }
+
+  private static RelNode applyAggregateProjectMerge(RelNode rel) {
+    final HepProgramBuilder programBuilder = HepProgram.builder();
+    programBuilder.addRuleInstance(CoreRules.AGGREGATE_PROJECT_MERGE);
+    final HepPlanner planner = new HepPlanner(programBuilder.build());
+    planner.setRoot(rel);
+    return planner.findBestExp();
   }
 
   /**
@@ -2527,16 +2656,16 @@ public class RelMetadataTest {
         .assertThatAreColumnsUnique(bitSetOf(0, 1), is(true))
         .assertThatUniqueKeysAre(bitSetOf());
 
-    // both keys in passthrough functions, group by non-key
+    // [CALCITE-7978] The two aggregates can take their values from different rows.
     sql("select value1, min(key1), max(key2) from s.composite_keys_table group by value1")
         .withCatalogReaderFactory(factory)
         .assertThatAreColumnsUnique(bitSetOf(0), is(true))
         .assertThatAreColumnsUnique(bitSetOf(1), is(false))
         .assertThatAreColumnsUnique(bitSetOf(2), is(false))
         .assertThatAreColumnsUnique(bitSetOf(0, 1), is(true))
-        .assertThatAreColumnsUnique(bitSetOf(1, 2), is(true))
+        .assertThatAreColumnsUnique(bitSetOf(1, 2), is(false))
         .assertThatAreColumnsUnique(bitSetOf(0, 1, 2), is(true))
-        .assertThatUniqueKeysAre(bitSetOf(0), bitSetOf(1, 2));
+        .assertThatUniqueKeysAre(bitSetOf(0));
 
     // keys passed through multiple functions, group by non-key
     sql("select min(key1), max(key1), avg(key1), min(key2), max(key2), avg(key2), value1\n"
@@ -2551,13 +2680,13 @@ public class RelMetadataTest {
         .assertThatAreColumnsUnique(bitSetOf(6), is(true)) // group by
         .assertThatAreColumnsUnique(bitSetOf(0, 1), is(false))
         .assertThatAreColumnsUnique(bitSetOf(0, 2), is(false))
-        .assertThatAreColumnsUnique(bitSetOf(0, 3), is(true))
-        .assertThatAreColumnsUnique(bitSetOf(0, 4), is(true))
+        .assertThatAreColumnsUnique(bitSetOf(0, 3), is(false))
+        .assertThatAreColumnsUnique(bitSetOf(0, 4), is(false))
         .assertThatAreColumnsUnique(bitSetOf(0, 5), is(false))
         .assertThatAreColumnsUnique(bitSetOf(0, 6), is(true)) // group by
         .assertThatAreColumnsUnique(bitSetOf(1, 2), is(false))
-        .assertThatAreColumnsUnique(bitSetOf(1, 3), is(true))
-        .assertThatAreColumnsUnique(bitSetOf(1, 4), is(true))
+        .assertThatAreColumnsUnique(bitSetOf(1, 3), is(false))
+        .assertThatAreColumnsUnique(bitSetOf(1, 4), is(false))
         .assertThatAreColumnsUnique(bitSetOf(1, 5), is(false))
         .assertThatAreColumnsUnique(bitSetOf(1, 6), is(true)) // group by
         .assertThatAreColumnsUnique(bitSetOf(2, 3), is(false))
@@ -2570,10 +2699,9 @@ public class RelMetadataTest {
         .assertThatAreColumnsUnique(bitSetOf(4, 5), is(false))
         .assertThatAreColumnsUnique(bitSetOf(4, 6), is(true)) // group by
         .assertThatAreColumnsUnique(bitSetOf(5, 6), is(true)) // group by
-        .assertThatAreColumnsUnique(bitSetOf(0, 1, 2, 3), is(true))
-        .assertThatAreColumnsUnique(bitSetOf(1, 3, 4, 5), is(true))
-        .assertThatUniqueKeysAre(bitSetOf(0, 3), bitSetOf(0, 4), bitSetOf(1, 3), bitSetOf(1, 4),
-            bitSetOf(6));
+        .assertThatAreColumnsUnique(bitSetOf(0, 1, 2, 3), is(false))
+        .assertThatAreColumnsUnique(bitSetOf(1, 3, 4, 5), is(false))
+        .assertThatUniqueKeysAre(bitSetOf(6));
 
     // one key in mutating function, group by non-key
     sql("select value1, min(key1), count(key2) from s.composite_keys_table group by value1")
@@ -2890,6 +3018,29 @@ public class RelMetadataTest {
         .assertThatUniqueKeysAre();
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7983">[CALCITE-7983]
+   * RelMdUniqueKeys can incorrectly shorten a unique key when a join column
+   * is constant in one input</a>. */
+  @Test void testOuterJoinUniqueKeysWithConstantJoinColumn() {
+    sql("select * from (values (1), (2)) as l(a)\n"
+        + "left join (values (1)) as r(c) on l.a = r.c")
+        .assertThatUniqueKeysAre(bitSetOf(0));
+    sql("select * from (values (1)) as l(c)\n"
+        + "right join (values (7, 1), (8, 2)) as r(a, b) on l.c = r.b")
+        .assertThatUniqueKeysAre(bitSetOf(1), bitSetOf(2));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7983">[CALCITE-7983]
+   * RelMdUniqueKeys can incorrectly shorten a unique key when a join column
+   * is constant in one input</a>. */
+  @Test void testInnerJoinUniqueKeysWithConstantRightColumn() {
+    sql("select * from (values (1)) as l(c)\n"
+        + "inner join (values (7, 1), (8, 1)) as r(a, b) on l.c = r.b")
+        .assertThatUniqueKeysAre(bitSetOf(1));
+  }
+
   /** Unit test for
    * {@link org.apache.calcite.rel.metadata.RelMetadataQuery#areRowsUnique(RelNode)}. */
   @Test void testRowsUnique() {
@@ -2931,6 +3082,48 @@ public class RelMetadataTest {
         .assertRowsUnique(is(true), "set query is always unique");
     sql("select deptno from emp except select deptno from dept")
         .assertRowsUnique(is(true), "set query is always unique");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7978">[CALCITE-7978]
+   * RelMdColumnUniqueness can incorrectly infer that an Aggregate preserves
+   * the uniqueness of input column combinations</a>. */
+  @Test void testCompositeKeyWithSingleRowGroups() {
+    // Both the passport pair and the national ID pair identify an input row.
+    sql("select min(p.nid), max(q.nid)\n"
+        + "from s.passenger p cross join s.passenger q\n"
+        + "group by p.passport, q.passport")
+        .withCatalogReaderFactory(COMPOSITE_FACTORY)
+        .assertThatAreColumnsUnique(bitSetOf(0, 1), is(true))
+        .assertThatUniqueKeysAre(bitSetOf(0, 1));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7978">[CALCITE-7978]
+   * RelMdColumnUniqueness can incorrectly infer that an Aggregate preserves
+   * the uniqueness of input column combinations</a>. */
+  @Test void testCompositeKeyWithFilteredAggregates() {
+    // A filtered MIN can return NULL for multiple groups with the same key1.
+    sql("select key1, min(key2) filter (where value1 > 5), value1\n"
+        + "from s.composite_keys_table group by key1, value1")
+        .withCatalogReaderFactory(COMPOSITE_FACTORY)
+        .assertThatAreColumnsUnique(bitSetOf(0, 1), is(false))
+        .assertThatUniqueKeysAre(bitSetOf(0, 2));
+
+    // Filtered aggregates over the grouping columns can yield (NULL, NULL) in different groups.
+    sql("select min(key1) filter (where value1 > 5), max(key2) filter (where value1 > 5)\n"
+        + "from s.composite_keys_table group by key1, key2")
+        .withCatalogReaderFactory(COMPOSITE_FACTORY)
+        .assertThatAreColumnsUnique(bitSetOf(0, 1), is(false))
+        .assertThatUniqueKeysAre();
+
+    // Even a group's only row can be excluded by FILTER.
+    sql("select min(p.nid) filter (where p.age > 35), max(q.nid)\n"
+        + "from s.passenger p cross join s.passenger q\n"
+        + "group by p.passport, q.passport")
+        .withCatalogReaderFactory(COMPOSITE_FACTORY)
+        .assertThatAreColumnsUnique(bitSetOf(0, 1), is(false))
+        .assertThatUniqueKeysAre();
   }
 
   @Test void testBrokenCustomProviderWithMetadataFactory() {
@@ -3629,10 +3822,51 @@ public class RelMetadataTest {
     checkSize("SELECT CAST (1 AS BIGINT UNSIGNED)", 8d);
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7917">[CALCITE-7917]
+   * RelMdSize returns negative sizes for CHARACTER and BINARY types with
+   * unspecified precision</a>. */
+  @Test void testSizeUnspecifiedPrecision() {
+    checkSize("SELECT CAST(empno AS VARCHAR) FROM emp", 100d);
+
+    final RelOptCluster cluster = sql("values 1").toRel().getCluster();
+    final RelDataType rowType = cluster.getTypeFactory().builder()
+        .add("a", SqlTypeName.VARCHAR)
+        .add("b", SqlTypeName.VARBINARY)
+        .build();
+    final LogicalValues values = LogicalValues.createEmpty(cluster, rowType);
+    final RelMetadataQuery mq = cluster.getMetadataQuery();
+    assertThat(mq.getAverageColumnSizes(values),
+        equalTo(Arrays.asList(100d, 100d)));
+    assertThat(mq.getAverageRowSize(values), equalTo(200d));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7917">[CALCITE-7917]
+   * RelMdSize returns negative sizes for CHARACTER and BINARY types with
+   * unspecified precision</a>. */
+  @Test void testSizeUnspecifiedPrecisionCustomTypeSystem() {
+    final RelDataTypeFactory typeFactory =
+        new SqlTypeFactoryImpl(new RelDataTypeSystemImpl() {
+          @Override public int getDefaultPrecision(SqlTypeName typeName) {
+            return RelDataType.PRECISION_NOT_SPECIFIED;
+          }
+        });
+    final RelMdSize relMdSize = new RelMdSize() { };
+    assertThat(
+        relMdSize.averageTypeValueSize(
+            typeFactory.createSqlType(SqlTypeName.CHAR)),
+        equalTo(100d));
+    assertThat(
+        relMdSize.averageTypeValueSize(
+            typeFactory.createSqlType(SqlTypeName.BINARY)),
+        equalTo(100d));
+  }
+
   private void checkSize(String query, double expected) {
     final RelNode rel = sql(query).toRel();
     final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
-    final List<@Nullable Double> averageColumnSizes = mq.getAverageColumnSizes(rel);
+    final List<Double> averageColumnSizes = mq.getAverageColumnSizes(rel);
     assertNotNull(averageColumnSizes);
     assertThat(averageColumnSizes, hasSize(1));
     assertThat(averageColumnSizes.get(0), is(expected));
@@ -3804,6 +4038,55 @@ public class RelMetadataTest {
       RelOptPredicateList inputSet = mq.getPulledUpPredicates(rel.getInput(0));
       assertThat(inputSet.pulledUpPredicates, hasSize(11));
     }
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8039">[CALCITE-8039]
+   * RelMdPredicates should infer join predicates only from the conjuncts that
+   * reference an equi-join column</a>. */
+  @Test void testPullUpPredicatesOnJoinChain() {
+    final RelBuilder b = RelBuilderTest.createBuilder();
+    final RelNode rel = b
+        .scan("EMP").filter(b.greaterThan(b.field("SAL"), b.literal(0)))
+        .scan("EMP").filter(b.greaterThan(b.field("SAL"), b.literal(1)))
+        // e0.MGR = e1.EMPNO and e0.DEPTNO = e1.DEPTNO
+        .join(JoinRelType.INNER,
+            b.equals(b.field(2, 0, 3), b.field(2, 1, "EMPNO")),
+            b.equals(b.field(2, 0, 7), b.field(2, 1, "DEPTNO")))
+        .scan("EMP").filter(b.greaterThan(b.field("SAL"), b.literal(2)))
+        // e1.MGR = e2.EMPNO and e0.DEPTNO = e2.DEPTNO
+        .join(JoinRelType.INNER,
+            b.equals(b.field(2, 0, 11), b.field(2, 1, "EMPNO")),
+            b.equals(b.field(2, 0, 7), b.field(2, 1, "DEPTNO")))
+        .build();
+    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+    // Pulled-up predicates of the top join:
+    // - from the left input: >($5, 0), >($13, 1), =($3, $8), =($7, $15)
+    // - from the right input: >($21, 2), which is >($5, 2) shifted by 16
+    // - from the condition: =($11, $16), =($7, $23)
+    // - inferred: =($23, $15), from =($7, $15) and $7 = $23. The other
+    //   conjuncts of the left input reference no column of the condition
+    assertThat(mq.getPulledUpPredicates(rel).pulledUpPredicates,
+        sortsAs("[=($11, $16), =($23, $15), =($3, $8), =($7, $15), "
+            + "=($7, $23), >($13, 1), >($21, 2), >($5, 0)]"));
+  }
+
+  /** Unit test for
+   * {@link org.apache.calcite.rel.metadata.RelMdPredicates#getPredicates(Join, RelMetadataQuery)}.
+   * Mapping SAL to DEPTNO simplifies the first conjunct of the left input to
+   * {@code JOB = 'x'}, which the left input already has, so it is not
+   * inferred. */
+  @Test void testPullUpPredicatesFromJoinDoesNotInferInputPredicate() {
+    final String sql = "select * from (\n"
+        + "  select * from (select * from emp where job = 'x' or sal <> deptno)\n"
+        + "  where job = 'x') e\n"
+        + "join emp e2 on e.sal = e2.deptno and e.deptno = e2.deptno";
+    final RelNode rel = sql(sql).toRel();
+    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+    final RelOptPredicateList list =
+        mq.getPulledUpPredicates((Join) rel.getInput(0));
+    assertThat(list.leftInferredPredicates, empty());
+    assertThat(list.rightInferredPredicates, empty());
   }
 
   @Test void testPullUpPredicatesOnConstant() {

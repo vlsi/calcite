@@ -42,6 +42,28 @@ FROM It;
 
 !ok
 
+# Windowed variance and standard deviation must stay non-negative and finite.
+# The exact population and sample variances are 1/4 and 1/2. The guard
+# prevents negative variance and NaN without restoring lost precision.
+with s(t, x) as (
+  values (0, cast(134217729 as double)), (1, cast(134217730 as double)))
+select vp >= 0 and vs >= 0
+  and dp between 0 and 1.7976931348623157E308
+  and ds between 0 and 1.7976931348623157E308 as ok
+from (
+  select t, var_pop(x) over w as vp, var_samp(x) over w as vs,
+    stddev_pop(x) over w as dp, stddev_samp(x) over w as ds
+  from s window w as (order by t rows between 1 preceding and current row))
+where t = 1;
++------+
+| OK   |
++------+
+| true |
++------+
+(1 row)
+
+!ok
+
 # Multiple window functions sharing a single window
 select count(*) over(partition by gender order by ename) as count1,
   count(*) over(partition by deptno order by ename) as count2,
@@ -1174,6 +1196,57 @@ order by 1;
 
 !ok
 
+# [CALCITE-8051] EnumerableWindow can incorrectly reuse aggregate results with EXCLUDE
+# Verified on Postgres and DuckDB.
+select id, max(x) over w as m, count(x) over w as n,
+  max(x) over (order by k range current row exclude ties) as t,
+  max(x) over (order by k rows between unbounded preceding
+    and unbounded following exclude group) as g,
+  max(x) over (order by k range current row exclude no others) as a
+from (values (1, 7, cast(null as integer)), (2, 7, 4), (3, 8, 9)) as t(id, k, x)
+window w as (order by k range current row exclude current row)
+order by id;
++----+---+---+---+---+---+
+| ID | M | N | T | G | A |
++----+---+---+---+---+---+
+|  1 | 4 | 1 |   | 9 | 4 |
+|  2 |   | 0 | 4 | 9 | 4 |
+|  3 |   | 0 | 9 | 4 | 9 |
++----+---+---+---+---+---+
+(3 rows)
+
+!ok
+
+# [CALCITE-8052] Window aggregates can return incorrect results when EXCLUDE
+# leaves an empty frame
+# Verified on Postgres and DuckDB.
+select id, max(id) over w as mx, min(id) over w as mn, sum(id) over w as s,
+  count(*) over w as n,
+  max(id) over (order by id range current row exclude group) as g,
+  max(id) over (order by id range current row exclude ties) as t,
+  max(id) over (order by id range current row) as a
+from (values (1), (2)) as t(id)
+window w as (order by id rows unbounded preceding exclude current row)
+order by id;
++----+----+----+---+---+---+---+---+
+| ID | MX | MN | S | N | G | T | A |
++----+----+----+---+---+---+---+---+
+|  1 |    |    |   | 0 |   | 1 | 1 |
+|  2 |  1 |  1 | 1 | 1 |   | 2 | 2 |
++----+----+----+---+---+---+---+---+
+(2 rows)
+
+!ok
+ID INTEGER(10) NOT NULL
+MX INTEGER(10)
+MN INTEGER(10)
+S INTEGER(10)
+N BIGINT(19) NOT NULL
+G INTEGER(10)
+T INTEGER(10) NOT NULL
+A INTEGER(10) NOT NULL
+!type
+
 # [CALCITE-6442] Support FILTER clause with window functions
 # The following 4 tests are related to this issue.
 # Results were validated on Postgres.
@@ -1581,5 +1654,186 @@ Y INTEGER(10) NOT NULL
 X INTEGER(10) NOT NULL
 L INTEGER(10)
 !type
+
+# [CALCITE-8022] Rewrite window aggregates over entire partitions
+# as aggregates and joins
+# Check that these queries can run without a native window operator.
+!set planner-rules "
++WINDOW_TO_AGGREGATE_JOIN,
+-EnumerableRules.ENUMERABLE_WINDOW_RULE"
+
+# The rewrite must preserve the NOT NULL type of the window MIN.
+# Rows verified on Postgres and DuckDB.
+# Types checked in Calcite with the rule disabled.
+select x, min(x) over () as m, sum(1) over () as n
+from (values (2), (1), (2)) as t(x);
++---+---+---+
+| X | M | N |
++---+---+---+
+| 1 | 1 | 3 |
+| 2 | 1 | 3 |
+| 2 | 1 | 3 |
++---+---+---+
+(3 rows)
+
+!ok
+X INTEGER(10) NOT NULL
+M INTEGER(10) NOT NULL
+N INTEGER(10) NOT NULL
+!type
+
+# The cross join must not introduce a row on empty input.
+# Verified on Postgres and DuckDB.
+select x, count(*) over () as n
+from (values (1) except all values (1)) as t(x);
++---+---+
+| X | N |
++---+---+
++---+---+
+(0 rows)
+
+!ok
+
+# Each input row must match exactly one group, even if either key is NULL.
+# Rows verified on Postgres and DuckDB.
+# Types checked in Calcite with the rule disabled.
+select x, k, j, count(*) over w as n, sum(x) over w as s
+from (values (4, null, 1), (4, null, 1), (null, null, 1),
+             (null, null, 2), (9, 1, null)) as t(x, k, j)
+window w as (partition by k, j order by x
+  rows between unbounded preceding and unbounded following);
++---+---+---+---+---+
+| X | K | J | N | S |
++---+---+---+---+---+
+| 4 |   | 1 | 3 | 8 |
+| 4 |   | 1 | 3 | 8 |
+| 9 | 1 |   | 1 | 9 |
+|   |   | 1 | 3 | 8 |
+|   |   | 2 | 1 |   |
++---+---+---+---+---+
+(5 rows)
+
+!ok
+X INTEGER(10)
+K INTEGER(10)
+J INTEGER(10)
+N BIGINT(19) NOT NULL
+S INTEGER(10)
+!type
+
+# The window must count each group once, including unmatched departments.
+# Verified on Postgres and DuckDB using the department numbers from SCOTT.DEPT.
+select d.deptno, count(t.k) as c, count(*) over (partition by t.k) as n
+from dept as d
+left join (values (10), (10), (20)) as t(k) on d.deptno = t.k
+group by d.deptno, t.k;
++--------+---+---+
+| DEPTNO | C | N |
++--------+---+---+
+|     10 | 2 | 1 |
+|     20 | 1 | 1 |
+|     30 | 0 | 2 |
+|     40 | 0 | 2 |
++--------+---+---+
+(4 rows)
+
+!ok
+
+!set planner-rules "+AGGREGATE_GROUPING_SETS_TO_UNION"
+
+# Check that the rule finds a repeatable alternative below HAVING.
+# Verified on Postgres and DuckDB.
+select x, count(*) over () as n
+from (values (1), (1), (2)) as t(x)
+group by rollup(x)
+having count(*) > 1;
++---+---+
+| X | N |
++---+---+
+| 1 | 2 |
+|   | 2 |
++---+---+
+(2 rows)
+
+!ok
+
+# [CALCITE-8082] ProjectOverSumToSum0Rule incorrectly converts nullable
+# windowed SUM calls to SUM0
+# Verified on Postgres and DuckDB.
+select x, sum(x) over (partition by x) is null as is_null
+from (values (5)) as t(x)
+group by rollup(x);
++---+---------+
+| X | IS_NULL |
++---+---------+
+| 5 | false   |
+|   | true    |
++---+---------+
+(2 rows)
+
+!ok
+
+!set planner-rules original
+
+!set hep-rules "
++PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
++WINDOW_TO_AGGREGATE_JOIN"
+
+# Floating-point SUM must respect the window order when rounding affects the result.
+# Verified on Postgres and DuckDB with double-precision inputs.
+select k, sum(v) over (order by k
+  rows between unbounded preceding and unbounded following) as s
+from (values (1, 1e16), (3, -1e16), (2, 1e0)) as t(k, v);
++---+-----+
+| K | S   |
++---+-----+
+| 1 | 0.0 |
+| 2 | 0.0 |
+| 3 | 0.0 |
++---+-----+
+(3 rows)
+
+!ok
+
+# MAX must respect the window order when NaN affects the result.
+# Verified on Postgres and DuckDB with double-precision inputs.
+select k, max(v) over (order by k
+  rows between unbounded preceding and unbounded following) as m
+from (values (1, 3e0), (3, cast('NaN' as double)), (2, 4e0)) as t(k, v);
++---+-----+
+| K | M   |
++---+-----+
+| 1 | NaN |
+| 2 | NaN |
+| 3 | NaN |
++---+-----+
+(3 rows)
+
+!ok
+
+!set hep-rules original
+
+# [CALCITE-8046] WindowReduceExpressionsRule removes a constant ORDER BY key
+# that is needed by a RANGE frame
+!set hep-rules "
++PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
++WINDOW_REDUCE_EXPRESSIONS"
+
+# All rows have DEPTNO = 10, so no row has DEPTNO between 11 and 12.
+# Result validated with Postgres 14.13 and DuckDB 2.0.0.
+select empno, count(*) over (order by deptno range between 1 following and 2 following) as c
+from emp where deptno = 10;
++-------+---+
+| EMPNO | C |
++-------+---+
+|  7782 | 0 |
+|  7839 | 0 |
+|  7934 | 0 |
++-------+---+
+(3 rows)
+
+!ok
+
+!set hep-rules original
 
 # End winagg.iq

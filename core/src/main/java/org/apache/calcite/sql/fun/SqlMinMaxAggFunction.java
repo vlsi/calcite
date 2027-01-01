@@ -21,15 +21,17 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlOperatorBinding;
 import org.apache.calcite.sql.SqlSplittableAggFunction;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.Optionality;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -119,6 +121,12 @@ public class SqlMinMaxAggFunction extends SqlAggFunction {
     return Optionality.IGNORED;
   }
 
+  @Override public boolean isOrderIndependent(SqlOperatorBinding call) {
+    // For floating-point inputs, order independence depends on how
+    // the implementation handles NaN and signed zeros.
+    return !SqlTypeUtil.isApproximateNumeric(call.getOperandType(0));
+  }
+
   @SuppressWarnings("deprecation")
   @Override public List<RelDataType> getParameterTypes(RelDataTypeFactory typeFactory) {
     switch (minMaxKind) {
@@ -145,7 +153,7 @@ public class SqlMinMaxAggFunction extends SqlAggFunction {
     }
   }
 
-  @Override public <T extends Object> @Nullable T unwrap(Class<T> clazz) {
+  @Override public <T> @Nullable T unwrap(Class<T> clazz) {
     if (clazz.isInstance(SqlSplittableAggFunction.SelfSplitter.INSTANCE)) {
       return clazz.cast(SqlSplittableAggFunction.SelfSplitter.INSTANCE);
     }

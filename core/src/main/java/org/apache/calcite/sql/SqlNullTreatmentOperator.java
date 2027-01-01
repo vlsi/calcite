@@ -23,7 +23,7 @@ import org.apache.calcite.sql.validate.SqlValidator;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.util.ImmutableNullableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
@@ -71,6 +71,11 @@ public class SqlNullTreatmentOperator extends SqlSpecialOperator {
         || !((SqlAggFunction) aggCall.getOperator()).allowsNullTreatment()) {
       throw validator.newValidationError(aggCall,
           RESOURCE.disallowsNullTreatment(aggCall.getOperator().getName()));
+    }
+    if (aggCall.getOperator().requiresOver() && !validator.isInWindow()
+        && !validator.isWindowOperand()) {
+      throw validator.newValidationError(aggCall,
+          RESOURCE.absentOverClause(aggCall.getOperator().getName()));
     }
   }
 }

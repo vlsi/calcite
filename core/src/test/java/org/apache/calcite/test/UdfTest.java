@@ -18,6 +18,7 @@ package org.apache.calcite.test;
 
 import org.apache.calcite.adapter.enumerable.CallImplementor;
 import org.apache.calcite.adapter.java.ReflectiveSchema;
+import org.apache.calcite.config.CalciteConnectionProperty;
 import org.apache.calcite.jdbc.CalciteConnection;
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.linq4j.function.SemiStrict;
@@ -41,6 +42,7 @@ import org.apache.calcite.util.Smalls;
 import com.google.common.collect.ImmutableList;
 
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
@@ -48,6 +50,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -217,6 +220,7 @@ class UdfTest {
   /** Tests a user-defined function that is defined in terms of a class with
    * non-static methods. */
   @Disabled("[CALCITE-1561] Intermittent test failures")
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunction() {
     final String sql = "select \"adhoc\".my_plus(\"deptno\", 100) as p\n"
         + "from \"adhoc\".EMPLOYEES";
@@ -234,6 +238,7 @@ class UdfTest {
    * instantiated exactly once, per
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1548">[CALCITE-1548]
    * Instantiate function objects once per query</a>. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunctionInstanceCount() {
     final String sql = "select \"adhoc\".my_det_plus(\"deptno\", 100) as p\n"
         + "from \"adhoc\".EMPLOYEES";
@@ -251,6 +256,7 @@ class UdfTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6245">[CALCITE-6245]
    * A ValidationError occurs when a named parameter is used on a
    * ScalarFunction or AggregateFunction</a>. */
+  @Tag("modelClassLoading")
   @Test void testScalarFunctionWithParameter() {
     final String sql = "select \"adhoc\".my_det_plus(x => \"deptno\", y => 100) as p\n"
         + "from \"adhoc\".EMPLOYEES";
@@ -281,6 +287,7 @@ class UdfTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6245">[CALCITE-6245]
    * A ValidationError occurs when a named parameter is used on a
    * ScalarFunction or AggregateFunction</a>. */
+  @Tag("modelClassLoading")
   @Test void testAggFunctionWithParameter() {
     final String empDept = JdbcTest.EmpDeptTableFactory.class.getName();
     final String sum = Smalls.MyStaticSumFunction.class.getName();
@@ -319,6 +326,7 @@ class UdfTest {
         .returns("P=50\n");
   }
 
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunctionB() {
     final String sql = "select \"adhoc\".my_double(\"deptno\") as p\n"
         + "from \"adhoc\".EMPLOYEES";
@@ -329,6 +337,7 @@ class UdfTest {
     withUdf().query(sql).returns(expected);
   }
 
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunctionWithNull() {
     final String sql = "select \"adhoc\".my_det_plus(\"deptno\", 1 + null) as p\n"
         + "from \"adhoc\".EMPLOYEES where 1 > 0 or nullif(null, 1) is null";
@@ -347,6 +356,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-3195">[CALCITE-3195]
    * Handle a UDF that throws checked exceptions in the Enumerable code generator</a>. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunctionWithException() {
     final String sql1 = "select \"adhoc\".my_exception(\"deptno\") as p\n"
         + "from \"adhoc\".EMPLOYEES";
@@ -423,6 +433,7 @@ class UdfTest {
    * Tests that IS NULL/IS NOT NULL is properly implemented for non-strict
    * functions.
    */
+  @Tag("modelClassLoading")
   @Test void testNotNullImplementor() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query(
@@ -467,6 +478,7 @@ class UdfTest {
    * Thus, a nasty function is more unpredictable.
    *
    * @see SemiStrict */
+  @Tag("modelClassLoading")
   @Test void testSemiStrict() {
     final CalciteAssert.AssertThat with = withUdf();
     final String sql = "select\n"
@@ -499,6 +511,7 @@ class UdfTest {
   }
 
   /** Tests derived return type of user-defined function. */
+  @Tag("modelClassLoading")
   @Test void testUdfDerivedReturnType() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query(
@@ -513,6 +526,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6645">[CALCITE-6645]
    * User-defined function with niladic parentheses</a>. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunctionWithNiladicParentheses() {
     final CalciteAssert.AssertThat with = withUdf();
     with.with(SqlConformanceEnum.MYSQL_5)
@@ -543,7 +557,26 @@ class UdfTest {
         .throws_("No match found for function signature MY_NILADIC_PARENTHESES()");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7984">[CALCITE-7984]
+   * Lambda in ORDER BY rejects a function without parentheses</a>. A lambda in
+   * ORDER BY calls a user-defined function without parameters, written
+   * without parentheses. */
+  @Tag("modelClassLoading")
+  @Test void testNiladicUdfInLambdaInOrderBy() {
+    // MY_NILADIC_PARENTHESES returns 'foo'. Only SEBASTIAN and THEODORE sort
+    // after FOO, so they come first.
+    withUdf()
+        .with(CalciteConnectionProperty.FUN, "spark")
+        .query("select \"empid\" from \"adhoc\".EMPLOYEES\n"
+            + "order by \"EXISTS\"(array[\"name\"],\n"
+            + "  s -> upper(s) > upper(\"adhoc\".my_niladic_parentheses)) desc,\n"
+            + "  \"empid\"")
+        .returns("empid=110\nempid=150\nempid=100\nempid=200\n");
+  }
+
   /** Tests a user-defined function that has multiple overloads. */
+  @Tag("modelClassLoading")
   @Test void testUdfOverloaded() {
     final CalciteAssert.AssertThat with = withUdf();
     // MYSQL_5 conformance support niladic function with parentheses
@@ -561,6 +594,56 @@ class UdfTest {
         .returns("P0=0; P1=1; P2=2\n");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7845">[CALCITE-7845]
+   * Fix UDF/UDTF overload resolution with generic parameter types</a>. */
+  @Test void testUdfOverloadedWithObject() {
+    final ImmutableList<Class<?>> types =
+        ImmutableList.of(Object.class, String.class, Timestamp.class);
+    for (List<Class<?>> order : ImmutableList.of(types, types.reverse())) {
+      final CalciteAssert.AssertThat with = CalciteAssert.that().with(connection -> {
+        final SchemaPlus schema = connection.unwrap(CalciteConnection.class).getRootSchema()
+            .add("s", new AbstractSchema());
+        for (Class<?> type : order) {
+          schema.add(
+              "F", ScalarFunctionImpl.create(
+              Types.lookupMethod(Smalls.GenericOverloadFunction.class,
+                  "eval", String.class, type)));
+        }
+        schema.add(
+            "TS", ScalarFunctionImpl.create(
+            Types.lookupMethod(Smalls.AllTypesFunction.class, "toTimestampFun", Long.class)));
+        schema.add(
+            "O", ScalarFunctionImpl.create(
+            Types.lookupMethod(Smalls.GenericOverloadFunction.class, "objectValue")));
+        return connection;
+      });
+      with.query("values \"s\".f('x', 'text')").returnsValue("x:String");
+      with.query("values \"s\".f('x', timestamp '2024-01-02 03:04:05')")
+          .returnsValue("x:Timestamp");
+      with.query("values \"s\".f('x', true)").returnsValue("x:Object");
+      with.query("values \"s\".f('x', 42)").returnsValue("x:Object");
+      with.query("values \"s\".f('x', cast(null as timestamp))")
+          .returnsValue("x:Timestamp");
+      with.query("values \"s\".f('x', \"s\".ts(0))").returnsValue("x:Timestamp");
+      with.query("values \"s\".f('x', \"s\".o())").returnsValue("x:Object");
+      with.query("select \"s\".f('x', coalesce(v, \"s\".ts(0)))\n"
+          + "from (values (cast(null as timestamp))) as t(v)")
+          .returnsValue("x:Timestamp");
+      with.query("values \"s\".f(\"value\" => timestamp '2024-01-02 03:04:05', \"label\" => 'x')")
+          .returnsValue("x:Timestamp");
+      with.query("values \"s\".f('x', cast(? as timestamp))")
+          .consumesPreparedStatement(
+              p -> p.setTimestamp(1,
+              Timestamp.valueOf("2024-01-02 03:04:05")))
+          .returnsValue("x:Timestamp");
+      with.query("values \"s\".f('x', cast(? as integer))")
+          .consumesPreparedStatement(p -> p.setInt(1, 42))
+          .returnsValue("x:Object");
+    }
+  }
+
+  @Tag("modelClassLoading")
   @Test void testUdfOverloadedNullable() {
     final CalciteAssert.AssertThat with = withUdf();
     // MYSQL_5 conformance support niladic function with parentheses
@@ -572,6 +655,7 @@ class UdfTest {
   }
 
   /** Tests passing parameters to user-defined function by name. */
+  @Tag("modelClassLoading")
   @Test void testUdfArgumentName() {
     final CalciteAssert.AssertThat with = withUdf();
     // arguments in physical order
@@ -609,6 +693,7 @@ class UdfTest {
    *
    * <p>The parameter name of a {@code name => value} argument must not be
    * resolved as a column reference by the roll-up check. */
+  @Tag("modelClassLoading")
   @Test void testUdfArgumentNameInSelectFromTable() {
     final CalciteAssert.AssertThat with = withUdf();
     // Named-arg call as a SELECT item over a table scope (unlike VALUES, this
@@ -625,6 +710,7 @@ class UdfTest {
 
   /** Tests calling a user-defined function some of whose parameters are
    * optional. */
+  @Tag("modelClassLoading")
   @Test void testUdfArgumentOptional() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query("values (\"adhoc\".abcde(a=>1,b=>2,c=>3,d=>4,e=>5))")
@@ -668,6 +754,7 @@ class UdfTest {
 
   /** Test for
    * {@link org.apache.calcite.runtime.CalciteResource#requireDefaultConstructor(String)}. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunction2() {
     String message = "Declaring class "
         + "'org.apache.calcite.util.Smalls$AwkwardFunction' of non-static "
@@ -677,6 +764,7 @@ class UdfTest {
   }
 
   /** Tests user-defined function, with multiple methods per class. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedFunctionWithMethodName() {
     // java.lang.Math has abs(int) and abs(double).
     final CalciteAssert.AssertThat with = withUdf();
@@ -694,6 +782,7 @@ class UdfTest {
   }
 
   /** Tests user-defined aggregate function. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedAggregateFunction() {
     final String empDept = JdbcTest.EmpDeptTableFactory.class.getName();
     final String sum = Smalls.MyStaticSumFunction.class.getName();
@@ -754,6 +843,7 @@ class UdfTest {
   }
 
   /** Tests user-defined aggregate function. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedAggregateFunctionWithMultipleParameters() {
     final String empDept = JdbcTest.EmpDeptTableFactory.class.getName();
     final String sum21 = Smalls.MyTwoParamsSumFunctionFilter1.class.getName();
@@ -839,6 +929,7 @@ class UdfTest {
    * <p>Tests calling a user-defined aggregate function by named arguments over a
    * table scope. The parameter names must not be resolved as columns during
    * sql-to-rel conversion. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedAggregateFunctionWithNamedArguments() {
     final String empDept = JdbcTest.EmpDeptTableFactory.class.getName();
     final String namedSum = Smalls.MyNamedSumFunction.class.getName();
@@ -877,6 +968,7 @@ class UdfTest {
 
   /** Test for
    * {@link org.apache.calcite.runtime.CalciteResource#firstParameterOfAdd(String)}. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedAggregateFunction3() {
     String message = "Caused by: java.lang.RuntimeException: In user-defined "
         + "aggregate class 'org.apache.calcite.util.Smalls$SumFunctionBadIAdd'"
@@ -889,6 +981,7 @@ class UdfTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1434">[CALCITE-1434]
    * AggregateFunctionImpl doesn't work if the class implements a generic
    * interface</a>. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedAggregateFunctionImplementsInterface() {
     final String empDept = JdbcTest.EmpDeptTableFactory.class.getName();
     final String mySum3 = Smalls.MySum3.class.getName();
@@ -972,6 +1065,7 @@ class UdfTest {
   /** Tests user-defined aggregate function with FILTER.
    *
    * <p>Also tests that we do not try to push ADAF to JDBC source. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedAggregateFunctionWithFilter() {
     final String sum = Smalls.MyStaticSumFunction.class.getName();
     final String sum2 = Smalls.MySumFunction.class.getName();
@@ -1016,6 +1110,7 @@ class UdfTest {
   }
 
   /** Tests resolution of functions using schema paths. */
+  @Tag("modelClassLoading")
   @Test void testPath() {
     final String name = Smalls.MyPlusFunction.class.getName();
     final CalciteAssert.AssertThat with = CalciteAssert.model("{\n"
@@ -1081,6 +1176,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-986">[CALCITE-986]
    * User-defined function with Date or Timestamp parameters</a>. */
+  @Tag("modelClassLoading")
   @Test void testDate() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query("values \"adhoc\".\"dateFun\"(DATE '1970-01-01')")
@@ -1106,6 +1202,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1041">[CALCITE-1041]
    * User-defined function returns DATE or TIMESTAMP value</a>. */
+  @Tag("modelClassLoading")
   @Test void testReturnDate() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query("values \"adhoc\".\"toDateFun\"(0)")
@@ -1132,6 +1229,7 @@ class UdfTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1881">[CALCITE-1881]
    * Can't distinguish overloaded user-defined functions that have DATE and
    * TIMESTAMP arguments</a>. */
+  @Tag("modelClassLoading")
   @Test void testDateAndTimestamp() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query("values \"adhoc\".\"toLong\"(DATE '1970-01-15')")
@@ -1158,6 +1256,7 @@ class UdfTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-2053">[CALCITE-2053]
    * Overloaded user-defined functions that have Double and BigDecimal arguments
    * will goes wrong </a>. */
+  @Tag("modelClassLoading")
   @Test void testBigDecimalAndLong() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query("values \"adhoc\".\"toDouble\"(cast(1.0 as double))")
@@ -1177,6 +1276,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1041">[CALCITE-1041]
    * User-defined function returns DATE or TIMESTAMP value</a>. */
+  @Tag("modelClassLoading")
   @Test void testReturnDate2() {
     final CalciteAssert.AssertThat with = withUdf();
     with.query("select * from (values 0) as t(c)\n"
@@ -1242,6 +1342,7 @@ class UdfTest {
    * {@link org.apache.calcite.avatica.util.ByteString}) is fully compatible for
    * direct comparison with SQL {@code VARBINARY} literals ({@code X'...'})
    * within queries. */
+  @Tag("modelClassLoading")
   @Test void testUnbase64DirectComparison() {
     final String testHex = "74657374"; // "test" in bytes
     final String testBase64 = "dGVzdA=="; // Base64 for "test"
@@ -1257,6 +1358,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7187">[CALCITE-7187]
    * Java UDF byte arrays cannot be mapped to VARBINARY</a>. */
+  @Tag("modelClassLoading")
   @Test void testByteArrayDirectComparison() {
     final String testString = "test";
     final String testHex = "74657374";
@@ -1272,6 +1374,7 @@ class UdfTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7187">[CALCITE-7187]
    * Java UDF byte arrays cannot be mapped to VARBINARY</a>. */
+  @Tag("modelClassLoading")
   @Test void testByteArrayParameter() {
     withUdf().query("values \"adhoc\".bytearray_length(x'74657374')")
         .returns("EXPR$0=4\n");
@@ -1281,6 +1384,7 @@ class UdfTest {
    * Test for <a href="https://issues.apache.org/jira/browse/CALCITE-7186">[CALCITE-7186]</a>
    * Add mapping from Character[] to VARCHAR in Java UDF.
    */
+  @Tag("modelClassLoading")
   @Test void testCharacterArrayComparison() {
     final String testString = "abc";
     String sql = "values \"adhoc\".characterarray('" + testString + "')";

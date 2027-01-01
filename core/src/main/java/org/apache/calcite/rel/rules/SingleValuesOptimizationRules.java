@@ -20,6 +20,7 @@ import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelRule;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.AsofJoin;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
@@ -36,8 +37,8 @@ import org.apache.calcite.util.ImmutableBitSet;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -206,6 +207,12 @@ public abstract class SingleValuesOptimizationRules {
       super(config);
     }
 
+    @Override public boolean matches(RelOptRuleCall call) {
+      final Join join = call.rel(0);
+      // This rule does not preserve correlation variables; see guideline 6 in RelRule
+      return join.getVariablesSet().isEmpty();
+    }
+
     protected BiFunction<RexNode, List<RexNode>, List<RexNode>>
         getRexTransformer(RexBuilder rexBuilder,
         JoinRelType joinRelType) {
@@ -283,12 +290,28 @@ public abstract class SingleValuesOptimizationRules {
           jn -> jn.getJoinType() == JoinRelType.ANTI
           || jn.getJoinType() == JoinRelType.FULL;
 
+      // [LEFT] ASOF joins enforce a MATCH_CONDITION predicate that is carried outside join's
+      // condition (see AsofJoin#getMatchCondition()). This transformation would silently delete
+      // that predicate, leading to wrong results. The instanceof check is deliberately redundant
+      // with the join-type check so that potential Join subclasses carrying extra semantic state
+      // are never silently rewritten.
+      Predicate<Join> isAsofJoin =
+          jn -> jn instanceof AsofJoin
+          || jn.getJoinType() == JoinRelType.ASOF
+          || jn.getJoinType() == JoinRelType.LEFT_ASOF;
+
       if (isLeft) {
         return jn -> !(jn.getJoinType() == JoinRelType.LEFT
             || jn.getJoinType() == JoinRelType.LEFT_MARK
+            // SEMI is not transformable when the single-row Values is the left: the join emits
+            // at most one row, but the rewritten plan would emit one row per matching right row
+            || jn.getJoinType() == JoinRelType.SEMI
+            || isAsofJoin.test(jn)
             || isFullOrAntiJoin.test(jn));
       } else {
-        return jn -> !(jn.getJoinType() == JoinRelType.RIGHT || isFullOrAntiJoin.test(jn));
+        return jn -> !(jn.getJoinType() == JoinRelType.RIGHT
+            || isAsofJoin.test(jn)
+            || isFullOrAntiJoin.test(jn));
       }
     }
 
@@ -361,6 +384,11 @@ public abstract class SingleValuesOptimizationRules {
 
     @Override default SingleValuesOptimizationRules.PruneSingleValueRule toRule() {
       return new SingleValuesOptimizationRules.PruneSingleValueRule(this) {
+        @Override public boolean matches(RelOptRuleCall call) {
+          final Project project = call.rel(1);
+          return super.matches(call) && project.getVariablesSet().isEmpty();
+        }
+
         @Override public void onMatch(RelOptRuleCall call) {
           final Join join = call.rel(0);
           final Project project = call.rel(1);
@@ -387,6 +415,11 @@ public abstract class SingleValuesOptimizationRules {
 
     @Override default SingleValuesOptimizationRules.PruneSingleValueRule toRule() {
       return new SingleValuesOptimizationRules.PruneSingleValueRule(this) {
+        @Override public boolean matches(RelOptRuleCall call) {
+          final Project project = call.rel(2);
+          return super.matches(call) && project.getVariablesSet().isEmpty();
+        }
+
         @Override public void onMatch(RelOptRuleCall call) {
           final Join join = call.rel(0);
           final RelNode other = call.rel(1);

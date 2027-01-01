@@ -37,7 +37,7 @@ import org.apache.calcite.util.Litmus;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Set;
@@ -69,7 +69,11 @@ import static java.util.Objects.requireNonNull;
  *   <tr><td>HashJoinAnti</td><td>SemiJoin(A, B, anti)</td></tr>
  * </table>
  *
+ * <p>{@link org.apache.calcite.rel.CorrelateInvariantChecker} gives the
+ * invariants that the correlation variables of a plan obey.
+ *
  * @see CorrelationId
+ * @see org.apache.calcite.rel.CorrelateInvariantChecker
  */
 public abstract class Correlate extends BiRel implements Hintable {
   //~ Instance fields --------------------------------------------------------
@@ -91,7 +95,6 @@ public abstract class Correlate extends BiRel implements Hintable {
    * @param requiredColumns Set of columns that are used by correlation
    * @param joinType Join type
    */
-  @SuppressWarnings("method.invocation.invalid")
   protected Correlate(
       RelOptCluster cluster,
       RelTraitSet traitSet,

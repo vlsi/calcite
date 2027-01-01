@@ -33,6 +33,7 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.tools.RelBuilder;
 
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -86,6 +87,10 @@ public class JoinExpandOrToUnionRule
 
   @Override public boolean matches(RelOptRuleCall call) {
     Join join = call.rel(0);
+    // This rule does not preserve correlation variables; see guideline 6 in RelRule
+    if (!join.getVariablesSet().isEmpty()) {
+      return false;
+    }
     List<RexNode> orConds = RelOptUtil.disjunctions(join.getCondition());
     return orConds.size() > 1;
   }
@@ -207,7 +212,7 @@ public class JoinExpandOrToUnionRule
 
   /**
    * Counts the number of InputRefs in a RexNode expression. */
-  private static class RexInputRefCounter extends RexVisitorImpl<Void> {
+  private static class RexInputRefCounter extends RexVisitorImpl<@Nullable Void> {
     private final int leftFieldCount;
     private int leftInputRefCount = 0;
     private int rightInputRefCount = 0;

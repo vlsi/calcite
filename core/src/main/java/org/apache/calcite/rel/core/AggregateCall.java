@@ -35,7 +35,7 @@ import org.apache.calcite.util.mapping.Mappings;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Objects;
@@ -541,6 +541,7 @@ public class AggregateCall {
         && distinct == ((AggregateCall) o).distinct
         && approximate == ((AggregateCall) o).approximate
         && ignoreNulls == ((AggregateCall) o).ignoreNulls
+        && rexList.equals(((AggregateCall) o).rexList)
         && argList.equals(((AggregateCall) o).argList)
         && filterArg == ((AggregateCall) o).filterArg
         && Objects.equals(distinctKeys, ((AggregateCall) o).distinctKeys)

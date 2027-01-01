@@ -44,7 +44,7 @@ import org.apache.calcite.util.mapping.IntPair;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Ordering;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -86,7 +86,7 @@ public class MaterializationTest {
       + "       type: 'custom',\n"
       + "       name: 'hr',\n"
       + "       factory: '"
-      + ReflectiveSchema.Factory.class.getName()
+      + ReflectiveSchemaWithoutRowCount.Factory.class.getName()
       + "',\n"
       + "       operand: {\n"
       + "         class: '" + HrFKUKSchema.class.getName() + "'\n"
@@ -126,6 +126,172 @@ public class MaterializationTest {
         .enableMaterializations(true)
         .explainContains("EnumerableTableScan(table=[[SCOTT_CLONE, m0]])")
         .sameResultWithMaterializationsDisabled();
+  }
+
+  /** Model with a clone of the scott schema. */
+  private static final String SCOTT_CLONE_MODEL = "{\n"
+      + "  version: '1.0',\n"
+      + "  defaultSchema: 'SCOTT_CLONE',\n"
+      + "  schemas: [ {\n"
+      + "    name: 'SCOTT_CLONE',\n"
+      + "    type: 'custom',\n"
+      + "    factory: 'org.apache.calcite.adapter.clone.CloneSchema$Factory',\n"
+      + "    operand: {\n"
+      + "      jdbcDriver: '" + JdbcTest.SCOTT.driver + "',\n"
+      + "      jdbcUser: '" + JdbcTest.SCOTT.username + "',\n"
+      + "      jdbcPassword: '" + JdbcTest.SCOTT.password + "',\n"
+      + "      jdbcUrl: '" + JdbcTest.SCOTT.url + "',\n"
+      + "      jdbcSchema: 'SCOTT'\n"
+      + "   } } ]\n"
+      + "}";
+
+  /** Runs {@code query} with the materialized view {@code mv} on the scott
+   * schema, and checks the result. */
+  private static void checkScottMaterialization(String mv, String query,
+      String expected) {
+    CalciteAssert.that()
+        .withMaterializations(SCOTT_CLONE_MODEL, "m0", mv)
+        .query(query)
+        .enableMaterializations(true)
+        .returns(expected);
+  }
+
+  /** MaterializedViewAggregateRule answers SUM WITHIN DISTINCT from a plain
+   * SUM in the view (gave 310).
+   * Result validated with PostgreSQL 14, using SUM(DISTINCT deptno). */
+  @Test void testMaterializationWithinDistinct() {
+    checkScottMaterialization(
+        "select deptno, empno, sum(cast(deptno as integer)) as s\n"
+            + "from emp group by deptno, empno",
+        "select sum(cast(deptno as integer)) within distinct (deptno) as s\n"
+            + "from emp",
+        "S=60\n");
+  }
+
+  /** MaterializedViewAggregateRule answers LISTAGG WITHIN GROUP from an
+   * unordered LISTAGG in the view.
+   * Result validated with PostgreSQL 14, using
+   * STRING_AGG(ename, ',' ORDER BY sal DESC, ename). */
+  @Test void testMaterializationWithinGroup() {
+    checkScottMaterialization(
+        "select deptno, listagg(ename) as l from emp group by deptno",
+        "select deptno,\n"
+            + " listagg(ename) within group (order by sal desc, ename) as l\n"
+            + "from emp group by deptno order by deptno",
+        "DEPTNO=10; L=KING,CLARK,MILLER\n"
+            + "DEPTNO=20; L=FORD,SCOTT,JONES,ADAMS,SMITH\n"
+            + "DEPTNO=30; L=BLAKE,ALLEN,TURNER,MARTIN,WARD,JAMES\n");
+  }
+
+  /** Materialized view substitution rolls up COUNT WITHIN DISTINCT from the
+   * view as if it were a plain COUNT (gave 14).
+   * Result validated with PostgreSQL 14, using COUNT(DISTINCT deptno). */
+  @Test void testMaterializationRollUpWithinDistinct() {
+    checkScottMaterialization(
+        "select empno, count(*) within distinct (deptno) as c\n"
+            + "from emp group by empno",
+        "select count(*) within distinct (deptno) as c from emp",
+        "C=3\n");
+  }
+
+  /** MaterializedViewAggregateRule answers a plain COUNT from a COUNT WITHIN
+   * DISTINCT in the view.
+   * Result validated with PostgreSQL 14, using COUNT(*). */
+  @Test void testMaterializationViewWithinDistinct() {
+    checkScottMaterialization(
+        "select deptno, count(*) within distinct (job) as c\n"
+            + "from emp group by deptno",
+        "select deptno, count(*) as c from emp group by deptno order by deptno",
+        "DEPTNO=10; C=3\n"
+            + "DEPTNO=20; C=5\n"
+            + "DEPTNO=30; C=6\n");
+  }
+
+  /** The view groups by DEPTNO; the query has no GROUP BY.
+   * SubstitutionVisitor rolls up COUNT WITHIN DISTINCT with SUM0 over the
+   * column C of the view, and keeps the WITHIN DISTINCT key of the query.
+   * In the view, the field index of that key is the column C. Each
+   * department has 3 jobs, so the result was 3.
+   * Result validated with PostgreSQL 14, using COUNT(DISTINCT job). */
+  @Test void testMaterializationRollUpWithinDistinctKey() {
+    checkScottMaterialization(
+        "select deptno, count(*) within distinct (job) as c\n"
+            + "from emp group by deptno",
+        "select count(*) within distinct (job) as c from emp",
+        "C=5\n");
+  }
+
+  /** The view groups by DEPTNO, SAL and B. SubstitutionVisitor computes
+   * MIN(sal) and COUNT(DISTINCT sal) from the column SAL of the view, and
+   * drops the FILTER (gave 800 and 4 for department 20).
+   * Result validated with PostgreSQL 14. */
+  @Test void testMaterializationRollUpFilter() {
+    final String from =
+        "from (select deptno, sal, empno > 7700 as b from emp)\n";
+    checkScottMaterialization(
+        "select deptno, sal, b\n"
+            + from + "group by deptno, sal, b",
+        "select deptno, min(sal) filter (where b) as m,\n"
+            + " count(distinct sal) filter (where b) as c\n"
+            + from + "group by deptno order by deptno",
+        "DEPTNO=10; M=1300.00; C=3\n"
+            + "DEPTNO=20; M=1100.00; C=2\n"
+            + "DEPTNO=30; M=950.00; C=2\n");
+  }
+
+  /** The query joins "depts", which is not in the view, so only
+   * MaterializedViewAggregateRule can answer it from the view. It rolls up
+   * the view by "name". Eric and Sebastian earn less than 9000, so C is 0
+   * and S is null for them. */
+  @Test void testMaterializationRollUpFilterArg() {
+    final String aggs = "count(*) filter (where \"salary\" > 9000) as c,\n"
+        + " sum(\"salary\") filter (where \"salary\" > 9000) as s\n";
+    try (TryThreadLocal.Memo ignored = Prepare.THREAD_TRIM.push(true)) {
+      MaterializationService.setThreadLocal();
+      CalciteAssert.that()
+          .withMaterializations(HR_FKUK_MODEL, "m0",
+              "select \"deptno\", \"empid\", \"name\",\n"
+                  + aggs
+                  + "from \"emps\" group by \"deptno\", \"empid\", \"name\"")
+          .query("select \"emps\".\"name\",\n"
+              + aggs
+              + "from \"emps\" join \"depts\" using (\"deptno\")\n"
+              + "group by \"emps\".\"name\" order by \"emps\".\"name\"")
+          .enableMaterializations(true)
+          .explainContains("EnumerableTableScan(table=[[hr, m0]])")
+          .returns("name=Bill; C=1; S=10000.0\n"
+              + "name=Eric; C=0; S=null\n"
+              + "name=Sebastian; C=0; S=null\n"
+              + "name=Theodore; C=1; S=10000.0\n")
+          .sameResultWithMaterializationsDisabled();
+    }
+  }
+
+  /** The view has only the departments above 15, so union rewriting reads
+   * department 10 from "emps", where the aggregate keeps the FILTER, and
+   * department 20 from the view, where the rollup has no FILTER. Eric earns
+   * less than 9000, so C is 0 and S is null for department 20. */
+  @Test void testUnionRewritingFilterArg() {
+    final String aggs = "count(*) filter (where \"salary\" > 9000) as c,\n"
+        + " sum(\"commission\") filter (where \"salary\" > 9000) as s\n";
+    try (TryThreadLocal.Memo ignored = Prepare.THREAD_TRIM.push(true)) {
+      MaterializationService.setThreadLocal();
+      CalciteAssert.that()
+          .withMaterializations(HR_FKUK_MODEL, "m0",
+              "select \"deptno\",\n"
+                  + aggs
+                  + "from \"emps\" where \"deptno\" > 15 group by \"deptno\"")
+          .query("select \"deptno\",\n"
+              + aggs
+              + "from \"emps\" where \"deptno\" > 5\n"
+              + "group by \"deptno\" order by \"deptno\"")
+          .enableMaterializations(true)
+          .explainContains("EnumerableUnion(all=[true])")
+          .explainContains("EnumerableTableScan(table=[[hr, m0]])")
+          .returns("deptno=10; C=2; S=1250\n"
+              + "deptno=20; C=0; S=null\n")
+          .sameResultWithMaterializationsDisabled();
+    }
   }
 
   /** Test case for
@@ -245,7 +411,7 @@ public class MaterializationTest {
           + "      name: 'hr',\n"
           + "      factory: 'org.apache.calcite.adapter.java.ReflectiveSchema$Factory',\n"
           + "      operand: {\n"
-          + "        class: '" + HrSchema.class.getName() + "'\n"
+          + "        class: '" + ReflectiveHrSchema.class.getName() + "'\n"
           + "      }\n"
           + "    }\n"
           + "  ]\n"
@@ -407,9 +573,15 @@ public class MaterializationTest {
     }
   }
 
+  /** HR schema fixture for models that use {@link ReflectiveSchema.Factory}. */
+  @ReflectiveSchema.Input
+  public static class ReflectiveHrSchema extends HrSchema {
+  }
+
   /**
    * Hr schema with FK-UK relationship.
    */
+  @ReflectiveSchema.Input
   public static class HrFKUKSchema {
     @Override public String toString() {
       return "HrFKUKSchema";

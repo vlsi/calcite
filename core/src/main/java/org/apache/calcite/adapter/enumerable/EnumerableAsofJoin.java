@@ -38,13 +38,14 @@ import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.util.BuiltInMethod;
 import org.apache.calcite.util.Pair;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -100,6 +101,12 @@ public class EnumerableAsofJoin extends AsofJoin implements EnumerableRel {
                                            boolean semiJoinDone) {
     // This method does not know about the matchCondition, so it should not be called
     throw new RuntimeException("This method should not be called");
+  }
+
+  @Override public EnumerableAsofJoin copy(RelTraitSet traitSet,
+      RexNode condition, RexNode matchCondition, RelNode left, RelNode right) {
+    return new EnumerableAsofJoin(getCluster(), traitSet, left, right,
+        condition, matchCondition, variablesSet, joinType);
   }
 
   @Override public Join copy(RelTraitSet traitSet, List<RelNode> inputs) {
@@ -166,8 +173,8 @@ public class EnumerableAsofJoin extends AsofJoin implements EnumerableRel {
     int leftFieldCount = left.getRowType().getFieldCount();
     List<RexNode> operands = call.getOperands();
     assert operands.size() == 2;
-    RexNode compareLeft = operands.get(0);
-    RexNode compareRight = operands.get(1);
+    RexNode compareLeft = RexUtil.removeCast(operands.get(0));
+    RexNode compareRight = RexUtil.removeCast(operands.get(1));
     assert compareLeft instanceof RexInputRef;
     assert compareRight instanceof RexInputRef;
     RexInputRef leftInputRef = (RexInputRef) compareLeft;
@@ -185,6 +192,7 @@ public class EnumerableAsofJoin extends AsofJoin implements EnumerableRel {
   }
 
   @Override public Result implement(EnumerableRelImplementor implementor, Prefer pref) {
+    EnumUtils.checkGeographyJoinKeys(this);
     BlockBuilder builder = new BlockBuilder();
     final Result leftResult =
         implementor.visitChild(this, 0, (EnumerableRel) left, pref);

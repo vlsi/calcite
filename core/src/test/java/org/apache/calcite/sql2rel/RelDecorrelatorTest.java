@@ -31,6 +31,7 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rex.RexCorrelVariable;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -51,7 +52,6 @@ import org.apache.calcite.util.TestUtil;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
@@ -60,7 +60,9 @@ import java.util.Properties;
 
 import static org.apache.calcite.test.Matchers.hasTree;
 
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import static java.util.Objects.requireNonNull;
 
@@ -75,6 +77,38 @@ public class RelDecorrelatorTest {
         .defaultSchema(
             CalciteAssert.addSchema(rootSchema, CalciteAssert.SchemaSpec.SCOTT_WITH_TEMPORAL))
         .traitDefs((List<RelTraitDef>) null);
+  }
+
+  /** Converts SQL to a relational expression, stopping before sub-query
+   * removal and decorrelation.
+   *
+   * <p>Unlike {@link Planner#rel}, this method neither removes sub-queries nor
+   * decorrelates: the caller must run the sub-query rules first and only then
+   * {@link RelDecorrelator}, because the decorrelator must not see a mixture of
+   * {@code RexSubQuery} expressions and {@code Correlate} nodes. */
+  private static RelNode convertSql(String sql) {
+    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
+    CalciteAssert.addSchema(rootSchema, CalciteAssert.SchemaSpec.SCOTT_WITH_TEMPORAL);
+    final CalciteConnectionConfig connectionConfig =
+        new CalciteConnectionConfigImpl(new Properties());
+    final SqlTestFactory factory = SqlTestFactory.INSTANCE
+        .withCatalogReader((typeFactory, caseSensitive) ->
+            new CalciteCatalogReader(
+                CalciteSchema.from(rootSchema),
+                ImmutableList.of("scott"),
+                typeFactory,
+                connectionConfig))
+        // Match the validator that PlannerImpl creates.
+        .withValidatorConfig(c -> c.withIdentifierExpansion(true));
+    final SqlToRelConverter converter = factory.createSqlToRelConverter();
+    assert converter.validator != null;
+    try {
+      final SqlNode parsed = factory.createParser(sql).parseQuery();
+      final SqlNode validated = converter.validator.validate(parsed);
+      return converter.convertQuery(validated, false, true).rel;
+    } catch (Exception e) {
+      throw TestUtil.rethrow(e);
+    }
   }
 
   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7058">[CALCITE-7058]
@@ -173,7 +207,7 @@ public class RelDecorrelatorTest {
 
   @Test void testGroupKeyNotInFrontWhenDecorrelate() {
     final RelBuilder builder = RelBuilder.create(config().build());
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     RelNode before = builder.scan("EMP")
         .variable(v::set)
         .scan("DEPT")
@@ -208,13 +242,126 @@ public class RelDecorrelatorTest {
     assertThat(after, hasTree(planAfter));
   }
 
+  /** Builds and decorrelates
+   * {@code outer LEFT JOIN LATERAL (SELECT COUNT(*) FROM EMP
+   * WHERE EMP.innerColumn = outer.outerColumn
+   * GROUP BY GROUPING SETS ((EMP.key), ()))}.
+   * The Aggregate reads the Filter directly, with no Project between them,
+   * so the group key keeps its position in EMP. */
+  private static RelNode decorrelateGroupingSets(String outer,
+      String outerColumn, String innerColumn, String key) {
+    final RelBuilder builder = RelBuilder.create(config().build())
+        .transform(c -> c.withPruneInputOfAggregate(false));
+    final Holder<RexCorrelVariable> v = Holder.empty();
+    builder.scan(outer)
+        .variable(v::set)
+        .scan("EMP")
+        .filter(
+            builder.equals(builder.field(innerColumn),
+                builder.field(v.get(), outerColumn)));
+    final RexNode keyField = builder.field(key);
+    final RelNode before = builder
+        .aggregate(
+            builder.groupKey(ImmutableList.of(keyField),
+                ImmutableList.of(ImmutableList.of(keyField), ImmutableList.of())),
+            builder.count())
+        .correlate(JoinRelType.LEFT, v.get().id, builder.field(2, 0, outerColumn))
+        .build();
+    return RelDecorrelator.decorrelateQuery(before, builder);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7931">[CALCITE-7931]
+   * RelDecorrelator gives wrong results for a correlated sub-query with
+   * GROUPING SETS that contain a constant key</a>.
+   * The group key JOB is not the first field of EMP. */
+  @Test void testGroupingSetsKeyNotInFront() {
+    final RelNode after =
+        decorrelateGroupingSets("DEPT", "DEPTNO", "DEPTNO", "JOB");
+    final String planAfter = ""
+        + "LogicalProject(DEPTNO=[$0], DNAME=[$1], LOC=[$2], JOB=[$4], $f2=[$5])\n"
+        + "  LogicalJoin(condition=[=($0, $3)], joinType=[left])\n"
+        + "    LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "    LogicalProject(DEPTNO=[$0], JOB=[$1], $f2=[CASE(IS NOT NULL($3), $3, 0)])\n"
+        + "      LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $2)], joinType=[left])\n"
+        + "        LogicalProject(DEPTNO=[$0])\n"
+        + "          LogicalTableScan(table=[[scott, DEPT]])\n"
+        // The groups are (JOB, DEPTNO) and (DEPTNO): each grouping set has
+        // the correlation column DEPTNO, so () gives one group per department
+        + "        LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {1}]], "
+        + "agg#0=[COUNT()])\n"
+        + "          LogicalProject(JOB=[$2], DEPTNO=[$7], EMPNO=[$0], ENAME=[$1], "
+        + "MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6])\n"
+        + "            LogicalFilter(condition=[IS NOT NULL($7)])\n"
+        + "              LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(after, hasTree(planAfter));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7931">[CALCITE-7931]
+   * RelDecorrelator gives wrong results for a correlated sub-query with
+   * GROUPING SETS that contain a constant key</a>.
+   * The group key DEPTNO is the correlation column, and it is not the first
+   * field of EMP. */
+  @Test void testGroupingSetsKeyIsCorrelationColumnNotInFront() {
+    final RelNode after =
+        decorrelateGroupingSets("DEPT", "DEPTNO", "DEPTNO", "DEPTNO");
+    final String planAfter = ""
+        + "LogicalProject(DEPTNO=[$0], DNAME=[$1], LOC=[$2], DEPTNO0=[$4], $f2=[$5])\n"
+        + "  LogicalJoin(condition=[=($0, $3)], joinType=[left])\n"
+        + "    LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "    LogicalProject(DEPTNO1=[$0], DEPTNO=[$1], $f2=[CASE(IS NOT NULL($3), $3, 0)])\n"
+        + "      LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $2)], joinType=[left])\n"
+        + "        LogicalProject(DEPTNO=[$0])\n"
+        + "          LogicalTableScan(table=[[scott, DEPT]])\n"
+        // The groups are (DEPTNO, DEPTNO1) and (DEPTNO1). The correlation
+        // value DEPTNO1 is a copy of the key DEPTNO, because the key is NULL
+        // in the () group
+        + "        LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {1}]], "
+        + "agg#0=[COUNT()])\n"
+        + "          LogicalProject(DEPTNO=[$7], DEPTNO1=[$7], EMPNO=[$0], ENAME=[$1], "
+        + "JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6])\n"
+        + "            LogicalFilter(condition=[IS NOT NULL($7)])\n"
+        + "              LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(after, hasTree(planAfter));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7931">[CALCITE-7931]
+   * RelDecorrelator gives wrong results for a correlated sub-query with
+   * GROUPING SETS that contain a constant key</a>.
+   * The group key EMPNO is the correlation column, and it is the first field
+   * of EMP. */
+  @Test void testGroupingSetsKeyIsCorrelationColumnInFront() {
+    final RelNode after =
+        decorrelateGroupingSets("EMP", "MGR", "EMPNO", "EMPNO");
+    final String planAfter = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], "
+        + "SAL=[$5], COMM=[$6], DEPTNO=[$7], EMPNO0=[$9], $f2=[$10])\n"
+        + "  LogicalJoin(condition=[IS NOT DISTINCT FROM($3, $8)], joinType=[left])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(EMPNO1=[$0], EMPNO=[$1], $f2=[CASE(IS NOT NULL($3), $3, 0)])\n"
+        + "      LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $2)], joinType=[left])\n"
+        + "        LogicalAggregate(group=[{0}])\n"
+        + "          LogicalProject(MGR=[$3])\n"
+        + "            LogicalTableScan(table=[[scott, EMP]])\n"
+        // The groups are (EMPNO, EMPNO1) and (EMPNO1). Before the fix the
+        // groups were (EMPNO) and (), so () counted all of EMP, not one
+        // manager
+        + "        LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {1}]], "
+        + "agg#0=[COUNT()])\n"
+        + "          LogicalProject(EMPNO=[$0], EMPNO1=[$0], ENAME=[$1], JOB=[$2], "
+        + "MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "            LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(after, hasTree(planAfter));
+  }
+
   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7057">[CALCITE-7057]
    * NPE when decorrelating query containing nested correlated subqueries</a>. */
   @Test void test7057() {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "select\n"
         + " (select ename || ' from dept '\n"
@@ -222,14 +369,7 @@ public class RelDecorrelatorTest {
         + "       from emp\n"
         + "    ) as ename_from_dept\n"
         + "from (values (7369), (7499)) as empnos(empno) order by 1";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -287,13 +427,15 @@ public class RelDecorrelatorTest {
     final String planAfter = ""
         + "LogicalSort(sort0=[$0], dir0=[ASC])\n"
         + "  LogicalProject(ENAME_FROM_DEPT=[$2])\n"
-        + "    LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[left])\n"
+        + "    LogicalJoin(condition=[=($0, $1)], joinType=[left])\n"
         + "      LogicalValues(tuples=[[{ 7369 }, { 7499 }]])\n"
         + "      LogicalAggregate(group=[{0}], agg#0=[SINGLE_VALUE($1)])\n"
-        + "        LogicalProject(EMPNO1=[$11], EXPR$0=[||(||($1, ' from dept '), $12)])\n"
-        + "          LogicalJoin(condition=[AND(=($7, $9), =($8, $10))], joinType=[left])\n"
-        + "            LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], EMPNO0=[CAST($0):INTEGER NOT NULL])\n"
-        + "              LogicalTableScan(table=[[scott, EMP]])\n"
+        + "        LogicalProject(EMPNO1=[$9], EXPR$0=[||(||($1, ' from dept '), $13)])\n"
+        + "          LogicalJoin(condition=[AND(=($7, $10), =($8, $11), IS NOT DISTINCT FROM($9, $12))], joinType=[left])\n"
+        + "            LogicalJoin(condition=[true], joinType=[inner])\n"
+        + "              LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], EMPNO0=[CAST($0):INTEGER NOT NULL])\n"
+        + "                LogicalTableScan(table=[[scott, EMP]])\n"
+        + "              LogicalValues(tuples=[[{ 7369 }, { 7499 }]])\n"
         + "            LogicalAggregate(group=[{0, 1, 2}], agg#0=[SINGLE_VALUE($3)])\n"
         + "              LogicalProject(DEPTNO0=[$3], EMPNO0=[$4], EMPNO=[$5], DNAME=[$1])\n"
         + "                LogicalJoin(condition=[=($0, $3)], joinType=[inner])\n"
@@ -310,19 +452,11 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "SELECT deptno, "
         + "(SELECT CASE WHEN SUM(sal) > 10 then 'VIP' else 'Regular' END expr "
         + " FROM emp e WHERE d.deptno = e.deptno) a "
         + "FROM dept d";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -376,7 +510,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "SELECT deptno\n"
         + "FROM emp e\n"
         + "WHERE EXISTS (\n"
@@ -388,14 +521,7 @@ public class RelDecorrelatorTest {
         + "    WHERE b.ename = e.ename\n"
         + "    AND b.job = d.dname\n"
         + "    AND d.deptno = e.deptno))";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -460,7 +586,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "select d.dname,\n"
         + "  (select count(*)\n"
@@ -475,14 +600,7 @@ public class RelDecorrelatorTest {
         + "  ) as c\n"
         + "from dept d\n"
         + "order by d.dname";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -592,7 +710,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT *,\n"
         + "    (SELECT COUNT(*)\n"
@@ -603,14 +720,7 @@ public class RelDecorrelatorTest {
         + "        WHERE emp.deptno = dept.deptno) AS sub\n"
         + "    GROUP BY deptno) AS num_dept_groups\n"
         + "FROM dept";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -655,11 +765,47 @@ public class RelDecorrelatorTest {
     assertThat(after, hasTree(planAfter));
   }
 
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7915">[CALCITE-7915]
+   * RelDecorrelator does not recognize IS NOT DISTINCT FROM as correlation equivalent</a>. */
+  @Test void testCorrelationEquivalentIsNotDistinctFrom() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    // Simplification is disabled to keep the IS NOT DISTINCT FROM condition
+    // intact (otherwise it would be rewritten in terms of = and IS NULL).
+    final RelBuilder noSimplify = builder.transform(c -> c.withSimplify(false));
+    final Holder<RexCorrelVariable> v = Holder.empty();
+    RelNode before = noSimplify.scan("EMP")
+        .variable(v::set)
+        .scan("DEPT")
+        .filter(
+            noSimplify.call(SqlStdOperatorTable.IS_NOT_DISTINCT_FROM,
+                noSimplify.field(0),
+                noSimplify.field(v.get(), "DEPTNO")))
+        .correlate(JoinRelType.LEFT, v.get().id, noSimplify.field(2, 0, "DEPTNO"))
+        .build();
+
+    final String planBefore = ""
+        + "LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{7}])\n"
+        + "  LogicalTableScan(table=[[scott, EMP]])\n"
+        + "  LogicalFilter(condition=[IS NOT DISTINCT FROM($0, $cor0.DEPTNO)])\n"
+        + "    LogicalTableScan(table=[[scott, DEPT]])\n";
+    assertThat(before, hasTree(planBefore));
+
+    RelNode after = RelDecorrelator.decorrelateQuery(before, builder);
+    // The correlation variable is bound to the local DEPTNO column (found
+    // through the IS NOT DISTINCT FROM condition), so no value generator is
+    // needed; the null-safe comparison is enforced by the join condition.
+    final String planAfter = ""
+        + "LogicalJoin(condition=[=($7, $8)], joinType=[left])\n"
+        + "  LogicalTableScan(table=[[scott, EMP]])\n"
+        + "  LogicalFilter(condition=[IS NOT DISTINCT FROM($0, $0)])\n"
+        + "    LogicalTableScan(table=[[scott, DEPT]])\n";
+    assertThat(after, hasTree(planAfter));
+  }
+
   @Test void testCorrelationInSetOp0() {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "SELECT ename,\n"
         + "    (SELECT sum(c)\n"
         + "    FROM\n"
@@ -672,14 +818,7 @@ public class RelDecorrelatorTest {
         + "    ) AS correlated_sum\n"
         + "FROM emp\n"
         + "ORDER BY ename";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -745,7 +884,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "SELECT ename,\n"
         + "    (SELECT sum(c)\n"
         + "    FROM\n"
@@ -760,14 +898,7 @@ public class RelDecorrelatorTest {
         + "FROM emp\n"
         + "ORDER BY ename";
 
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -835,7 +966,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "SELECT d.dname\n"
         + "FROM dept d\n"
         + "WHERE EXISTS (\n"
@@ -854,14 +984,7 @@ public class RelDecorrelatorTest {
         + "        WHERE e2.deptno = d.deptno\n"
         + "    ) t\n"
         + "  ) > 5)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -910,9 +1033,12 @@ public class RelDecorrelatorTest {
         + "    LogicalProject(DEPTNO0=[$0], $f1=[true])\n"
         + "      LogicalAggregate(group=[{0}])\n"
         + "        LogicalProject(DEPTNO0=[$8])\n"
-        + "          LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], DEPTNO0=[CAST($8):TINYINT], ENAME0=[$9], EXPR$0=[CAST($10):BIGINT])\n"
-        + "            LogicalJoin(condition=[AND(IS NOT DISTINCT FROM($1, $9), =($7, $8))], joinType=[inner])\n"
-        + "              LogicalTableScan(table=[[scott, EMP]])\n"
+        + "          LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], DEPTNO0=[$8], DEPTNO1=[CAST($9):TINYINT], ENAME0=[$10], EXPR$0=[CAST($11):BIGINT])\n"
+        + "            LogicalJoin(condition=[AND(IS NOT DISTINCT FROM($1, $10), IS NOT DISTINCT FROM($8, $9))], joinType=[inner])\n"
+        + "              LogicalJoin(condition=[=($7, $8)], joinType=[inner])\n"
+        + "                LogicalTableScan(table=[[scott, EMP]])\n"
+        + "                LogicalProject(DEPTNO=[$0])\n"
+        + "                  LogicalTableScan(table=[[scott, DEPT]])\n"
         + "              LogicalFilter(condition=[>($2, 5)])\n"
         + "                LogicalAggregate(group=[{0, 1}], EXPR$0=[SUM($2)])\n"
         + "                  LogicalProject(DEPTNO=[$0], ENAME=[$1], X=[$2])\n"
@@ -956,7 +1082,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "SELECT d.dname\n"
         + "FROM dept d\n"
         + "WHERE EXISTS (\n"
@@ -974,14 +1099,7 @@ public class RelDecorrelatorTest {
         + "        WHERE e2.deptno = d.deptno\n"
         + "    ) t\n"
         + "  ) > 5)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1025,14 +1143,17 @@ public class RelDecorrelatorTest {
     // Verify plan
     final String planAfter = ""
         + "LogicalProject(DNAME=[$1])\n"
-        + "  LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $3)], joinType=[inner])\n"
+        + "  LogicalJoin(condition=[=($0, $3)], joinType=[inner])\n"
         + "    LogicalTableScan(table=[[scott, DEPT]])\n"
         + "    LogicalProject(DEPTNO0=[$0], $f1=[true])\n"
         + "      LogicalAggregate(group=[{0}])\n"
-        + "        LogicalProject(DEPTNO0=[$9])\n"
-        + "          LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], ENAME0=[$8], DEPTNO0=[CAST($9):TINYINT], EXPR$0=[CAST($10):BIGINT])\n"
-        + "            LogicalJoin(condition=[IS NOT DISTINCT FROM($1, $8)], joinType=[inner])\n"
-        + "              LogicalTableScan(table=[[scott, EMP]])\n"
+        + "        LogicalProject(DEPTNO0=[$8])\n"
+        + "          LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], DEPTNO0=[$8], ENAME0=[$9], DEPTNO1=[CAST($10):TINYINT], EXPR$0=[CAST($11):BIGINT])\n"
+        + "            LogicalJoin(condition=[AND(IS NOT DISTINCT FROM($1, $9), IS NOT DISTINCT FROM($8, $10))], joinType=[inner])\n"
+        + "              LogicalJoin(condition=[true], joinType=[inner])\n"
+        + "                LogicalTableScan(table=[[scott, EMP]])\n"
+        + "                LogicalProject(DEPTNO=[$0])\n"
+        + "                  LogicalTableScan(table=[[scott, DEPT]])\n"
         + "              LogicalFilter(condition=[>($2, 5)])\n"
         + "                LogicalAggregate(group=[{0, 1}], EXPR$0=[SUM($2)])\n"
         + "                  LogicalProject(ENAME=[$0], DEPTNO=[$1], X=[$2])\n"
@@ -1079,19 +1200,11 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "WITH agg_sal AS"
         + " (SELECT deptno, sum(sal) AS total FROM emp GROUP BY deptno)\n"
         + " SELECT 1 FROM agg_sal s1"
         + " WHERE s1.total > (SELECT avg(total) FROM agg_sal s2 WHERE s1.deptno = s2.deptno)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1154,20 +1267,12 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "select ROW("
         + "(select deptno\n"
         + "from dept\n"
         + "where dept.deptno = emp.deptno), emp.ename)\n"
         + "from emp";
-    final RelNode parsedRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      parsedRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode parsedRel = convertSql(sql);
 
     // Convert SubQuery into Correlate
     final HepProgram hepProgram = HepProgram.builder()
@@ -1234,19 +1339,11 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT dname FROM  dept WHERE 2000 > (\n"
         + "SELECT emp.sal FROM  emp where dept.deptno = emp.deptno\n"
         + "ORDER BY year(hiredate), emp.sal limit 1)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1297,7 +1394,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT *\n"
         + "FROM dept d\n"
@@ -1310,14 +1406,7 @@ public class RelDecorrelatorTest {
         + ")\n"
         + "LIMIT 2\n"
         + "OFFSET 1";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1371,19 +1460,11 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT deptno FROM dept WHERE 1000.00 >\n"
         + "(SELECT sal FROM emp WHERE dept.deptno = emp.deptno\n"
         + "order by emp.sal limit 1 offset 10)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1429,6 +1510,167 @@ public class RelDecorrelatorTest {
     assertThat(after, hasTree(planAfter));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8028">[CALCITE-8028]
+   * RelDecorrelator rewrites an uncorrelated Sort with OFFSET or FETCH to
+   * ROW_NUMBER</a>.
+   *
+   * <p>The limit is below the correlation predicate, so it selects the same
+   * rows for every outer value and remains a Sort. */
+  @Test void testDecorrelateUncorrelatedSortLimit() {
+    final String sql = "SELECT * FROM emp e WHERE EXISTS (\n"
+        + "  SELECT 1 FROM (SELECT empno FROM emp ORDER BY sal LIMIT 3) s\n"
+        + "  WHERE s.empno = e.empno)";
+    final String plan = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "  LogicalJoin(condition=[=($0, $8)], joinType=[inner])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(EMPNO=[$0], $f1=[true])\n"
+        + "      LogicalSort(sort0=[$1], dir0=[ASC], fetch=[3])\n"
+        + "        LogicalProject(EMPNO=[$0], SAL=[$5])\n"
+        + "          LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(plan));
+  }
+
+  /** A non-literal fetch on an uncorrelated Sort must not make decorrelation
+   * fail. The Sort cannot be rewritten to ROW_NUMBER. */
+  @Test void testDecorrelateUncorrelatedSortDynamicFetch() {
+    final String sql = "SELECT * FROM emp e WHERE EXISTS (\n"
+        + "  SELECT 1 FROM (SELECT empno FROM emp ORDER BY sal LIMIT ?) s\n"
+        + "  WHERE s.empno = e.empno)";
+    final String plan = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "  LogicalJoin(condition=[=($0, $8)], joinType=[inner])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(EMPNO=[$0], $f1=[true])\n"
+        + "      LogicalSort(sort0=[$1], dir0=[ASC], fetch=[?0])\n"
+        + "        LogicalProject(EMPNO=[$0], SAL=[$5])\n"
+        + "          LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(plan));
+  }
+
+  /** An uncorrelated offset is kept on the Sort as well. */
+  @Test void testDecorrelateUncorrelatedSortOffset() {
+    final String sql = "SELECT * FROM emp e WHERE EXISTS (\n"
+        + "  SELECT 1 FROM (SELECT empno FROM emp ORDER BY sal LIMIT 2 OFFSET 1) s\n"
+        + "  WHERE s.empno = e.empno)";
+    final String plan = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "  LogicalJoin(condition=[=($0, $8)], joinType=[inner])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(EMPNO=[$0], $f1=[true])\n"
+        + "      LogicalSort(sort0=[$1], dir0=[ASC], offset=[1], fetch=[2])\n"
+        + "        LogicalProject(EMPNO=[$0], SAL=[$5])\n"
+        + "          LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(plan));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8028">[CALCITE-8028]</a>.
+   * Same as {@link #testDecorrelateUncorrelatedSortOffset()}, but with OFFSET
+   * only, and on DEPTNO, which is not unique, so the plan keeps the Aggregate
+   * that removes duplicates for EXISTS. */
+  @Test void testDecorrelateUncorrelatedSortOffsetOnly() {
+    final String sql = "SELECT * FROM emp e WHERE EXISTS (\n"
+        + "  SELECT 1 FROM (SELECT deptno FROM emp ORDER BY sal OFFSET 3) s\n"
+        + "  WHERE s.deptno = e.deptno)";
+    final String planAfter = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "  LogicalJoin(condition=[=($7, $8)], joinType=[inner])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(DEPTNO=[$0], $f1=[true])\n"
+        + "      LogicalAggregate(group=[{0}])\n"
+        + "        LogicalProject(DEPTNO=[$0])\n"
+        + "          LogicalFilter(condition=[IS NOT NULL($0)])\n"
+        + "            LogicalProject(DEPTNO=[$0])\n"
+        + "              LogicalSort(sort0=[$1], dir0=[ASC], offset=[3])\n"
+        + "                LogicalProject(DEPTNO=[$7], SAL=[$5])\n"
+        + "                  LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(planAfter));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8028">[CALCITE-8028]</a>.
+   * A scalar sub-query (a LEFT Correlate) over an uncorrelated Sort with
+   * FETCH as a dynamic parameter. */
+  @Test void testDecorrelateUncorrelatedSortWithDynamicFetchInScalarSubQuery() {
+    final String sql = "SELECT e.empno, (\n"
+        + "  SELECT MAX(s.sal)\n"
+        + "  FROM (SELECT empno, sal FROM emp ORDER BY sal LIMIT ?) s\n"
+        + "  WHERE s.empno = e.empno)\n"
+        + "FROM emp e";
+    final String planAfter = ""
+        + "LogicalProject(EMPNO=[$0], EXPR$1=[$9])\n"
+        + "  LogicalJoin(condition=[=($0, $8)], joinType=[left])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalAggregate(group=[{0}], EXPR$0=[MAX($1)])\n"
+        + "      LogicalProject(EMPNO=[$0], SAL=[$1])\n"
+        + "        LogicalSort(sort0=[$1], dir0=[ASC], fetch=[?0])\n"
+        + "          LogicalProject(EMPNO=[$0], SAL=[$5])\n"
+        + "            LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(planAfter));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8028">[CALCITE-8028]</a>.
+   * Under the Sort there is a Correlate that uses only its own variable, so
+   * the Sort uses no variable from outside it. */
+  @Test void testDecorrelateUncorrelatedSortWithDynamicFetchOverCorrelate() {
+    final String sql = "SELECT * FROM emp e WHERE EXISTS (\n"
+        + "  SELECT 1\n"
+        + "  FROM (SELECT d.deptno FROM dept d\n"
+        + "    WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.deptno = d.deptno)\n"
+        + "    ORDER BY d.deptno LIMIT ?) s\n"
+        + "  WHERE s.deptno = e.deptno)";
+    final String planAfter = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "  LogicalJoin(condition=[=($7, $8)], joinType=[inner])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(DEPTNO=[$0], $f1=[true])\n"
+        + "      LogicalSort(sort0=[$0], dir0=[ASC], fetch=[?0])\n"
+        + "        LogicalProject(DEPTNO=[$0])\n"
+        + "          LogicalJoin(condition=[=($0, $3)], joinType=[inner])\n"
+        + "            LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "            LogicalProject(DEPTNO=[$0], $f1=[true])\n"
+        + "              LogicalAggregate(group=[{0}])\n"
+        + "                LogicalProject(DEPTNO=[$7])\n"
+        + "                  LogicalFilter(condition=[IS NOT NULL($7)])\n"
+        + "                    LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(planAfter));
+  }
+
+  /** Negative case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8028">[CALCITE-8028]</a>.
+   * Same as {@link #testDecorrelateUncorrelatedSortWithDynamicFetchOverCorrelate()},
+   * but the Correlate under the Sort also uses the variable of the outer
+   * query. So the Sort is correlated, and with a non-literal FETCH the plan
+   * keeps the Correlate. */
+  @Test void testDecorrelateCorrelatedSortWithDynamicFetchOverCorrelate() {
+    final String sql = "SELECT * FROM emp e WHERE EXISTS (\n"
+        + "  SELECT 1\n"
+        + "  FROM (SELECT d.deptno FROM dept d\n"
+        + "    WHERE EXISTS (SELECT 1 FROM emp e2\n"
+        + "      WHERE e2.deptno = d.deptno AND e2.empno = e.empno)\n"
+        + "    ORDER BY d.deptno LIMIT ?) s)";
+    final String planAfter = ""
+        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "  LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7])\n"
+        + "    LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{0}])\n"
+        + "      LogicalTableScan(table=[[scott, EMP]])\n"
+        + "      LogicalAggregate(group=[{0}])\n"
+        + "        LogicalProject(i=[true])\n"
+        + "          LogicalSort(sort0=[$0], dir0=[ASC], fetch=[?0])\n"
+        + "            LogicalProject(DEPTNO=[$0])\n"
+        + "              LogicalProject(DEPTNO=[$0], DNAME=[$1], LOC=[$2])\n"
+        + "                LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])\n"
+        + "                  LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "                  LogicalAggregate(group=[{0}])\n"
+        + "                    LogicalProject(i=[true])\n"
+        + "                      LogicalFilter(condition=[AND(=($7, $cor0.DEPTNO), =($0, $cor1.EMPNO))])\n"
+        + "                        LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(decorrelateSql(sql), hasTree(planAfter));
+  }
+
   /**
    * Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-709">[CALCITE-709]
@@ -1438,19 +1680,11 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT E1.DEPTNO\n"
         + "FROM EMP E1\n"
         + "WHERE E1.SAL > (SELECT B1.COMM FROM BONUS B1 WHERE E1.ENAME = B1.ENAME LIMIT 2)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1503,7 +1737,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT E1.* \n"
         + "FROM\n"
@@ -1512,14 +1745,7 @@ public class RelDecorrelatorTest {
         + "  E1.EMPNO = (\n"
         + "    SELECT D1.DEPTNO FROM DEPT D1\n"
         + "    WHERE E1.ENAME IN (SELECT B1.ENAME FROM BONUS B1))";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1577,7 +1803,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "WITH\n"
         + "  t1(a, b, c) AS (VALUES (2, 2, 2), (3, 3, 3), (4, 4, 4)),\n"
@@ -1588,14 +1813,7 @@ public class RelDecorrelatorTest {
         + "LEFT JOIN\n"
         + "(SELECT * FROM t3 WHERE t3.a = t1.a) foo\n"
         + "ON t2.a = foo.a)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1664,7 +1882,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT\n"
         + "    d.dname,\n"
@@ -1676,14 +1893,7 @@ public class RelDecorrelatorTest {
         + "        ON sub.mgr = e.mgr\n"
         + "    ) as matched_subordinate_count\n"
         + "FROM dept d";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1769,15 +1979,7 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
             ImmutableList.of(
@@ -1802,21 +2004,13 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT d.deptno FROM dept d WHERE EXISTS (\n"
         + "  SELECT *\n"
         + "  FROM (SELECT * FROM emp e WHERE e.deptno = d.deptno) l\n"
         + "  JOIN (SELECT * FROM dept d2 WHERE d2.deptno = d.deptno) r\n"
         + "  ON TRUE)";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1877,21 +2071,13 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "select deptno,\n"
         + "  (select min(1) from emp where empno > d.deptno) as i0,\n"
         + "  (select min(0) from emp where deptno = d.deptno and "
         + "ename = 'SMITH' and d.deptno > 0) as i1\n"
         + "from dept as d";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -1909,7 +2095,7 @@ public class RelDecorrelatorTest {
             Collections.emptyList(), Collections.emptyList());
     final String planBefore = ""
         + "LogicalProject(DEPTNO=[$0], I0=[$3], I1=[$4])\n"
-        + "  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])\n"
+        + "  LogicalCorrelate(correlation=[$cor3], joinType=[left], requiredColumns=[{0}])\n"
         + "    LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])\n"
         + "      LogicalTableScan(table=[[scott, DEPT]])\n"
         + "      LogicalAggregate(group=[{}], EXPR$0=[MIN($0)])\n"
@@ -1918,7 +2104,7 @@ public class RelDecorrelatorTest {
         + "            LogicalTableScan(table=[[scott, EMP]])\n"
         + "    LogicalAggregate(group=[{}], EXPR$0=[MIN($0)])\n"
         + "      LogicalProject($f0=[0])\n"
-        + "        LogicalFilter(condition=[AND(=($7, $cor0.DEPTNO), =($1, 'SMITH'), >(CAST($cor0.DEPTNO):INTEGER NOT NULL, 0))])\n"
+        + "        LogicalFilter(condition=[AND(=($7, $cor3.DEPTNO), =($1, 'SMITH'), >(CAST($cor3.DEPTNO):INTEGER NOT NULL, 0))])\n"
         + "          LogicalTableScan(table=[[scott, EMP]])\n";
     assertThat(before, hasTree(planBefore));
 
@@ -1967,7 +2153,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT deptno,\n"
         + "       (SELECT SUM(cnt)\n"
@@ -1978,14 +2163,7 @@ public class RelDecorrelatorTest {
         + "          GROUP BY GROUPING SETS ((deptno), ())\n"
         + "))\n"
         + "FROM dept";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -2033,6 +2211,80 @@ public class RelDecorrelatorTest {
     assertThat(after, hasTree(planAfter));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7962">[CALCITE-7962]
+   * RelDecorrelator removes the variablesSet of a Filter whose input it
+   * decorrelates</a>.
+   *
+   * <p>The WHERE clause declares a variable for its EXISTS sub-query, and its
+   * input is a Correlate (the LATERAL). The decorrelator replaces the
+   * Correlate with a Join. The Filter must still declare its variable. */
+  @Test void testFilterKeepsVariableAfterInputIsDecorrelated() {
+    final FrameworkConfig frameworkConfig = config().build();
+    final RelBuilder builder = RelBuilder.create(frameworkConfig);
+    final RelOptCluster cluster = builder.getCluster();
+    final String sql = "select d.deptno, x.m\n"
+        + "from dept d,\n"
+        + "  lateral (select max(sal) as m from emp e where e.deptno = d.deptno) x\n"
+        + "where exists (select 1 from emp e2\n"
+        + "  where e2.deptno = d.deptno and e2.sal > 2900)";
+    final RelNode originalRel = convertSql(sql);
+
+    final HepProgram hepProgram = HepProgram.builder()
+        .addRuleCollection(
+            ImmutableList.of(
+                // SubQuery program rules
+                CoreRules.FILTER_SUB_QUERY_TO_CORRELATE,
+                CoreRules.PROJECT_SUB_QUERY_TO_CORRELATE,
+                CoreRules.JOIN_SUB_QUERY_TO_CORRELATE))
+        .build();
+    final Program program =
+        Programs.of(hepProgram, true,
+            requireNonNull(cluster.getMetadataProvider()));
+    final RelNode before =
+        program.run(cluster.getPlanner(), originalRel, cluster.traitSet(),
+            Collections.emptyList(), Collections.emptyList());
+    final String planBefore = ""
+        + "LogicalProject(DEPTNO=[$0], M=[$3])\n"
+        + "  LogicalProject(DEPTNO=[$0], DNAME=[$1], LOC=[$2], M=[$3])\n"
+        + "    LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{0}])\n"
+        + "      LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])\n"
+        + "        LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "        LogicalAggregate(group=[{}], M=[MAX($0)])\n"
+        + "          LogicalProject(SAL=[$5])\n"
+        + "            LogicalFilter(condition=[=($7, $cor0.DEPTNO)])\n"
+        + "              LogicalTableScan(table=[[scott, EMP]])\n"
+        + "      LogicalAggregate(group=[{0}])\n"
+        + "        LogicalProject(i=[true])\n"
+        + "          LogicalFilter(condition=[AND(=($7, $cor1.DEPTNO), >(CAST($5):DECIMAL(12, 2), 2900.00))])\n"
+        + "            LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(before, hasTree(planBefore));
+
+    // Decorrelate without any rules, just "purely" decorrelation algorithm on RelDecorrelator
+    final RelNode after =
+        RelDecorrelator.decorrelateQuery(before, builder, RuleSets.ofList(Collections.emptyList()),
+            RuleSets.ofList(Collections.emptyList()));
+    final String planAfter = ""
+        + "LogicalProject(DEPTNO=[$0], M=[$4])\n"
+        + "  LogicalJoin(condition=[=($0, $5)], joinType=[inner])\n"
+        + "    LogicalJoin(condition=[=($0, $3)], joinType=[inner])\n"
+        + "      LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "      LogicalProject(DEPTNO=[$0], M=[$2])\n"
+        + "        LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[left])\n"
+        + "          LogicalProject(DEPTNO=[$0])\n"
+        + "            LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "          LogicalAggregate(group=[{0}], M=[MAX($1)])\n"
+        + "            LogicalProject(DEPTNO=[$7], SAL=[$5])\n"
+        + "              LogicalFilter(condition=[IS NOT NULL($7)])\n"
+        + "                LogicalTableScan(table=[[scott, EMP]])\n"
+        + "    LogicalProject(DEPTNO=[$0], $f1=[true])\n"
+        + "      LogicalAggregate(group=[{0}])\n"
+        + "        LogicalProject(DEPTNO=[$7])\n"
+        + "          LogicalFilter(condition=[AND(>(CAST($5):DECIMAL(12, 2), 2900.00), IS NOT NULL($7))])\n"
+        + "            LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(after, hasTree(planAfter));
+  }
+
   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7540">[CALCITE-7540]
    * Correlated outer reference in HAVING of grouped subquery is incorrectly reported as not
    * grouped</a>. */
@@ -2040,7 +2292,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = ""
         + "SELECT *\n"
         + "FROM dept d\n"
@@ -2052,14 +2303,7 @@ public class RelDecorrelatorTest {
         + "    GROUP BY e2.job\n"
         + "    HAVING MIN(e2.deptno) = d.deptno\n"
         + "  )";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -2118,7 +2362,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "select e.empno, d.dname, b.ename\n"
         + "from emp e\n"
         + "inner join dept d\n"
@@ -2131,14 +2374,7 @@ public class RelDecorrelatorTest {
         + "    where b2.ename = b.ename)\n"
         + "where e.sal > 1000 and d.dname = 'SALES'";
 
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(ImmutableList.of(CoreRules.FILTER_INTO_JOIN))
@@ -2220,7 +2456,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "select e.empno, d.dname, b.ename\n"
         + "from emp e\n"
         + "inner join dept d\n"
@@ -2234,14 +2469,7 @@ public class RelDecorrelatorTest {
         + "    and b2.job = b.job)\n"
         + "where e.sal > 1000 and d.dname = 'SALES'";
 
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(ImmutableList.of(CoreRules.FILTER_INTO_JOIN))
@@ -2321,7 +2549,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     final String sql = "select e1.empno \n"
         + "from emp e1, \n"
         + "lateral(\n"
@@ -2332,14 +2559,7 @@ public class RelDecorrelatorTest {
         + "  )\n"
         + ")";
 
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(ImmutableList.of(CoreRules.JOIN_CONDITION_PUSH))
@@ -2422,7 +2642,6 @@ public class RelDecorrelatorTest {
     final FrameworkConfig frameworkConfig = config().build();
     final RelBuilder builder = RelBuilder.create(frameworkConfig);
     final RelOptCluster cluster = builder.getCluster();
-    final Planner planner = Frameworks.getPlanner(frameworkConfig);
     // Minimal case: outer FROM is an Aggregate, correlated subquery
     // references the aggregate result field (s) in the correlation
     // condition, triggering isFieldNotNullRecursive on an Aggregate with
@@ -2433,14 +2652,7 @@ public class RelDecorrelatorTest {
         + "     and e.sal > t.s)\n"
         + "from (select deptno, sum(sal) as s\n"
         + "      from emp group by deptno) t";
-    final RelNode originalRel;
-    try {
-      final SqlNode parse = planner.parse(sql);
-      final SqlNode validate = planner.validate(parse);
-      originalRel = planner.rel(validate).rel;
-    } catch (Exception e) {
-      throw TestUtil.rethrow(e);
-    }
+    final RelNode originalRel = convertSql(sql);
 
     final HepProgram hepProgram = HepProgram.builder()
         .addRuleCollection(
@@ -2556,7 +2768,7 @@ public class RelDecorrelatorTest {
   @Test void testNestedCorrelatesSharingCorrelationId() {
     final RelBuilder builder = RelBuilder.create(config().build())
         .transform(c -> c.withSimplify(false));
-    final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+    final Holder<RexCorrelVariable> v = Holder.empty();
     builder.scan("EMP").variable(v::set);
     final RelNode emp = builder.build();
 
@@ -2586,5 +2798,58 @@ public class RelDecorrelatorTest {
     RelDecorrelator.decorrelateQuery(before, builder,
         RuleSets.ofList(Collections.emptyList()),
         RuleSets.ofList(Collections.emptyList()));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5847">[CALCITE-5847]
+   * RelDecorrelator does not decorrelate a CROSS JOIN UNNEST</a>. */
+  @Test void testDecorrelateCrossJoinUnnest() {
+    final String sql = "SELECT val\n"
+        + "FROM (SELECT DISTINCT vals FROM (VALUES (ARRAY[2])) t(vals)\n"
+        + "      WHERE false) tmp\n"
+        + "CROSS JOIN UNNEST(tmp.vals) tt(val)";
+    // The Uncollect reads the left input, and passes its field VALS through
+    final String planAfter = ""
+        + "LogicalProject(VAL=[$1])\n"
+        + "  Uncollect(passthrough=[{0}], collectionFields=[{0}])\n"
+        + "    LogicalProject(VALS=[$0])\n"
+        + "      LogicalValues(tuples=[[]])\n";
+    assertThat(decorrelateSql(sql), hasTree(planAfter));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7340">[CALCITE-7340]
+   * The rules governing the use of CorrelationId values in plans are not fully
+   * specified</a>. Each decorrelator rejects a plan that uses a variable that
+   * no node declares. */
+  @Test void testDecorrelatorsRejectUseWithNoDeclaration() {
+    final RelBuilder builder = RelBuilder.create(config().build());
+    final Holder<RexCorrelVariable> notDeclared = Holder.empty();
+    builder.scan("DEPT").variable(notDeclared::set);
+    builder.build();
+    final Holder<RexCorrelVariable> v = Holder.empty();
+    builder.scan("DEPT").variable(v::set);
+    final RelNode dept = builder.build();
+    final RelNode plan = builder.push(dept)
+        .scan("EMP")
+        .filter(builder.equals(builder.field("DEPTNO"), builder.field(v.get(), "DEPTNO")),
+            builder.equals(builder.field("ENAME"), builder.field(notDeclared.get(), "DNAME")))
+        .correlate(JoinRelType.INNER, v.get().id, builder.field(2, 0, "DEPTNO"))
+        .build();
+    final String planBefore = ""
+        + "LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{0}])\n"
+        + "  LogicalTableScan(table=[[scott, DEPT]])\n"
+        + "  LogicalFilter(condition=[AND(=($7, $cor1.DEPTNO), =($1, $cor0.DNAME))])\n"
+        + "    LogicalTableScan(table=[[scott, EMP]])\n";
+    assertThat(plan, hasTree(planBefore));
+
+    final AssertionError e1 =
+        assertThrows(AssertionError.class,
+            () -> RelDecorrelator.decorrelateQuery(plan, builder));
+    assertThat(e1.getMessage(), containsString("$cor0 is used in LogicalFilter"));
+    final AssertionError e2 =
+        assertThrows(AssertionError.class,
+            () -> TopDownGeneralDecorrelator.decorrelateQuery(plan, builder));
+    assertThat(e2.getMessage(), containsString("$cor0 is used in LogicalFilter"));
   }
 }

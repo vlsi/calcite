@@ -16,6 +16,10 @@
  */
 package org.apache.calcite.plan.volcano;
 
+import org.apache.calcite.annotations.Contract;
+import org.apache.calcite.annotations.EnsuresNonNull;
+import org.apache.calcite.annotations.MonotonicNonNull;
+import org.apache.calcite.annotations.RequiresNonNull;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.config.CalciteSystemProperty;
 import org.apache.calcite.plan.AbstractRelOptPlanner;
@@ -62,12 +66,7 @@ import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.Multimap;
 
 import org.apiguardian.api.API;
-import org.checkerframework.checker.nullness.qual.EnsuresNonNull;
-import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
-import org.checkerframework.checker.nullness.qual.RequiresNonNull;
-import org.checkerframework.dataflow.qual.Pure;
+import org.jspecify.annotations.Nullable;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -229,7 +228,6 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
   /**
    * Creates a {@code VolcanoPlanner} with a given cost factory.
    */
-  @SuppressWarnings("method.invocation.invalid")
   public VolcanoPlanner(@Nullable RelOptCostFactory costFactory,
       @Nullable Context externalContext) {
     super(costFactory == null ? VolcanoCost.FACTORY : costFactory,
@@ -283,7 +281,6 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
     ensureRootConverters();
   }
 
-  @Pure
   @Override public @Nullable RelNode getRoot() {
     return root;
   }
@@ -737,8 +734,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
       // cost must be positive, so nudge it
       cost = costFactory.makeTinyCost();
     }
-    for (RelNode input : rel.getInputs()) {
-      RelOptCost inputCost = getCost(input, mq);
+    for (int i = 0, n = rel.getInputCount(); i < n; i++) {
+      RelOptCost inputCost = getCost(rel.getInput(i), mq);
       if (inputCost == null) {
         return null;
       }
@@ -916,8 +913,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
         RelSubset equivRelSubset = getSubsetNonNull(equivRel);
 
         // Remove back-links from children.
-        for (RelNode input : rel.getInputs()) {
-          ((RelSubset) input).set.parents.remove(rel);
+        for (int i = 0, n = rel.getInputCount(); i < n; i++) {
+          ((RelSubset) rel.getInput(i)).set.parents.remove(rel);
         }
 
         // Remove rel from its subset. (This may leave the subset
@@ -1112,10 +1109,11 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
   }
 
   private boolean fixUpInputs(RelNode rel) {
-    List<RelNode> inputs = rel.getInputs();
-    List<RelNode> newInputs = new ArrayList<>(inputs.size());
+    final int inputCount = rel.getInputCount();
+    List<RelNode> newInputs = new ArrayList<>(inputCount);
     int changeCount = 0;
-    for (RelNode input : inputs) {
+    for (int i = 0; i < inputCount; i++) {
+      RelNode input = rel.getInput(i);
       assert input instanceof RelSubset;
       final RelSubset subset = (RelSubset) input;
       RelSubset newSubset = canonize(subset);
@@ -1133,7 +1131,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
       RelMdUtil.clearCache(rel);
       RelNode removed = mapDigestToRel.remove(rel.getRelDigest());
       assert removed == rel;
-      for (int i = 0; i < inputs.size(); i++) {
+      for (int i = 0; i < inputCount; i++) {
         rel.replaceInput(i, newInputs.get(i));
       }
       rel.recomputeDigest();
@@ -1397,8 +1395,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
       return subset;
     }
 
-    for (RelNode input : rel.getInputs()) {
-      RelSubset childSubset = (RelSubset) input;
+    for (int i = 0, n = rel.getInputCount(); i < n; i++) {
+      RelSubset childSubset = (RelSubset) rel.getInput(i);
       childSubset.set.parents.add(rel);
     }
 
@@ -1523,7 +1521,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
    * @param plan Plan
    * @return Normalized plan
    */
-  public static @PolyNull String normalizePlan(@PolyNull String plan) {
+  @Contract("!null -> !null")
+  public static @Nullable String normalizePlan(@Nullable String plan) {
     if (plan == null) {
       return null;
     }
@@ -1534,7 +1533,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
       if (!matcher.find()) {
         return plan;
       }
-      final String token = matcher.group(); // e.g. "Subset#23."
+      // e.g. "Subset#23."; find() above has succeeded
+      final String token = requireNonNull(matcher.group(), "matcher.group()");
       plan = plan.replace(token, "Subset#{" + i++ + "}.");
     }
   }

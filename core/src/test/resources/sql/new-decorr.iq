@@ -522,4 +522,269 @@ ORDER BY e.empno;
 (14 rows)
 
 !ok
+
+# [CALCITE-8010] TopDownGeneralDecorrelator does not decorrelate a nested sub-query that uses only the variables of its direct parent
+!use scott
+SELECT d.deptno FROM dept d
+WHERE EXISTS (SELECT 1 FROM emp e
+              WHERE e.deptno = d.deptno
+              AND EXISTS (SELECT 1 FROM emp e2 WHERE e2.mgr = e.empno AND e2.sal > 2900))
+ORDER BY 1;
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
++--------+
+(2 rows)
+
+!ok
+
+SELECT d.deptno FROM dept d
+WHERE d.deptno IN (SELECT e.deptno FROM emp e
+                   WHERE e.deptno = d.deptno
+                   AND e.empno IN (SELECT e2.mgr FROM emp e2
+                                   WHERE e2.deptno = e.deptno AND e2.job = 'ANALYST'))
+ORDER BY 1;
++--------+
+| DEPTNO |
++--------+
+|     20 |
++--------+
+(1 row)
+
+!ok
+
+# Three levels, each sub-query uses only the variables of its direct parent
+SELECT d.deptno FROM dept d
+WHERE EXISTS (SELECT 1 FROM emp e
+              WHERE e.deptno = d.deptno
+              AND EXISTS (SELECT 1 FROM emp e2
+                          WHERE e2.mgr = e.empno
+                          AND EXISTS (SELECT 1 FROM emp e3
+                                      WHERE e3.mgr = e2.empno AND e3.job = 'CLERK')))
+ORDER BY 1;
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
++--------+
+(2 rows)
+
+!ok
+
+# The nested sub-query is in the SELECT list
+SELECT d.deptno,
+  EXISTS (SELECT 1 FROM emp e
+          WHERE e.deptno = d.deptno
+          AND EXISTS (SELECT 1 FROM emp e2 WHERE e2.mgr = e.empno AND e2.sal > 2900)) AS x
+FROM dept d
+ORDER BY 1;
++--------+-------+
+| DEPTNO | X     |
++--------+-------+
+|     10 | true  |
+|     20 | true  |
+|     30 | false |
+|     40 | false |
++--------+-------+
+(4 rows)
+
+!ok
+
+# The nested sub-query is NOT EXISTS
+SELECT d.deptno FROM dept d
+WHERE EXISTS (SELECT 1 FROM emp e
+              WHERE e.deptno = d.deptno
+              AND NOT EXISTS (SELECT 1 FROM emp e2 WHERE e2.mgr = e.empno))
+ORDER BY 1;
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+# The nested sub-query is COUNT, and it must return 0 for an empty group
+SELECT d.deptno FROM dept d
+WHERE EXISTS (SELECT 1 FROM emp e
+              WHERE e.deptno = d.deptno AND e.job = 'CLERK'
+              AND (SELECT COUNT(*) FROM emp e2 WHERE e2.mgr = e.empno) = 0)
+ORDER BY 1;
++--------+
+| DEPTNO |
++--------+
+|     10 |
+|     20 |
+|     30 |
++--------+
+(3 rows)
+
+!ok
+
+# [CALCITE-8011] Correlated NOT IN returns wrong results when the sub-query returns NULL for another correlation key
+# The expected values were checked on PostgreSQL 17, with the same rows in EMP.
+!use scott
+SELECT empno FROM emp e
+WHERE e.empno NOT IN (SELECT e2.mgr FROM emp e2 WHERE e2.deptno = e.deptno)
+ORDER BY 1;
++-------+
+| EMPNO |
++-------+
+|  7369 |
+|  7499 |
+|  7521 |
+|  7654 |
+|  7844 |
+|  7876 |
+|  7900 |
++-------+
+(7 rows)
+
+!ok
+
+!if (use_new_decorr) {
+EnumerableSort(sort0=[$0], dir0=[ASC])
+  EnumerableCalc(expr#0..2=[{inputs}], expr#3=[NOT($t2)], EMPNO=[$t0], $condition=[$t3])
+    EnumerableHashJoin(condition=[AND(=($0, $2), IS NOT DISTINCT FROM($1, $3))], joinType=[left_mark])
+      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+        EnumerableTableScan(table=[[scott, EMP]])
+      EnumerableCalc(expr#0..7=[{inputs}], expr#8=[IS NOT NULL($t7)], MGR=[$t3], DEPTNO=[$t7], $condition=[$t8])
+        EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# IN in the SELECT list; the sub-query returns NULL only for the key 1.
+# The expected values were checked on PostgreSQL 17.
+WITH t(k, v) AS (VALUES (1, 1), (1, CAST(NULL AS INTEGER)), (2, 2)),
+     u(k, x) AS (VALUES (1, 5), (2, 3), (2, 2), (3, 4))
+SELECT k, x, x IN (SELECT v FROM t WHERE t.k = u.k) AS m
+FROM u
+ORDER BY 1, 2;
++---+---+-------+
+| K | X | M     |
++---+---+-------+
+| 1 | 5 |       |
+| 2 | 2 | true  |
+| 2 | 3 | false |
+| 3 | 4 | false |
++---+---+-------+
+(4 rows)
+
+!ok
+
+# The null-safe key is NULL.
+# The expected values were checked on PostgreSQL 17.
+WITH t(k, v) AS (VALUES (1, 1), (CAST(NULL AS INTEGER), CAST(NULL AS INTEGER)), (2, 2)),
+     u(k, x) AS (VALUES (1, 5), (CAST(NULL AS INTEGER), 3), (2, 3))
+SELECT k, x, x IN (SELECT v FROM t WHERE t.k IS NOT DISTINCT FROM u.k) AS m
+FROM u
+ORDER BY 1, 2;
++---+---+-------+
+| K | X | M     |
++---+---+-------+
+| 1 | 5 | false |
+| 2 | 3 | false |
+|   | 3 |       |
++---+---+-------+
+(3 rows)
+
+!ok
+
+# Two null-safe keys.
+# The expected values were checked on PostgreSQL 17.
+WITH t(a, b, v) AS (VALUES (1, 1, 5), (1, 1, CAST(NULL AS INTEGER)), (1, 2, 5),
+                           (1, CAST(NULL AS INTEGER), CAST(NULL AS INTEGER))),
+     u(a, b, x) AS (VALUES (1, 1, 10), (1, 2, 10), (1, 2, 5), (1, CAST(NULL AS INTEGER), 10),
+                           (2, 1, 5))
+SELECT a, b, x, x IN (SELECT v FROM t WHERE t.a = u.a AND t.b IS NOT DISTINCT FROM u.b) AS m
+FROM u
+ORDER BY 1, 2, 3;
++---+---+----+-------+
+| A | B | X  | M     |
++---+---+----+-------+
+| 1 | 1 | 10 |       |
+| 1 | 2 |  5 | true  |
+| 1 | 2 | 10 | false |
+| 1 |   | 10 |       |
+| 2 | 1 |  5 | false |
++---+---+----+-------+
+(5 rows)
+
+!ok
+
+# [CALCITE-8009] TopDownGeneralDecorrelator throws NullPointerException when two
+# Correlates are in different inputs of the same Join or SetOp
+# Two Correlates in the inputs of a SetOp.
+# The expected values were checked on PostgreSQL 17, with the same rows in EMP and DEPT.
+!use scott
+SELECT empno FROM emp e
+WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.ename = e.ename AND e2.sal > 2900)
+UNION ALL
+SELECT deptno FROM dept d
+WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.deptno = d.deptno AND e2.job = 'ANALYST')
+ORDER BY 1;
++-------+
+| EMPNO |
++-------+
+|    20 |
+|  7566 |
+|  7788 |
+|  7839 |
+|  7902 |
++-------+
+(5 rows)
+
+!ok
+
+# Two Correlates in the inputs of a Join.
+# The expected values were checked on PostgreSQL 17, with the same rows in EMP and DEPT.
+SELECT a.empno, b.deptno
+FROM (SELECT empno FROM emp e
+      WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.ename = e.ename AND e2.sal > 2900)) a
+CROSS JOIN
+     (SELECT deptno FROM dept d
+      WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.deptno = d.deptno AND e2.job = 'ANALYST')) b
+ORDER BY 1;
++-------+--------+
+| EMPNO | DEPTNO |
++-------+--------+
+|  7566 |     20 |
+|  7788 |     20 |
+|  7839 |     20 |
+|  7902 |     20 |
++-------+--------+
+(4 rows)
+
+!ok
+
+# Two Correlates in the inputs of a SetOp that is in the left side of another Correlate.
+# The expected values were checked on PostgreSQL 17, with the same rows in EMP and DEPT.
+SELECT x.k FROM (
+  SELECT e.deptno AS k FROM emp e WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.mgr = e.empno)
+  UNION ALL
+  SELECT d.deptno FROM dept d
+  WHERE EXISTS (SELECT 1 FROM emp e2 WHERE e2.deptno = d.deptno AND e2.job = 'ANALYST')) x
+WHERE EXISTS (SELECT 1 FROM dept d2 WHERE d2.deptno = x.k AND d2.loc <> 'BOSTON')
+ORDER BY 1;
++----+
+| K  |
++----+
+| 10 |
+| 10 |
+| 20 |
+| 20 |
+| 20 |
+| 20 |
+| 30 |
++----+
+(7 rows)
+
+!ok
+
 # End new-decorr.iq

@@ -91,6 +91,92 @@ where t1.i + t2.i + t3.i + t4.i = 1;
 
 !ok
 
+# [CALCITE-7911] FROM a, b JOIN c is parsed incorrectly
+# JOIN binds tighter than comma: s CROSS JOIN (t RIGHT JOIN u ON t.x = u.y)
+# Same result on PostgreSQL 14.
+with s (c0) as (values 'a', 'b'),
+  t (x) as (values 1, 2),
+  u (y) as (values 10, 20)
+select s.c0, t.x, u.y
+from s, t right join u on t.x = u.y;
++----+---+----+
+| C0 | X | Y  |
++----+---+----+
+| a  |   | 10 |
+| a  |   | 20 |
+| b  |   | 10 |
+| b  |   | 20 |
++----+---+----+
+(4 rows)
+
+!ok
+
+# s CROSS JOIN (u LEFT JOIN t ON t.x = u.y)
+# Same result on PostgreSQL 14.
+with s (c0) as (values 'a', 'b'),
+  t (x) as (values 1, 2),
+  u (y) as (values 10, 20)
+select s.c0, t.x, u.y
+from s, u left join t on t.x = u.y;
++----+---+----+
+| C0 | X | Y  |
++----+---+----+
+| a  |   | 10 |
+| a  |   | 20 |
+| b  |   | 10 |
+| b  |   | 20 |
++----+---+----+
+(4 rows)
+
+!ok
+
+# s CROSS JOIN (t FULL JOIN u ON t.x = u.y)
+# Same result on PostgreSQL 14.
+with s (c0) as (values 'a', 'b'),
+  t (x) as (values 1, 2),
+  u (y) as (values 10, 20)
+select s.c0, t.x, u.y
+from s, t full join u on t.x = u.y;
++----+---+----+
+| C0 | X | Y  |
++----+---+----+
+| a  | 1 |    |
+| a  | 2 |    |
+| a  |   | 10 |
+| a  |   | 20 |
+| b  | 1 |    |
+| b  | 2 |    |
+| b  |   | 10 |
+| b  |   | 20 |
++----+---+----+
+(8 rows)
+
+!ok
+
+# [CALCITE-7911] FROM a, b JOIN c is parsed incorrectly
+# Correlated sub-query in the ON clause of a join after a comma.
+# Same result on PostgreSQL 14.
+with emp (ename, deptno, sal)
+    as (values ('SMITH', 20, 800), ('CLARK', 10, 2450),
+      ('ALLEN', 30, 1600), ('JONES', 20, 2975)),
+  dept (deptno) as (values (10), (20))
+select v.v, e.ename, d.deptno
+from (values ('A'), ('M')) as v (v),
+  emp as e join dept as d
+  on d.deptno = e.deptno
+  and e.sal = (select max(sal) from emp as e2 where e2.deptno = d.deptno);
++---+-------+--------+
+| V | ENAME | DEPTNO |
++---+-------+--------+
+| A | CLARK |     10 |
+| A | JONES |     20 |
+| M | CLARK |     10 |
+| M | JONES |     20 |
++---+-------+--------+
+(4 rows)
+
+!ok
+
 # OR is a nestedLoop join
 select *
 from emp
@@ -363,6 +449,20 @@ natural join (select * from clerk
 
 !ok
 
+# [CALCITE-7973] RelBuilder can incorrectly skip DISTINCT when getMaxRowCount
+# underestimates FULL JOIN cardinality
+select distinct 6 as v
+from (values (1)) as l(k)
+full join (values (2)) as r(k) on l.k = r.k;
++---+
+| V |
++---+
+| 6 |
++---+
+(1 row)
+
+!ok
+
 # Full join with USING
 select *
 from (select * from emp where deptno <> 10) as e
@@ -490,6 +590,83 @@ order by deptno, ename;
 
 !ok
 
+# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
+# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
+select deptno, count(*) as c
+from emp
+join dept using (deptno)
+join dept as d2 using (deptno)
+group by deptno
+order by deptno;
++--------+---+
+| DEPTNO | C |
++--------+---+
+|     10 | 3 |
+|     20 | 5 |
+|     30 | 6 |
++--------+---+
+(3 rows)
+
+!ok
+
+# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
+# The right input is a FULL JOIN; its common column is
+# COALESCE(c.x, d.x), and d has no row for x = 2
+# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
+select x
+from (values (1), (2)) as a (x)
+join (values (1), (2)) as b (x) using (x)
+join ((values (1), (2)) as c (x)
+  full join (values (1)) as d (x) using (x)) using (x)
+order by x;
++---+
+| X |
++---+
+| 1 |
+| 2 |
++---+
+(2 rows)
+
+!ok
+
+# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
+# FULL JOIN of three tables; the common column is
+# COALESCE(COALESCE(a.x, b.x), c.x)
+# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
+select x
+from (values (1)) as a (x)
+full join (values (2)) as b (x) using (x)
+full join (values (3)) as c (x) using (x)
+order by x;
++---+
+| X |
++---+
+| 1 |
+| 2 |
+| 3 |
++---+
+(3 rows)
+
+!ok
+
+# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
+# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
+select *
+from (values (1, 'a')) as a (x, p)
+full join (values (2, 'b')) as b (x, q) using (x)
+full join (values (3, 'c')) as c (x, r) using (x)
+order by x;
++---+---+---+---+
+| X | P | Q | R |
++---+---+---+---+
+| 1 | a |   |   |
+| 2 |   | b |   |
+| 3 |   |   | c |
++---+---+---+---+
+(3 rows)
+
+!ok
+
 # Push aggregate through join
 select distinct dept.deptno, emp.deptno
 from "scott".emp join "scott".dept using (deptno);
@@ -550,6 +727,121 @@ group by cube(emp.deptno, dept.deptno);
 |    |    |
 +----+----+
 (10 rows)
+
+!ok
+
+# [CALCITE-8038] SemiJoinRule can add or drop rows with GROUPING SETS or a global aggregate
+# Null-safe LEFT JOIN with two matching grouping sets.
+# Same result on PostgreSQL 17.
+with t(id, k) as (values (1, null), (2, 1))
+select l.id
+from t as l
+left join (select k from t group by grouping sets ((k), ())) as r
+  on l.k is not distinct from r.k;
++----+
+| ID |
++----+
+|  1 |
+|  1 |
+|  2 |
++----+
+(3 rows)
+
+!ok
+
+# Semi-join conversion for IS NOT DISTINCT FROM with a non-nullable left key.
+# Same result on PostgreSQL 17.
+with t(k) as (values (1), (2))
+select l.k
+from t as l
+join (select k from t group by grouping sets ((k), ())) as r
+  on l.k is not distinct from r.k;
+
+EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[semi])
+  EnumerableValues(tuples=[[{ 1 }, { 2 }]])
+  EnumerableValues(tuples=[[{ 1 }, { 2 }]])
+!plan
+
+# INNER JOIN with a grouping set that omits the null-safe join key.
+# Same result on PostgreSQL 17.
+with t(id, k) as (values (1, null), (2, 1))
+select l.id
+from t as l
+join (select id, k from t group by grouping sets ((id, k), (id))) as r
+  on l.k is not distinct from r.k and l.id = r.id;
++----+
+| ID |
++----+
+|  1 |
+|  1 |
+|  2 |
++----+
+(3 rows)
+
+!ok
+
+# Semi-join conversion when a grouping set omits the key compared using '='.
+# Same result on PostgreSQL 17.
+with t(id, k) as (values (1, null), (2, 1))
+select l.id
+from t as l
+join (select id, k from t group by grouping sets ((id, k), (k))) as r
+  on l.k is not distinct from r.k and l.id = r.id;
++----+
+| ID |
++----+
+|  1 |
+|  2 |
++----+
+(2 rows)
+
+!ok
+
+EnumerableCalc(expr#0..1=[{inputs}], ID=[$t0])
+  EnumerableHashJoin(condition=[AND(IS NOT DISTINCT FROM($1, $3), =($0, $2))], joinType=[semi])
+    EnumerableValues(tuples=[[{ 1, null }, { 2, 1 }]])
+    EnumerableValues(tuples=[[{ 1, null }, { 2, 1 }]])
+!plan
+
+# INNER JOIN with no grouping set covering both join keys.
+# Same result on PostgreSQL 17.
+with t(a, b) as (values (1, 2), (3, 4))
+select l.a
+from t as l
+join (select a, b from t group by grouping sets ((a), (b))) as r
+  on l.a = r.a and l.b = r.b;
++---+
+| A |
++---+
++---+
+(0 rows)
+
+!ok
+
+# LEFT JOIN elimination when only one grouping set can match.
+# Same result on PostgreSQL 17.
+with t(a, b) as (values (1, null), (null, 2))
+select l.a
+from t as l
+left join (select a, b from t group by grouping sets ((a), (b))) as r
+  on l.a = r.a and l.b is not distinct from r.b;
+
+EnumerableCalc(expr#0..1=[{inputs}], A=[$t0])
+  EnumerableValues(tuples=[[{ 1, null }, { null, 2 }]])
+!plan
+
+# INNER JOIN ON TRUE with a global aggregate over empty input.
+# Same result on PostgreSQL 17.
+select l.id
+from (values (1), (2)) as l(id)
+join (select count(*) from (values (1)) where false) as r on true;
++----+
+| ID |
++----+
+|  1 |
+|  2 |
++----+
+(2 rows)
 
 !ok
 
@@ -935,6 +1227,38 @@ JOIN (VALUES (3, 7), (6, 14), (9, 21), (12, 28), (9, 35)) AS t3(b, d) USING (b);
 
 !ok
 
+# [CALCITE-7880] Unqualified common column of JOIN USING has the left column's type,
+# so arithmetic on it can overflow
+# The qualified BIGINT input is an arithmetic control: 2147483647 + 1 = 2147483648.
+SELECT f.k + 1 AS x
+FROM (VALUES (CAST(2147483647 AS INTEGER))) AS d(k)
+JOIN (VALUES (CAST(2147483647 AS BIGINT))) AS f(k) USING (k);
+X BIGINT(19) NOT NULL
+!type
++------------+
+| X          |
++------------+
+| 2147483648 |
++------------+
+(1 row)
+
+!ok
+
+# The issue's unqualified common column must use the same BIGINT arithmetic.
+SELECT k + 1 AS x
+FROM (VALUES (CAST(2147483647 AS INTEGER))) AS d(k)
+JOIN (VALUES (CAST(2147483647 AS BIGINT))) AS f(k) USING (k);
+X BIGINT(19) NOT NULL
+!type
++------------+
+| X          |
++------------+
+| 2147483648 |
++------------+
+(1 row)
+
+!ok
+
 SELECT t1.a
 FROM (VALUES (1), (2)) AS t1(a)
 JOIN (VALUES (1), (null)) AS t2(a)
@@ -1264,5 +1588,43 @@ EnumerableAggregate(group=[{0, 2}])
     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
       EnumerableTableScan(table=[[scott, EMP]])
 !plan
+
+# [CALCITE-8027] Join or GROUP BY with more than 6 keys and an ARRAY key
+# generates broken Java
+# Equality join on 7 keys; key "a" is an ARRAY.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+select v.x1, w.x1 as y1
+from (values (1, 2, 3, 4, 5, 6, array[10, 20]),
+             (7, 2, 3, 4, 5, 6, array[10, 20])) as v(x1, x2, x3, x4, x5, x6, a)
+join (values (1, 2, 3, 4, 5, 6, array[10, 20]),
+             (8, 2, 3, 4, 5, 6, array[10, 20])) as w(x1, x2, x3, x4, x5, x6, a)
+on v.x1 = w.x1 and v.x2 = w.x2 and v.x3 = w.x3 and v.x4 = w.x4
+  and v.x5 = w.x5 and v.x6 = w.x6 and v.a = w.a;
++----+----+
+| X1 | Y1 |
++----+----+
+|  1 |  1 |
++----+----+
+(1 row)
+
+!ok
+
+# As above, with IN on 7 columns (a semi-join).
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+select x1
+from (values (1, 2, 3, 4, 5, 6, array[10, 20]),
+             (7, 8, 9, 10, 11, 12, array[30])) as v(x1, x2, x3, x4, x5, x6, a)
+where (x1, x2, x3, x4, x5, x6, a) in (
+  select x1, x2, x3, x4, x5, x6, a
+  from (values (1, 2, 3, 4, 5, 6, array[10, 20]),
+               (8, 8, 9, 10, 11, 12, array[30])) as w(x1, x2, x3, x4, x5, x6, a));
++----+
+| X1 |
++----+
+|  1 |
++----+
+(1 row)
+
+!ok
 
 # End join.iq

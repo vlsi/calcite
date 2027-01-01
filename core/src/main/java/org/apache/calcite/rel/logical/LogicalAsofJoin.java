@@ -32,7 +32,7 @@ import org.apache.calcite.rex.RexNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -107,7 +107,7 @@ public final class LogicalAsofJoin extends AsofJoin {
 
   //~ Methods ----------------------------------------------------------------
 
-  public LogicalAsofJoin copy(
+  @Override public LogicalAsofJoin copy(
       RelTraitSet traitSet, RexNode conditionExpr, RexNode matchConditionExpr,
       RelNode left, RelNode right) {
     assert traitSet.containsIfApplicable(Convention.NONE);

@@ -195,11 +195,17 @@ query:
       [ LIMIT [ start, ] { count | ALL } ]
       [ OFFSET { start | expression } { ROW | ROWS } ]
       [ FETCH { FIRST | NEXT } [ count | '(' expression ')' ] { ROW | ROWS } ONLY ]
+      [ pipeOperator ]*
+  |   FROM tableExpression [ pipeOperator ]*
+
+pipeOperator:
+      '|>' WHERE booleanExpression
 
 withItem:
       name
       [ '(' column [, column ]* ')' ]
       AS '(' query ')'
+      [ SEARCH { DEPTH | BREADTH } FIRST BY column [, column ]* SET orderColumn ]
       [ CYCLE column [, column ]* SET markColumn
           [ TO cycleValue DEFAULT nonCycleValue ] USING pathColumn ]
 
@@ -429,6 +435,12 @@ be present.
 in those same conformance levels, any *column* in *insert* may be replaced by
 *columnDecl*, which has a similar effect to including it in an EXTEND clause.
 
+In *tableExpression*, JOIN binds tighter than comma, as in the SQL standard:
+"FROM a, b JOIN c ON c.x = b.x" is equivalent to
+"FROM a, (b JOIN c ON c.x = b.x)", so the ON condition can reference
+`b` and `c` but not `a`. A LATERAL item can reference the items to its left,
+also those before a comma.
+
 In *orderItem*, if *expression* is a positive integer *n*, it denotes
 the <em>n</em>th item in the SELECT clause.
 
@@ -490,6 +502,25 @@ becomes a grouping key; for example,
 but is not standard SQL and is only allowed in certain
 [conformance levels]({{ site.apiRoot }}/org/apache/calcite/sql/validate/SqlConformance.html#isFromRequired--).
 
+*pipeOperator* and a standalone `FROM` are only allowed in certain
+[conformance levels]({{ site.apiRoot }}/org/apache/calcite/sql/validate/SqlConformance.html#isPipeSyntaxAllowed--).
+A standalone `FROM` is a query, equivalent to `SELECT *` over that `FROM`
+clause. Any query may be followed by pipe operators, each of which takes the
+query before it as its input table and produces a new table. Pipe syntax is
+based on
+[GoogleSQL's pipe syntax](https://github.com/google/googlesql/blob/master/docs/pipe-syntax.md).
+
+A pipe operator sees only the columns of its input table (and, in a sub-query,
+those of enclosing queries). Table aliases in a standalone `FROM` remain
+visible to the operators that follow it.
+
+For example:
+
+{% highlight sql %}
+FROM emp AS e
+|> WHERE e.deptno = 10
+{% endhighlight %}
+
 MINUS is equivalent to EXCEPT,
 but is not standard SQL and is only allowed in certain
 [conformance levels]({{ site.apiRoot }}/org/apache/calcite/sql/validate/SqlConformance.html#isMinusAllowed--).
@@ -531,6 +562,59 @@ FROM left_table LEFT ASOF JOIN right_table
 MATCH_CONDITION left_table.timecol <= right_table.timecol
 ON left_table.col = right_table.col
 ```
+
+### Search ordering in recursive queries
+
+`SEARCH` generates a column that can be used to order the output of a recursive
+query. `SEARCH DEPTH FIRST` orders a node before its descendants and those
+descendants before the next sibling. `SEARCH BREADTH FIRST` orders by depth,
+then by the specified columns within each level. The columns in `BY` are
+compared in their listed order. For a generated search column named `seq`,
+with `ORDER BY seq ASC`, nested NULL key values compare after non-NULL values.
+`ORDER BY seq DESC` reverses the ordering of the entire search key.
+`NULLS FIRST` and `NULLS LAST` have no effect because `seq` itself is never NULL.
+
+For example:
+
+{% highlight sql %}
+WITH RECURSIVE
+  edges(src, dst) AS (VALUES (0, 2), (0, 1), (1, 4), (2, 3)),
+  walk(node) AS (
+    VALUES (0)
+    UNION ALL
+    SELECT e.dst FROM walk AS w JOIN edges AS e ON e.src = w.node
+  ) SEARCH DEPTH FIRST BY node SET search_order
+SELECT node FROM walk ORDER BY search_order;
+{% endhighlight %}
+
+This returns `0, 1, 4, 2, 3`. Changing `DEPTH` to `BREADTH` returns
+`0, 1, 2, 3, 4`. `SEARCH` does not itself sort the result or control the
+physical evaluation order; use an explicit `ORDER BY` on the generated column.
+Rows with equal search keys have no guaranteed relative order.
+
+The depth-first column is an array of key rows representing the path. The
+breadth-first column is a row containing the depth (starting at zero) and the
+current keys. The generated column is appended to the WITH item's output,
+including `SELECT *`, but is not part of its declared column list and cannot
+be referenced in the recursive term.
+
+The generated search column participates in duplicate elimination by `UNION`
+(or `UNION DISTINCT`). Therefore, the same node may appear more than once if
+its search keys differ, for example because it is reached through different
+paths with `DEPTH FIRST` or at different depths with `BREADTH FIRST`.
+Rows that are identical in all columns, including the search column, are
+still eliminated as duplicates.
+
+`SEARCH` requires `WITH RECURSIVE` and a binary `UNION` or `UNION ALL` whose
+recursive operand is a `SELECT` with exactly one direct reference to the
+WITH item on a non-null-generating side of a join. Aggregation, `DISTINCT`,
+and window functions in that operand are not supported. The `BY` columns
+must be distinct columns of the WITH item, and the generated column's name
+must not conflict with any other output column.
+
+`SEARCH` can be combined with `CYCLE`, in that order. The search column is
+followed by the cycle mark and path columns. Search ordering alone does not
+detect or stop cycles.
 
 ### Cycle detection in recursive queries
 
@@ -821,6 +905,7 @@ FRAC_SECOND,
 G,
 GENERAL,
 GENERATED,
+GEOGRAPHY,
 GEOMETRY,
 **GET**,
 **GLOBAL**,
@@ -1362,6 +1447,7 @@ name will have been converted to upper case also.
 | TIMESTAMP WITH TIME ZONE | Date and time with time zone | Example: TIMESTAMP WITH TIME ZONE '1969-07-20 20:17:40 America/Los Angeles'
 | UUID        | An 128-bit UUID           | Example: UUID '123e4567-e89b-12d3-a456-426655440000'. A string converts to a `UUID` if it holds 32 hexadecimal digits of either case, optionally enclosed in braces, optionally separated by a hyphen after any complete group of four digits; a binary converts if it is exactly 16 bytes. Anything else is an error. Blanks are not trimmed.
 | INTERVAL timeUnit [ TO timeUnit ] | Date time interval | Examples: INTERVAL '1-5' YEAR TO MONTH, INTERVAL '45' DAY, INTERVAL '1 2:34:56.789' DAY TO SECOND
+| GEOGRAPHY | Geography type for validation and planning | Example: `CAST(NULL AS GEOGRAPHY)`
 | GEOMETRY | Geometry | Examples: ST_GeomFromText('POINT (30 10)')
 
 Where:
@@ -1380,10 +1466,51 @@ Note:
   it will rely on the supplied time zone to provide correct semantics.
 * GEOMETRY is allowed only in certain
   [conformance levels]({{ site.apiRoot }}/org/apache/calcite/sql/validate/SqlConformance.html#allowGeometry--).
+* GEOGRAPHY is available in `BABEL` and `LENIENT` conformance.
+  See [GEOGRAPHY](#geography) for the type and execution rules.
 * Interval literals may only use time units
   YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE and SECOND. In certain
   [conformance levels]({{ site.apiRoot }}/org/apache/calcite/sql/validate/SqlConformance.html#allowPluralTimeUnits--),
   we also allow their plurals, YEARS, QUARTERS, MONTHS, WEEKS, DAYS, HOURS, MINUTES and SECONDS.
+
+### GEOGRAPHY
+
+Use `GEOGRAPHY` as a type name with
+[conformance that enables it]({{ site.apiRoot }}/org/apache/calcite/sql/validate/SqlConformance.html#allowGeography()).
+It is a non-reserved keyword. Column names and aliases may use the word
+`geography` under default conformance as well.
+
+`CAST(NULL AS GEOGRAPHY)` produces a nullable `GEOGRAPHY` value.
+The type name takes no parameters, and SQL has no non-NULL geography literal
+syntax. Casts between geography and the same type are valid. Casts between
+geography and concrete geometry, character, or binary types are rejected in
+both directions. These concrete cast rules apply inside supported collection
+and row types as well.
+
+`CASE`, `COALESCE`, and `UNION ALL` preserve `GEOGRAPHY` when their
+concrete inputs are geography and their remaining inputs are NULL.
+Nullability follows the corresponding expression or set operation.
+Geography can be an element of an `ARRAY` or `MULTISET`, a `MAP` value,
+or a `ROW` field. A nested geography leaf retains its type and nullability.
+
+SQL generation and reparsing of `MAP` type declarations can fail or lose
+entry nullability; see
+[CALCITE-7980](https://issues.apache.org/jira/browse/CALCITE-7980).
+
+The SQL validator accepts equality comparisons between two `GEOGRAPHY`
+expressions. Calcite's local executor rejects these comparisons. Ordinary equality
+produces nullable `BOOLEAN` when an operand is nullable, while
+`IS [NOT] DISTINCT FROM` produces non-nullable `BOOLEAN`.
+
+Equality-dependent collection operations reject geography in local execution.
+Ordering operators and ordering keys reject geography, including
+nested geography leaves. Geography is also rejected as a key for `DISTINCT`,
+`GROUP BY`, deduplicating set operations, window partitioning, and `MAP` keys.
+
+The local engine can return a typed NULL and run the
+[structural geography accessors](spatial.html#geography-type) on values
+supplied by a geography-aware table. Non-NULL SQL literals and non-NULL
+default values are unsupported.
 
 ### Non-scalar types
 
@@ -1780,6 +1907,7 @@ sqlTypeName:
   |   DATE
   |   time
   |   timestamp
+  |   GEOGRAPHY
   |   GEOMETRY
   |   decimal [ precision [, scale] ]
   |   BOOLEAN
@@ -1888,6 +2016,32 @@ i: implicit cast / e: explicit cast / x: not allowed
   make `1 = true` and `0 = false` always evaluate to `TRUE`;
   if there is numeric type operand, find common type for both operands;
   if operands are `UUID` and `CHARACTER` or `BINARY`, promote to `UUID`.
+  By default, comparing `DECIMAL` with `REAL` converts the `DECIMAL`
+  operand to `REAL`, which has a 24-bit mantissa (about 7 decimal digits),
+  so distinct values can compare as equal. The same applies to `BETWEEN`,
+  `IN`, `IS [NOT] DISTINCT FROM`, `NULLIF`, quantified comparisons,
+  `NATURAL JOIN`, and `JOIN USING`, and to the element types of `ARRAY`,
+  `MAP`, and `ROW`. (`CASE`, `COALESCE`, multi-row `VALUES`, and set
+  operations are not affected: they already use `DOUBLE` for this
+  combination.) Integer types have the same defect: `INTEGER` (31 bits)
+  and `BIGINT` (63 bits) compared with `REAL` lose precision the same
+  way, and `BIGINT` compared with `DOUBLE` does too; the override below
+  leaves those alone.
+  To widen to `DOUBLE` instead, override
+  `TypeCoercion#commonTypeForBinaryComparison` in a `TypeCoercionImpl`
+  subclass and install it via
+  `SqlValidator.Config#withTypeCoercionFactory`. The rule is: call
+  `super`, and replace the result with `DOUBLE` only when `super` returns
+  an approximate type and one operand is `DECIMAL`; this leaves
+  `DECIMAL` vs `VARCHAR`, `DECIMAL` vs `INTEGER`, and non-`DECIMAL` pairs
+  unchanged. This opt-in is available to applications using `Frameworks`
+  or `SqlValidatorUtil`; there is no JDBC connection property for it.
+  `DOUBLE` has a 53-bit mantissa, about 15 decimal digits, so `DECIMAL`
+  values with more significant digits can still compare as equal after
+  widening. Widening also changes comparisons of a `REAL` column with an
+  exact literal: `0.1` has type `DECIMAL(2, 1)`, so `real_col = 0.1` is
+  false for a `REAL` value stored as `0.1`, which converts to
+  0.100000001490116… in `DOUBLE`.
 * `IN` sub-query: compare type of LHS and RHS, and find the common type;
   if it is struct type, find wider type for every field;
 * `IN` expression list: compare every expression to find the common type;
@@ -2319,6 +2473,12 @@ When `FILTER` is used with window functions, it is applied in the following orde
 | NTH_VALUE(value, nth) OVER window         | Returns *value* evaluated at the row that is the *n*th row of the window frame
 | NTILE(value) OVER window                  | Returns an integer ranging from 1 to *value*, dividing the partition as equally as possible
 
+With `DOUBLE` operands, windowed `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, and `STDDEV_SAMP` are expanded into raw moments (`SUM(x * x)`, `SUM(x)`, and `COUNT(x)`).
+When the values are large relative to their spread (for example, epoch timestamps), cancellation can erase all significant digits, and the result can be zero or far from the true value.
+We recommend that systems built on Calcite that need accurate results evaluate these functions with a numerically stable algorithm instead of this expansion, by supplying a [custom convertlet table](https://github.com/apache/calcite/blob/main/core/src/test/java/org/apache/calcite/tools/PlannerTest.java) as in `testWindowedVarianceWithCustomConvertlets`.
+In a sliding window frame, such an algorithm should not remove departing rows by subtraction, because rounding errors from rows that have left the frame can persist; recomputing each frame, for example with a two-pass algorithm, avoids this.
+Users who cannot change their engine can reduce the cancellation by subtracting a constant `c` close to the data, because variance is invariant under translation: use `VAR_POP(x - c)` instead of `VAR_POP(x)`.
+
 Note:
 
 * You may specify null treatment (`IGNORE NULLS`, `RESPECT NULLS`) for
@@ -2337,7 +2497,7 @@ Not implemented:
 
 | Operator syntax      | Description
 |:-------------------- |:-----------
-| GROUPING(expression [, expression ]*) | Returns a bit vector of the given grouping expressions
+| GROUPING(expression [, expression ]*) | Returns a bit vector of the given grouping expressions; there may be at most 63 expressions
 | GROUP_ID()           | Returns an integer that uniquely identifies the combination of grouping keys
 | GROUPING_ID(expression [, expression ]*) | Synonym for `GROUPING`
 

@@ -42,11 +42,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
 
 import org.apiguardian.api.API;
-import org.checkerframework.checker.nullness.qual.KeyFor;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
-import org.checkerframework.dataflow.qual.Pure;
-import org.checkerframework.framework.qual.HasQualifierParameter;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -107,9 +103,9 @@ public abstract class EnumerableDefaults {
    * sequence. The specified seed value is used as the initial
    * accumulator value.
    */
-  public static <TSource, TAccumulate> TAccumulate aggregate(
+  public static <TSource, TAccumulate extends @Nullable Object> TAccumulate aggregate(
       Enumerable<TSource> source, TAccumulate seed,
-      Function2<TAccumulate, TSource, TAccumulate> func) {
+      Function2<TAccumulate, TSource, ? extends TAccumulate> func) {
     TAccumulate result = seed;
     try (Enumerator<TSource> os = source.enumerator()) {
       while (os.moveNext()) {
@@ -126,9 +122,10 @@ public abstract class EnumerableDefaults {
    * accumulator value, and the specified function is used to select
    * the result value.
    */
-  public static <TSource, TAccumulate, TResult> TResult aggregate(
+  public static <TSource, TAccumulate extends @Nullable Object,
+      TResult extends @Nullable Object> TResult aggregate(
       Enumerable<TSource> source, TAccumulate seed,
-      Function2<TAccumulate, TSource, TAccumulate> func,
+      Function2<TAccumulate, TSource, ? extends TAccumulate> func,
       Function1<TAccumulate, TResult> selector) {
     TAccumulate accumulate = seed;
     try (Enumerator<TSource> os = source.enumerator()) {
@@ -418,10 +415,10 @@ public abstract class EnumerableDefaults {
    *
    * <p>If {@code value} is not null, the result is never null.
    */
-  @SuppressWarnings("return.type.incompatible")
-  public static <TSource> Enumerable<@PolyNull TSource> defaultIfEmpty(
+  @SuppressWarnings("NullAway")
+  public static <TSource> Enumerable<@Nullable TSource> defaultIfEmpty(
       Enumerable<TSource> enumerable,
-      @PolyNull TSource value) {
+      @Nullable TSource value) {
     try (Enumerator<TSource> os = enumerable.enumerator()) {
       if (os.moveNext()) {
         return Linq4j.<TSource>asEnumerable(() -> new Iterator<TSource>() {
@@ -570,7 +567,6 @@ public abstract class EnumerableDefaults {
     try (Enumerator<TSource> os = source1.enumerator()) {
       while (os.moveNext()) {
         TSource o = os.current();
-        @SuppressWarnings("argument.type.incompatible")
         boolean unused = collection.remove(o);
       }
       return Linq4j.asEnumerable(collection);
@@ -975,7 +971,7 @@ public abstract class EnumerableDefaults {
           if (!matches) {
             continue;
           }
-          @Nullable TInner bestElement = best.get(i);
+          TInner bestElement = best.get(i);
           if (bestElement == null) {
             best.set(i, r);
           } else {
@@ -1017,7 +1013,7 @@ public abstract class EnumerableDefaults {
             }
 
             TSource l = requireNonNull(left, "left").current();
-            @Nullable TInner r = requireNonNull(right, "right").current();
+            TInner r = requireNonNull(right, "right").current();
             return resultSelector.apply(l, r);
           }
 
@@ -1036,7 +1032,7 @@ public abstract class EnumerableDefaults {
                 }
                 if (hasNext) {
                   if (!emitNullsOnRight) {
-                    @Nullable TInner r =
+                    TInner r =
                         requireNonNull(right, "right").current();
                     if (r == null) {
                       continue;
@@ -1053,7 +1049,7 @@ public abstract class EnumerableDefaults {
                   left = new Linq4j.IterableEnumerator<>(value);
                   List<@Nullable TInner> rightList =
                       requireNonNull(rightIndex.get(key));
-                  right = new Linq4j.IterableEnumerator<>(rightList);
+                  right = new Linq4j.IterableEnumerator<@Nullable TInner>(rightList);
                 } else {
                   // Done with the data, start emitting records with null keys
                   emittingNullKeys = true;
@@ -1148,18 +1144,18 @@ public abstract class EnumerableDefaults {
       curResult = null;
       TSource o = enumerator.current();
       TKey prevKey = keySelector.apply(o);
-      curAccumulator = accumulatorAdder.apply(castNonNull(curAccumulator), o);
+      curAccumulator = accumulatorAdder.apply(curAccumulator, o);
       while (enumerator.moveNext()) {
         o = enumerator.current();
         TKey curKey = keySelector.apply(o);
         if (comparator.compare(prevKey, curKey) != 0) {
           // current key is different from previous key, get accumulated results and re-create
           // accumulator for current key.
-          curResult = resultSelector.apply(prevKey, castNonNull(curAccumulator));
+          curResult = resultSelector.apply(prevKey, curAccumulator);
           curAccumulator = accumulatorInitializer.apply();
           break;
         }
-        curAccumulator = accumulatorAdder.apply(castNonNull(curAccumulator), o);
+        curAccumulator = accumulatorAdder.apply(curAccumulator, o);
         prevKey = curKey;
       }
 
@@ -1196,7 +1192,6 @@ public abstract class EnumerableDefaults {
       while (os.moveNext()) {
         TSource o = os.current();
         TKey key = keySelector.apply(o);
-        @SuppressWarnings("argument.type.incompatible")
         TAccumulate accumulator = map.get(key);
         if (accumulator == null) {
           accumulator = accumulatorInitializer.apply();
@@ -1228,7 +1223,6 @@ public abstract class EnumerableDefaults {
         for (Function1<TSource, TKey> keySelector : keySelectors) {
           TSource o = os.current();
           TKey key = keySelector.apply(o);
-          @SuppressWarnings("argument.type.incompatible")
           TAccumulate accumulator = map.get(key);
           if (accumulator == null) {
             accumulator = accumulatorInitializer.apply();
@@ -1288,7 +1282,6 @@ public abstract class EnumerableDefaults {
         return new Enumerator<TResult>() {
           @Override public TResult current() {
             final Map.Entry<TKey, TSource> entry = entries.current();
-            @SuppressWarnings("argument.type.incompatible")
             final Enumerable<TInner> inners = innerLookup.get(entry.getKey());
             return resultSelector.apply(entry.getValue(),
                 inners == null ? Linq4j.emptyEnumerable() : inners);
@@ -1330,7 +1323,6 @@ public abstract class EnumerableDefaults {
         return new Enumerator<TResult>() {
           @Override public TResult current() {
             final Map.Entry<TKey, TSource> entry = entries.current();
-            @SuppressWarnings("argument.type.incompatible")
             final Enumerable<TInner> inners = innerLookup.get(entry.getKey());
             return resultSelector.apply(entry.getValue(),
                 inners == null ? Linq4j.emptyEnumerable() : inners);
@@ -1375,7 +1367,6 @@ public abstract class EnumerableDefaults {
     try (Enumerator<TSource> os = source0.enumerator()) {
       while (os.moveNext()) {
         TSource o = os.current();
-        @SuppressWarnings("argument.type.incompatible")
         boolean removed = set1.remove(o);
         if (removed) {
           resultCollection.add(o);
@@ -1566,7 +1557,6 @@ public abstract class EnumerableDefaults {
                   // not the left.
                   List<TInner> list = new ArrayList<>();
                   for (TKey key : unmatchedKeys) {
-                    @SuppressWarnings("argument.type.incompatible")
                     Enumerable<TInner> innerValues = requireNonNull(innerLookup.get(key));
                     for (TInner tInner : innerValues) {
                       list.add(tInner);
@@ -1796,9 +1786,10 @@ public abstract class EnumerableDefaults {
    *
    * <p> If there are multiple not null-safe join keys, the hash table matching alone is
    * insufficient to determine the comparison result. However, if there is only one not null-safe
-   * key, we can record whether this key has any NULL values when constructing the hash table.
-   * During probing, if no match is found in the hash table and there are any NULL values on this
-   * unique not null-safe key, we can know that the <code>marker</code> is NULL.
+   * key, we can record, for each value of the null-safe keys, whether this key has NULL values
+   * when constructing the hash table. During probing, if no match is found in the hash table and
+   * a right row with the same null-safe keys has a NULL value on this unique not null-safe key,
+   * we can know that the <code>marker</code> is NULL.
    */
   static <TSource, TInner, TKey, TNsKey, TResult> Enumerable<TResult> leftMarkHashJoinOptimized(
       final Enumerable<TSource> outer, final Enumerable<TInner> inner,
@@ -1844,9 +1835,12 @@ public abstract class EnumerableDefaults {
             } else {
               Enumerable<TInner> innerEnumerable = ht.lookup.get(outerKey);
               if (innerEnumerable == null) {
-                // no match found in the hash table. If there are any NULL values on the unique
-                // not null-safe key, the marker is NULL.
-                marker = ht.lookup.containsKey(null) ? null : false;
+                // no match found in the hash table. If a right row with the same null-safe keys
+                // has a NULL value on the unique not null-safe key, the marker is NULL.
+                final boolean hasNull = outerNullSafeKeySelector == null
+                    ? ht.lookup.containsKey(null)
+                    : ht.containsNullKeyRow(outerNullSafeKeySelector.apply(outerRow));
+                marker = hasNull ? null : false;
               } else {
                 if (nonEquiPredicate == null) {
                   marker = true;
@@ -2273,7 +2267,7 @@ public abstract class EnumerableDefaults {
           int i = -1; // outer position
           int j = -1; // inner position
 
-          @SuppressWarnings("argument.type.incompatible")
+          @SuppressWarnings("NullAway")
           @Override public TResult current() {
             return resultSelector.apply(outerValue, innerValue);
           }
@@ -2323,7 +2317,7 @@ public abstract class EnumerableDefaults {
                 outerValue = outerValues.get(i); // get current outer value
                 nextInnerValue();
                 // Compare current block row to current inner value
-                if (predicate.apply(castNonNull(outerValue), castNonNull(innerValue))) {
+                if (predicate.apply(outerValue, castNonNull(innerValue))) {
                   atLeastOneResult = true;
                   // Skip the rest of inner values in case of
                   // ANTI and SEMI when a match is found
@@ -2519,7 +2513,6 @@ public abstract class EnumerableDefaults {
 
         final Predicate1<TSource> predicate = v0 -> {
           TKey key = outerKeySelector.apply(v0);
-          @SuppressWarnings("argument.type.incompatible")
           Enumerable<TInner> innersOfKey = key == null ? null : innerLookup.get().get(key);
           if (innersOfKey == null) {
             return anti;
@@ -3027,7 +3020,7 @@ public abstract class EnumerableDefaults {
    * Returns the maximum value in a generic
    * sequence.
    */
-  public static <TSource extends Comparable<TSource>> TSource max(
+  public static @Nullable <TSource extends Comparable<TSource>> TSource max(
       Enumerable<TSource> source) {
     return aggregate(source, maxFunction());
   }
@@ -3036,7 +3029,7 @@ public abstract class EnumerableDefaults {
    * Invokes a transform function on each element of a
    * sequence and returns the maximum Decimal value.
    */
-  public static <TSource> BigDecimal max(Enumerable<TSource> source,
+  public static <TSource> @Nullable BigDecimal max(Enumerable<TSource> source,
       BigDecimalFunction1<TSource> selector) {
     return aggregate(source.select(selector), maxFunction());
   }
@@ -3046,7 +3039,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the maximum nullable Decimal
    * value.
    */
-  public static <TSource> BigDecimal max(Enumerable<TSource> source,
+  public static <TSource> @Nullable BigDecimal max(Enumerable<TSource> source,
       NullableBigDecimalFunction1<TSource> selector) {
     return aggregate(source.select(selector), maxFunction());
   }
@@ -3065,7 +3058,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the maximum nullable Double
    * value.
    */
-  public static <TSource> Double max(Enumerable<TSource> source,
+  public static <TSource> @Nullable Double max(Enumerable<TSource> source,
       NullableDoubleFunction1<TSource> selector) {
     return aggregate(source.select(selector), Extensions.DOUBLE_MAX);
   }
@@ -3084,7 +3077,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the maximum nullable int value. (Defined
    * by Enumerable.)
    */
-  public static <TSource> Integer max(Enumerable<TSource> source,
+  public static <TSource> @Nullable Integer max(Enumerable<TSource> source,
       NullableIntegerFunction1<TSource> selector) {
     return aggregate(source.select(selector), Extensions.INTEGER_MAX);
   }
@@ -3147,24 +3140,24 @@ public abstract class EnumerableDefaults {
   }
 
   @SuppressWarnings("unchecked")
-  private static <TSource extends Comparable<TSource>> Function2<TSource, TSource, TSource>
-      minFunction() {
-    return (Function2<TSource, TSource, TSource>) (Function2) Extensions.COMPARABLE_MIN;
+  private static <TSource extends Comparable<TSource>>
+      Function2<@Nullable TSource, TSource, TSource> minFunction() {
+    return (Function2<@Nullable TSource, TSource, TSource>) (Function2) Extensions.COMPARABLE_MIN;
   }
 
   @SuppressWarnings("unchecked")
-  private static <TSource extends Comparable<TSource>> Function2<TSource, TSource, TSource>
-      maxFunction() {
-    return (Function2<TSource, TSource, TSource>) (Function2) Extensions.COMPARABLE_MAX;
+  private static <TSource extends Comparable<TSource>>
+      Function2<@Nullable TSource, TSource, TSource> maxFunction() {
+    return (Function2<@Nullable TSource, TSource, TSource>) (Function2) Extensions.COMPARABLE_MAX;
   }
 
   /**
    * Invokes a transform function on each element of a
    * sequence and returns the minimum Decimal value.
    */
-  public static <TSource> BigDecimal min(Enumerable<TSource> source,
+  public static <TSource> @Nullable BigDecimal min(Enumerable<TSource> source,
       BigDecimalFunction1<TSource> selector) {
-    Function2<BigDecimal, BigDecimal, BigDecimal> min = minFunction();
+    Function2<@Nullable BigDecimal, BigDecimal, BigDecimal> min = minFunction();
     return aggregate(source.select(selector), null, min);
   }
 
@@ -3173,7 +3166,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the minimum nullable Decimal
    * value.
    */
-  public static <TSource> BigDecimal min(Enumerable<TSource> source,
+  public static <TSource> @Nullable BigDecimal min(Enumerable<TSource> source,
       NullableBigDecimalFunction1<TSource> selector) {
     return aggregate(source.select(selector), minFunction());
   }
@@ -3192,7 +3185,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the minimum nullable Double
    * value.
    */
-  public static <TSource> Double min(Enumerable<TSource> source,
+  public static <TSource> @Nullable Double min(Enumerable<TSource> source,
       NullableDoubleFunction1<TSource> selector) {
     return aggregate(source.select(selector), Extensions.DOUBLE_MIN);
   }
@@ -3211,7 +3204,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the minimum nullable int value. (Defined
    * by Enumerable.)
    */
-  public static <TSource> Integer min(Enumerable<TSource> source,
+  public static <TSource> @Nullable Integer min(Enumerable<TSource> source,
       NullableIntegerFunction1<TSource> selector) {
     return aggregate(source.select(selector), null, Extensions.INTEGER_MIN);
   }
@@ -3222,7 +3215,9 @@ public abstract class EnumerableDefaults {
    */
   public static <TSource> long min(Enumerable<TSource> source,
       LongFunction1<TSource> selector) {
-    return aggregate(source.select(adapt(selector)), null, Extensions.LONG_MIN);
+    return requireNonNull(
+        aggregate(source.select(adapt(selector)), null, Extensions.LONG_MIN),
+        "min of an empty sequence");
   }
 
   /**
@@ -3230,7 +3225,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the minimum nullable long value. (Defined
    * by Enumerable.)
    */
-  public static <TSource> Long min(Enumerable<TSource> source,
+  public static <TSource> @Nullable Long min(Enumerable<TSource> source,
       NullableLongFunction1<TSource> selector) {
     return aggregate(source.select(selector), null, Extensions.LONG_MIN);
   }
@@ -3241,8 +3236,9 @@ public abstract class EnumerableDefaults {
    */
   public static <TSource> float min(Enumerable<TSource> source,
       FloatFunction1<TSource> selector) {
-    return aggregate(source.select(adapt(selector)), null,
-        Extensions.FLOAT_MIN);
+    return requireNonNull(
+        aggregate(source.select(adapt(selector)), null, Extensions.FLOAT_MIN),
+        "min of an empty sequence");
   }
 
   /**
@@ -3250,7 +3246,7 @@ public abstract class EnumerableDefaults {
    * sequence and returns the minimum nullable Float
    * value.
    */
-  public static <TSource> Float min(Enumerable<TSource> source,
+  public static <TSource> @Nullable Float min(Enumerable<TSource> source,
       NullableFloatFunction1<TSource> selector) {
     return aggregate(source.select(selector), null, Extensions.FLOAT_MIN);
   }
@@ -3262,7 +3258,7 @@ public abstract class EnumerableDefaults {
    */
   public static <TSource, TResult extends Comparable<TResult>> @Nullable TResult min(
       Enumerable<TSource> source, Function1<TSource, TResult> selector) {
-    Function2<TResult, TResult, TResult> min = minFunction();
+    Function2<@Nullable TResult, TResult, TResult> min = minFunction();
     return aggregate(source.select(selector), null, min);
   }
 
@@ -3277,7 +3273,7 @@ public abstract class EnumerableDefaults {
    *
    * @return Collection of T2
    */
-  public static <TSource, TResult> Enumerable<TResult> ofType(
+  public static <TSource, TResult extends @Nullable Object> Enumerable<TResult> ofType(
       Enumerable<TSource> enumerable, Class<TResult> clazz) {
     //noinspection unchecked
     return (Enumerable) where(enumerable,
@@ -3364,13 +3360,12 @@ public abstract class EnumerableDefaults {
             TKey key = keySelector.apply(o);
             if (needed.signum() >= 0 && size.compareTo(needed) >= 0) {
               // the current row will never appear in the output, so just skip it
-              @KeyFor("map") TKey lastKey = map.lastKey();
+              TKey lastKey = map.lastKey();
               if (comparator.compare(key, lastKey) >= 0) {
                 continue;
               }
               // remove last entry from tree map, so that we keep at most 'needed' rows
-              @SuppressWarnings("argument.type.incompatible")
-              List<TSource> l = map.get(lastKey);
+              List<TSource> l = requireNonNull(map.get(lastKey), "map.get(lastKey)");
               if (l.size() == 1) {
                 map.remove(lastKey);
               } else {
@@ -3475,7 +3470,7 @@ public abstract class EnumerableDefaults {
   /**
    * Projects each element of a sequence into a new form.
    */
-  public static <TSource, TResult> Enumerable<TResult> select(
+  public static <TSource, TResult extends @Nullable Object> Enumerable<TResult> select(
       final Enumerable<TSource> source,
       final Function1<TSource, TResult> selector) {
     if (selector == Functions.identitySelector()) {
@@ -3511,7 +3506,7 @@ public abstract class EnumerableDefaults {
    * Projects each element of a sequence into a new
    * form by incorporating the element's index.
    */
-  public static <TSource, TResult> Enumerable<TResult> select(
+  public static <TSource, TResult extends @Nullable Object> Enumerable<TResult> select(
       final Enumerable<TSource> source,
       final Function2<TSource, Integer, TResult> selector) {
     return new AbstractEnumerable<TResult>() {
@@ -3550,7 +3545,7 @@ public abstract class EnumerableDefaults {
    * {@code Enumerable<TSource>} and flattens the resulting sequences into one
    * sequence.
    */
-  public static <TSource, TResult> Enumerable<TResult> selectMany(
+  public static <TSource, TResult extends @Nullable Object> Enumerable<TResult> selectMany(
       final Enumerable<TSource> source,
       final Function1<TSource, Enumerable<TResult>> selector) {
     return new AbstractEnumerable<TResult>() {
@@ -3596,7 +3591,7 @@ public abstract class EnumerableDefaults {
    * sequence. The index of each source element is used in the
    * projected form of that element.
    */
-  public static <TSource, TResult> Enumerable<TResult> selectMany(
+  public static <TSource, TResult extends @Nullable Object> Enumerable<TResult> selectMany(
       final Enumerable<TSource> source,
       final Function2<TSource, Integer, Enumerable<TResult>> selector) {
     return new AbstractEnumerable<TResult>() {
@@ -4540,7 +4535,7 @@ public abstract class EnumerableDefaults {
     return source instanceof OrderedQueryable
         ? ((OrderedQueryable<T>) source)
         : new EnumerableOrderedQueryable<>(
-            source, (Class) Object.class, requireNonNull(null, "null"), null);
+            source, (Class) Object.class, Linq4j.DEFAULT_PROVIDER, null);
   }
 
   /** Default implementation of {@link ExtendedEnumerable#into(Collection)}. */
@@ -4608,6 +4603,8 @@ public abstract class EnumerableDefaults {
   static class HashTableWithNullSafeKeySet<TKey, TNsKey, TData> {
     final Lookup<TKey, TData> lookup;
     final Set<Wrapped<TNsKey>> nullSafeKeySet;
+    // null-safe keys of the rows that have a NULL value on the not null-safe key
+    final Set<Wrapped<TNsKey>> nullSafeKeySetOfNullKeyRows;
     final EqualityComparer<TNsKey> nullSafeComparer;
     // whether the build side is empty set
     final boolean buildSideIsEmpty;
@@ -4615,9 +4612,11 @@ public abstract class EnumerableDefaults {
     private HashTableWithNullSafeKeySet(
         Lookup<TKey, TData> lookup,
         Set<Wrapped<TNsKey>> nullSafeKeySet,
+        Set<Wrapped<TNsKey>> nullSafeKeySetOfNullKeyRows,
         EqualityComparer<TNsKey> nullSafeComparer) {
       this.lookup = lookup;
       this.nullSafeKeySet = nullSafeKeySet;
+      this.nullSafeKeySetOfNullKeyRows = nullSafeKeySetOfNullKeyRows;
       this.nullSafeComparer = nullSafeComparer;
       this.buildSideIsEmpty = lookup.isEmpty();
     }
@@ -4633,6 +4632,7 @@ public abstract class EnumerableDefaults {
               ? new HashMap<>()
               : new WrapMap<>(() -> new HashMap<Wrapped<TKey>, List<TData>>(), comparer);
       Set<Wrapped<TNsKey>> nullSafeKeySet = new HashSet<>();
+      Set<Wrapped<TNsKey>> nullSafeKeySetOfNullKeyRows = new HashSet<>();
       nullSafeComparer = nullSafeComparer == null ? Functions.identityComparer() : nullSafeComparer;
 
       try (Enumerator<TData> enumerator = data.enumerator()) {
@@ -4641,17 +4641,28 @@ public abstract class EnumerableDefaults {
           TKey nullAwareKey = keyNullAwareSelector.apply(row);
           appendDataForKey(map, nullAwareKey, row);
           if (nullSafeKeySelector != null) {
-            TNsKey nullSafeKey = nullSafeKeySelector.apply(row);
-            nullSafeKeySet.add(Wrapped.upAs(nullSafeComparer, nullSafeKey));
+            Wrapped<TNsKey> nullSafeKey =
+                Wrapped.upAs(nullSafeComparer, nullSafeKeySelector.apply(row));
+            nullSafeKeySet.add(nullSafeKey);
+            if (nullAwareKey == null) {
+              nullSafeKeySetOfNullKeyRows.add(nullSafeKey);
+            }
           }
         }
       }
       Lookup<TKey, TData> nullAwareLookup = new LookupImpl<>(map);
-      return new HashTableWithNullSafeKeySet<>(nullAwareLookup, nullSafeKeySet, nullSafeComparer);
+      return new HashTableWithNullSafeKeySet<>(nullAwareLookup, nullSafeKeySet,
+          nullSafeKeySetOfNullKeyRows, nullSafeComparer);
     }
 
     public boolean containsNullSafeKey(TNsKey key) {
       return nullSafeKeySet.contains(Wrapped.upAs(nullSafeComparer, key));
+    }
+
+    /** Returns whether a row with the given null-safe keys has a NULL value
+     * on the not null-safe key. */
+    public boolean containsNullKeyRow(TNsKey key) {
+      return nullSafeKeySetOfNullKeyRows.contains(Wrapped.upAs(nullSafeComparer, key));
     }
   }
 
@@ -4887,8 +4898,7 @@ public abstract class EnumerableDefaults {
    * @param <F> source element type
    * @param <T> element type
    */
-  @HasQualifierParameter(Nullable.class)
-  static class CastingEnumerator<F extends @PolyNull Object, @PolyNull T extends @PolyNull Object>
+  static class CastingEnumerator<F extends @Nullable Object, T extends @Nullable Object>
       implements Enumerator<T> {
     private final Enumerator<F> enumerator;
     private final Class<T> clazz;
@@ -4959,13 +4969,12 @@ public abstract class EnumerableDefaults {
       this.comparer = comparer;
     }
 
-    @Override public Set<Entry<@KeyFor("this") K, V>> entrySet() {
+    @Override public Set<Entry<K, V>> entrySet() {
       return new WrapMapEntrySet();
     }
 
     /** EntrySet for {@link WrapMap}. */
-    private class WrapMapEntrySet extends AbstractSet<Entry<@KeyFor("this") K, V>> {
-      @SuppressWarnings("override.return.invalid")
+    private class WrapMapEntrySet extends AbstractSet<Entry<K, V>> {
       @Override public Iterator<Entry<K, V>> iterator() {
         final Iterator<Entry<Wrapped<K>, V>> iterator =
             map.entrySet().iterator();
@@ -4991,25 +5000,27 @@ public abstract class EnumerableDefaults {
       }
     }
 
-    @SuppressWarnings("contracts.conditional.postcondition.not.satisfied")
+    @SuppressWarnings("NullAway")
     @Override public boolean containsKey(@Nullable Object key) {
       return map.containsKey(wrap((K) key));
     }
 
-    @Pure
     private Wrapped<K> wrap(K key) {
       return Wrapped.upAs(comparer, key);
     }
 
+    // Map.get and Map.remove take a nullable key, and wrapping one throws, which is what
+    // this map did before it was annotated
+    @SuppressWarnings("NullAway")
     @Override public @Nullable V get(@Nullable Object key) {
       return map.get(wrap((K) key));
     }
 
-    @SuppressWarnings("contracts.postcondition.not.satisfied")
     @Override public @Nullable V put(K key, V value) {
       return map.put(wrap(key), value);
     }
 
+    @SuppressWarnings("NullAway")
     @Override public @Nullable V remove(@Nullable Object key) {
       return map.remove(wrap((K) key));
     }
@@ -5091,7 +5102,6 @@ public abstract class EnumerableDefaults {
     private boolean remainingLeft;
     private TResult current = (TResult) DUMMY;
 
-    @SuppressWarnings("method.invocation.invalid")
     MergeJoinEnumerator(Enumerable<TSource> leftEnumerable,
         Enumerable<TInner> rightEnumerable,
         Function1<TSource, TKey> outerKeySelector,
@@ -5128,11 +5138,11 @@ public abstract class EnumerableDefaults {
     }
 
     /** Returns whether the left enumerator was successfully advanced to the next
-     * element, and it does not have a null key (except for LEFT join, that needs to process
-     * all elements from left. */
+     * element, and it does not have a null key (except for LEFT and ANTI joins, which need to
+     * process all elements from left). */
     private boolean leftMoveNext() {
       return getLeftEnumerator().moveNext()
-          && (joinType == JoinType.LEFT
+          && (isLeftOrAntiJoin()
               || outerKeySelector.apply(getLeftEnumerator().current()) != null);
     }
 
@@ -5204,9 +5214,9 @@ public abstract class EnumerableDefaults {
         // iterate until finding matching keys (or ANTI join results)
         for (;;) {
           // mergeJoin assumes inputs sorted in ascending order with nulls last,
-          // if we reach a null key, we are done.
+          // if we reach a null key, there are no more matches.
           if (leftKey == null || rightKey == null) {
-            if (joinType == JoinType.LEFT || (joinType == JoinType.ANTI && leftKey != null)) {
+            if (isLeftOrAntiJoin()) {
               // all remaining items in left are results for left/anti join
               remainingLeft = true;
               return true;
@@ -5234,7 +5244,8 @@ public abstract class EnumerableDefaults {
               results =
                   new CartesianProductJoinEnumerator<>(resultSelector,
                       Linq4j.enumerator(lefts),
-                      Linq4j.enumerator(Collections.singletonList(null)));
+                      Linq4j.enumerator(
+                          Collections.singletonList(null)));
               return true;
             }
             if (!getLeftEnumerator().moveNext()) {
@@ -5289,9 +5300,10 @@ public abstract class EnumerableDefaults {
               : new CartesianProductJoinEnumerator<>(resultSelector, Linq4j.enumerator(lefts),
                   Linq4j.enumerator(rights));
         } else {
-          // we must verify the non equi-join predicate, use nested loop join for that
+          // we must verify the non equi-join predicate, use nested loop join for that.
+          // Merge join generates no nulls on the left, so the optimized variant applies.
           results =
-              nestedLoopJoin(Linq4j.asEnumerable(lefts),
+              nestedLoopJoinOptimized(Linq4j.asEnumerable(lefts),
                   Linq4j.asEnumerable(rights), extraPredicate, resultSelector,
                   joinType).enumerator();
         }
@@ -5307,7 +5319,8 @@ public abstract class EnumerableDefaults {
      * is over or a different key is found.
      *
      * @return {@code true} if there are still elements to be processed on the left enumerator,
-     * {@code false} otherwise (left enumerator is over or null key is found).
+     * {@code false} otherwise (left enumerator is over, or null key is found and the join
+     * is not LEFT or ANTI).
      */
     private boolean advanceLeft(TSource left, TKey leftKey) {
       lefts.clear();
@@ -5315,9 +5328,10 @@ public abstract class EnumerableDefaults {
       while (getLeftEnumerator().moveNext()) {
         left = getLeftEnumerator().current();
         TKey leftKey2 = outerKeySelector.apply(left);
-        if (leftKey2 == null && joinType != JoinType.LEFT) {
+        if (leftKey2 == null && !isLeftOrAntiJoin()) {
           // mergeJoin assumes inputs sorted in ascending order with nulls last,
-          // if we reach a null key, we are done (except LEFT join, that needs to process LHS fully)
+          // if we reach a null key, we are done (except LEFT and ANTI joins, which
+          // process LHS fully)
           break;
         }
         if (!compareEquals(leftKey, leftKey2)) {
@@ -5424,6 +5438,30 @@ public abstract class EnumerableDefaults {
     }
   }
 
+  /** Compares merge join keys, optionally rejecting equal keys containing NULL fields.
+   * Checks fields only after comparing keys, so unequal keys retain their sort order. */
+  public static <T> int compareObjectsNullsLastForMergeJoin(@Nullable T v0,
+      @Nullable T v1, Comparator<? super T> comparator,
+      @Nullable Predicate1<? super T> containsNull) {
+    if (v0 == null && v1 == null) {
+      throw new BothValuesAreNullException();
+    }
+    if (v0 == null) {
+      return 1;
+    }
+    if (v1 == null) {
+      return -1;
+    }
+    final int c = comparator.compare(v0, v1);
+    // Equal keys have matching NULL fields, so checking one side is enough.
+    if (c == 0 && containsNull != null && containsNull.apply(v0)) {
+      // A ROW containing NULL cannot match: use the same signal as two NULL keys
+      // so merge join advances without emitting a match.
+      throw new BothValuesAreNullException();
+    }
+    return c;
+  }
+
   public static int compareNullsLastForMergeJoin(@Nullable Comparable v0, @Nullable Comparable v1) {
     return compareNullsLastForMergeJoin(v0, v1, null);
   }
@@ -5454,7 +5492,7 @@ public abstract class EnumerableDefaults {
 
     @SuppressWarnings("unchecked")
     CartesianProductJoinEnumerator(Function2<TOuter, @Nullable TInner, TResult> resultSelector,
-        Enumerator<TOuter> outer, Enumerator<TInner> inner) {
+        Enumerator<TOuter> outer, Enumerator<? extends @Nullable TInner> inner) {
       super(ImmutableList.of((Enumerator<Object>) outer, (Enumerator<Object>) inner));
       this.resultSelector = resultSelector;
     }

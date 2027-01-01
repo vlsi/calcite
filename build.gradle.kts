@@ -25,9 +25,24 @@ import com.github.vlsi.gradle.properties.dsl.props
 import com.github.vlsi.gradle.release.RepositoryType
 import de.thetaphi.forbiddenapis.gradle.CheckForbiddenApis
 import de.thetaphi.forbiddenapis.gradle.CheckForbiddenApisExtension
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import net.ltgt.gradle.errorprone.errorprone
 import org.apache.calcite.buildtools.asmchecker.AsmCheckerTask
 import org.apache.calcite.buildtools.buildext.dsl.ParenthesisBalancer
+import org.gradle.api.artifacts.transform.CacheableTransform
+import org.gradle.api.artifacts.transform.InputArtifact
+import org.gradle.api.artifacts.transform.TransformAction
+import org.gradle.api.artifacts.transform.TransformOutputs
+import org.gradle.api.artifacts.transform.TransformParameters
+import org.gradle.api.artifacts.type.ArtifactTypeDefinition
+import org.gradle.api.attributes.Attribute
+import org.gradle.api.file.FileSystemLocation
+import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 
 plugins {
@@ -42,7 +57,6 @@ plugins {
     calcite.buildext
     jacoco
     id("jacoco-report-aggregation")
-    id("org.checkerframework") apply false
     id("com.github.autostyle")
     id("org.nosphere.apache.rat")
     id("com.github.spotbugs")
@@ -74,13 +88,82 @@ tasks.wrapper {
     distributionType = Wrapper.DistributionType.BIN
 }
 
+val jspecifyJava8Compatible =
+    Attribute.of("org.apache.calcite.jspecify-java8-compatible", Boolean::class.javaObjectType)
+
+/** Removes the Java 9-only MODULE target from JSpecify's @NullMarked annotation. Workaround for https://github.com/jspecify/jspecify/issues/795 */
+@CacheableTransform
+abstract class JSpecifyJava8Transform : TransformAction<TransformParameters.None> {
+    @get:InputArtifact
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val inputArtifact: Provider<FileSystemLocation>
+
+    override fun transform(outputs: TransformOutputs) {
+        val input = inputArtifact.get().asFile
+        if (input.length() > 64_000L ||
+            !ZipFile(input).use { it.getEntry("org/jspecify/annotations/NullMarked.class") != null }) {
+            outputs.file(input)
+            return
+        }
+        val output = outputs.file(input.name)
+        ZipInputStream(input.inputStream().buffered()).use { source ->
+            ZipOutputStream(output.outputStream().buffered()).use { destination ->
+                while (true) {
+                    val entry = source.nextEntry ?: break
+                    destination.putNextEntry(ZipEntry(entry.name))
+                    if (!entry.isDirectory) {
+                        val bytes = source.readBytes()
+                        destination.write(
+                            if (entry.name == "org/jspecify/annotations/NullMarked.class") {
+                                bytes.replaceModuleTarget()
+                            } else bytes
+                        )
+                    }
+                    destination.closeEntry()
+                    source.closeEntry()
+                }
+            }
+        }
+    }
+
+    private fun ByteArray.replaceModuleTarget(): ByteArray {
+        fun utf8Entry(value: String): ByteArray {
+            val bytes = value.toByteArray(Charsets.US_ASCII)
+            return byteArrayOf(1, 0, bytes.size.toByte()) + bytes
+        }
+
+        val module = utf8Entry("MODULE")
+        val method = "METHOD".toByteArray(Charsets.US_ASCII)
+        val signature = utf8Entry("Ljava/lang/annotation/ElementType;") + module
+        val offset = (0..(size - signature.size)).singleOrNull { index ->
+            signature.indices.all { offset -> this[index + offset] == signature[offset] }
+        } ?: return this
+        return copyOf().also {
+            method.copyInto(it, offset + signature.size - method.size)
+        }
+    }
+}
+
+fun DependencyHandler.registerJSpecifyJava8Transform() {
+    attributesSchema {
+        attribute(jspecifyJava8Compatible)
+    }
+    artifactTypes.getByName(ArtifactTypeDefinition.JAR_TYPE)
+        .attributes.attribute(jspecifyJava8Compatible, false)
+    registerTransform(JSpecifyJava8Transform::class) {
+        from.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ArtifactTypeDefinition.JAR_TYPE)
+            .attribute(jspecifyJava8Compatible, false)
+        to.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ArtifactTypeDefinition.JAR_TYPE)
+            .attribute(jspecifyJava8Compatible, true)
+    }
+}
+
 fun reportsForHumans() = !(System.getenv()["CI"]?.toBoolean() ?: false)
 
 val lastEditYear by extra(lastEditYear())
 
 // Do not enable spotbugs by default. Execute it only when -Pspotbugs is present
 val enableSpotBugs = props.bool("spotbugs")
-val enableCheckerframework by props()
 val enableErrorprone by props()
 val enableDependencyAnalysis by props()
 val enableJacoco by props()
@@ -116,6 +199,24 @@ val hepLargePlanModeTestIncludes = mapOf(
         "**/org/apache/calcite/adapter/tpch/TpchTest.class",
         "**/org/apache/calcite/sql2rel/TpcdsSqlToRelTest.class"
     )
+)
+
+// Narrow calcite.model.classes.allowed values for tests tagged @Tag("modelClassLoading").
+// Default `test` tasks run with the production default (empty allowlist).
+val modelClassLoadingAllowlist = mapOf(
+    ":core" to "org.apache.calcite.,org.hsqldb.,java.lang.Math",
+    ":arrow" to "org.apache.calcite.adapter.arrow.",
+    ":cassandra" to "org.apache.calcite.adapter.cassandra.",
+    ":druid" to "org.apache.calcite.adapter.druid.",
+    ":example:csv" to "org.apache.calcite.adapter.csv.",
+    ":file" to "org.apache.calcite.adapter.file.",
+    ":innodb" to "org.apache.calcite.adapter.innodb.",
+    ":kafka" to "org.apache.calcite.adapter.kafka.",
+    ":mongodb" to "org.apache.calcite.adapter.mongodb.",
+    ":pig" to "org.apache.calcite.adapter.pig.",
+    ":plus" to "org.apache.calcite.,org.hsqldb.",
+    ":redis" to "org.apache.calcite.adapter.redis.",
+    ":splunk" to "org.apache.calcite.,org.hsqldb."
 )
 
 // Java versions prior to 1.8.0u202 have known issues that cause invalid bytecode in certain patterns
@@ -205,7 +306,121 @@ reporting {
         if (enableJacoco) {
             val jacocoAggregateTestReport by creating(JacocoCoverageReport::class) {
                 testSuiteName = "test"
+                reportTask.configure {
+                    modelClassLoadingAllowlist.keys.forEach { projectPath ->
+                        val taskProvider =
+                            project(projectPath).tasks.named<Test>("testModelClassLoading")
+                        dependsOn(taskProvider)
+                        executionData.from(
+                            taskProvider.map {
+                                it.extensions.getByType<JacocoTaskExtension>().destinationFile!!
+                            }
+                        )
+                    }
+                }
             }
+        }
+    }
+}
+
+fun Javadoc.setAggregateSources(sourceDirectories: FileTree) {
+    setSource(sourceDirectories.matching {
+        include("**/*.java")
+        exclude("**/package-info.java")
+    })
+    // Split packages must have only one annotation declaration in aggregate Javadoc.
+    // The caller supplies main sources first so they take precedence over test sources.
+    source(provider {
+        val packageInfos = linkedMapOf<String, File>()
+        sourceDirectories.matching { include("**/package-info.java") }.visit {
+            if (!isDirectory) {
+                packageInfos.putIfAbsent(relativePath.pathString, file)
+            }
+        }
+        packageInfos.values
+    })
+}
+
+val javadocProjects = subprojects.map { it.path } - setOf(":bom", ":example", ":release")
+val javadocInputsFeature = "javadoc-inputs"
+val javadocSourceSet = Attribute.of("org.apache.calcite.javadoc.source-set", String::class.java)
+
+val javadocInputProjects = configurations.dependencyScope("javadocInputProjects") {
+    javadocProjects.forEach { path ->
+        val dependency = project.dependencies.project(path = path)
+        dependency.capabilities {
+            requireFeature(javadocInputsFeature)
+        }
+        dependencies.add(dependency)
+    }
+}
+
+fun Configuration.javadocSourcesAttributes(sourceSet: String) {
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.VERIFICATION))
+        attribute(VerificationType.VERIFICATION_TYPE_ATTRIBUTE, objects.named("javadoc-sources"))
+        attribute(javadocSourceSet, sourceSet)
+    }
+}
+
+fun Configuration.javadocClasspathAttributes(sourceSet: String) {
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_API))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.CLASSES))
+        attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
+        attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 8)
+        attribute(javadocSourceSet, sourceSet)
+    }
+}
+
+fun javadocSources(configurationName: String, sourceSet: String) =
+    configurations.resolvable(configurationName) {
+        extendsFrom(javadocInputProjects.get())
+        javadocSourcesAttributes(sourceSet)
+    }
+
+fun javadocClasspath(configurationName: String, sourceSet: String) =
+    configurations.resolvable(configurationName) {
+        extendsFrom(javadocInputProjects.get())
+        javadocClasspathAttributes(sourceSet)
+        attributes.attribute(jspecifyJava8Compatible, true)
+    }
+
+val javadocMainSources = javadocSources("javadocMainSources", SourceSet.MAIN_SOURCE_SET_NAME)
+val javadocTestSources = javadocSources("javadocTestSources", SourceSet.TEST_SOURCE_SET_NAME)
+val javadocMainClasspath = javadocClasspath("javadocMainClasspath", SourceSet.MAIN_SOURCE_SET_NAME)
+val javadocTestClasspath = javadocClasspath("javadocTestClasspath", SourceSet.TEST_SOURCE_SET_NAME)
+
+dependencies {
+    registerJSpecifyJava8Transform()
+}
+
+if (enableMavenLocal) {
+    repositories.mavenLocal()
+}
+
+fun Project.publishJavadocInputs(sourceSet: SourceSet) {
+    // The Javadoc classpath can also contain regular Java API variants.
+    val capability = "$group:$name-$javadocInputsFeature:$version"
+    val prefix = "javadoc${sourceSet.name.replaceFirstChar { it.uppercaseChar() }}"
+    configurations.consumable("${prefix}SourceElements") {
+        javadocSourcesAttributes(sourceSet.name)
+        outgoing.capability(capability)
+        val javaSources = sourceSet.allJava.sourceDirectories
+        outgoing.artifacts(provider { javaSources.files }) {
+            type = ArtifactTypeDefinition.DIRECTORY_TYPE
+            builtBy(javaSources)
+        }
+    }
+    configurations.consumable("${prefix}ClasspathElements") {
+        javadocClasspathAttributes(sourceSet.name)
+        outgoing.capability(capability)
+        extendsFrom(configurations.getByName(sourceSet.compileClasspathConfigurationName))
+        val classes = sourceSet.output.classesDirs
+        outgoing.artifacts(provider { classes.files }) {
+            type = ArtifactTypeDefinition.JVM_CLASS_DIRECTORY
+            builtBy(classes)
         }
     }
 }
@@ -214,28 +429,17 @@ val javadocAggregate by tasks.registering(Javadoc::class) {
     group = JavaBasePlugin.DOCUMENTATION_GROUP
     description = "Generates aggregate javadoc for all the artifacts"
 
-    val sourceSets = subprojects
-        .mapNotNull { it.extensions.findByType<SourceSetContainer>() }
-        .filter { it.names.contains("main") }
-        .map { it.named("main") }
-
-    classpath = files(sourceSets.map { set -> set.map { it.output + it.compileClasspath } })
-    setSource(sourceSets.map { set -> set.map { it.allJava } })
+    classpath = files(javadocMainClasspath)
+    setAggregateSources(files(javadocMainSources).asFileTree)
     setDestinationDir(file(layout.buildDirectory.get().file("docs/javadocAggregate")))
 }
 
-/** Similar to {@link #javadocAggregate} but includes tests.
- * CI uses this target to validate javadoc (e.g. checking for broken links). */
+/** Generates aggregate Javadoc for main and test sources. */
 val javadocAggregateIncludingTests by tasks.registering(Javadoc::class) {
-    description = "Generates aggregate javadoc for all the artifacts"
+    description = "Generates aggregate javadoc including test sources"
 
-    val sourceSets = subprojects
-        .filter { it.name != "bom" }
-        .mapNotNull { it.extensions.findByType<SourceSetContainer>() }
-        .flatMap { listOf(it.named("main"), it.named("test")) }
-
-    classpath = files(sourceSets.map { set -> set.map { it.output + it.compileClasspath } })
-    setSource(sourceSets.map { set -> set.map { it.allJava } })
+    classpath = files(javadocMainClasspath, javadocTestClasspath)
+    setAggregateSources(files(javadocMainSources).asFileTree + files(javadocTestSources).asFileTree)
     setDestinationDir(file(layout.buildDirectory.get().file("docs/javadocAggregateIncludingTests")))
 }
 
@@ -261,33 +465,12 @@ val sqllineClasspath by configurations.creating {
     }
 }
 
-@CacheableRule
-abstract class AddDependenciesRule @Inject constructor(val dependencies: List<String>) : ComponentMetadataRule {
-    override fun execute(context: ComponentMetadataContext) {
-        listOf("compile", "runtime").forEach { base ->
-            context.details.withVariant(base) {
-                withDependencies {
-                    dependencies.forEach {
-                        add(it)
-                    }
-                }
-            }
-        }
-    }
-}
-
 dependencies {
     sqllineClasspath(platform(project(":bom")))
     sqllineClasspath(project(":testkit"))
     sqllineClasspath("sqlline:sqlline")
     for (p in adaptersForSqlline) {
         sqllineClasspath(project(p))
-    }
-
-    components {
-        for (m in dataSetsForSqlline) {
-            withModule<AddDependenciesRule>(m)
-        }
     }
 
     for (m in dataSetsForSqlline) {
@@ -584,6 +767,14 @@ allprojects {
     }
 
     plugins.withType<JavaPlugin> {
+        configurations.configureEach {
+            if (isCanBeResolved && !isCanBeConsumed) {
+                attributes.attribute(jspecifyJava8Compatible, true)
+            }
+        }
+        dependencies {
+            registerJSpecifyJava8Transform()
+        }
         configure<JavaPluginExtension> {
             sourceCompatibility = JavaVersion.VERSION_1_8
             targetCompatibility = JavaVersion.VERSION_1_8
@@ -601,6 +792,10 @@ allprojects {
             mavenCentral()
         }
         val sourceSets: SourceSetContainer by project
+        if (path in javadocProjects) {
+            publishJavadocInputs(sourceSets["main"])
+            publishJavadocInputs(sourceSets["test"])
+        }
 
         apply(plugin = "de.thetaphi.forbiddenapis")
         apply(plugin = "maven-publish")
@@ -643,8 +838,10 @@ allprojects {
                         replace("junit5: Assert.fail", "org.junit.Assert.fail", "org.junit.jupiter.api.Assertions.fail")
                     }
                     replaceRegex("side by side comments", "(\n\\s*+[*]*+/\n)(/[/*])", "\$1\n\$2")
-                    replaceRegex("jsr305 nullable -> checkerframework", "javax\\.annotation\\.Nullable", "org.checkerframework.checker.nullness.qual.Nullable")
-                    replaceRegex("jsr305 nonnull -> checkerframework", "javax\\.annotation\\.Nonnull", "org.checkerframework.checker.nullness.qual.NonNull")
+                    replaceRegex("jsr305 nullable -> jspecify", "javax\\.annotation\\.Nullable", "org.jspecify.annotations.Nullable")
+                    replaceRegex("jsr305 nonnull -> jspecify", "javax\\.annotation\\.Nonnull", "org.jspecify.annotations.NonNull")
+                    replaceRegex("checkerframework nullable -> jspecify", "org\\.checkerframework\\.checker\\.nullness\\.qual\\.Nullable", "org.jspecify.annotations.Nullable")
+                    replaceRegex("checkerframework nonnull -> jspecify", "org\\.checkerframework\\.checker\\.nullness\\.qual\\.NonNull", "org.jspecify.annotations.NonNull")
                     importOrder(
                         "org.apache.calcite.",
                         "org.apache.",
@@ -664,7 +861,8 @@ allprojects {
                         "static java",
                         "static "
                     )
-                    removeUnusedImports()
+                    // Autostyle's default requires additional jdk.compiler exports on modern JDKs.
+                    removeUnusedImports("1.7")
                     replaceRegex("Avoid 2+ blank lines after package", "^package\\s+([^;]+)\\s*;\\n{3,}", "package \$1;\n\n")
                     replaceRegex("Avoid 2+ blank lines after import", "^import\\s+([^;]+)\\s*;\\n{3,}", "import \$1;\n\n")
                     indentWithSpaces(2)
@@ -777,9 +975,15 @@ allprojects {
             apply(plugin = "net.ltgt.errorprone")
             dependencies {
                 "errorprone"("com.google.errorprone:error_prone_core:${"errorprone".v}")
+                "errorprone"("com.uber.nullaway:nullaway:${"nullaway".v}")
                 "annotationProcessor"("com.google.guava:guava-beta-checker:1.0")
             }
             tasks.withType<JavaCompile>().configureEach {
+                // :ubenchmark keeps its sources in the jmh source set, and they are
+                // the module's own code just as much as a main source set is
+                val mainCode = name == "compileJava" || name == "compileJmhJava"
+                // NullAway reports every error it finds, and javac hides all but the first 100
+                options.compilerArgs.addAll(listOf("-Xmaxerrs", "10000"))
                 options.errorprone {
                     disableWarningsInGeneratedCode.set(true)
                     errorproneArgs.add("-XepExcludedPaths:.*/javacc/.*")
@@ -798,54 +1002,92 @@ allprojects {
                     )
                     // Analyze issues, and enable the check
                     disable(
+                        "AlreadyChecked",
+                        "AnnotateFormatMethod",
+                        "AssignmentExpression",
                         "BigDecimalEquals",
+                        "BooleanLiteral",
+                        "ClassInitializationDeadlock",
                         "DoNotCallSuggester",
-                        "StringSplitter"
+                        "DuplicateBranches",
+                        "EffectivelyPrivate",
+                        "EnumOrdinal",
+                        "ExposedPrivateType",
+                        "FloggerArgumentToString",
+                        "FormatStringShouldUsePlaceholders",
+                        "InlineMeInliner",
+                        "InlineMeSuggester",
+                        "IntLiteralCast",
+                        "InvalidLink",
+                        "JavaDurationGetSecondsToToSeconds",
+                        "JdkObsolete",
+                        "LabelledBreakTarget",
+                        "LenientFormatStringValidation",
+                        "ListRemoveAmbiguous",
+                        "MissingSummary",
+                        "NonApiType",
+                        "NonCanonicalType",
+                        "NotJavadoc",
+                        "RedundantControlFlow",
+                        "StaticAssignmentOfThrowable",
+                        "StringSplitter",
+                        "SuperCallToObjectMethod",
+                        "UnnecessaryMethodReference",
+                        "UnnecessaryStringBuilder",
+                        "UnsafeReflectiveConstructionCast",
+                        "UnusedMethod",
+                        "UnusedVariable"
                     )
+                    if (mainCode) {
+                        // Nullness errors must fail the build, so the annotations stay trustworthy
+                        error("NullAway")
+                        // OnlyNullMarked skips a package that forgets @NullMarked rather than
+                        // reporting it, so require every class to say which of the two it is
+                        error("RequireExplicitNullMarking")
+                        // JSpecify gives no meaning to a nullness annotation on a primitive, on
+                        // the root type of a local variable or a cast, and in the other locations
+                        // it does not recognize, so such an annotation only misleads the reader
+                        error("JSpecifyUnrecognizedAnnotationLocation")
+                        // Only @NullMarked code is analyzed, so an unannotated package is skipped
+                        // rather than assumed non-null
+                        option("NullAway:OnlyNullMarked", "true")
+                        // JSpecify semantics, including nullness of generic type arguments
+                        option("NullAway:JSpecifyMode", "true")
+                        // Shorthand for HandleWildcardGenerics, JSpecifyJDKModels and
+                        // WarnOnGenericInferenceFailure. They are spelled out below as well so it is
+                        // clear which experiments Calcite relies on
+                        option("NullAway:JSpecifyExperimental", "true")
+                        // https://github.com/uber/NullAway/wiki/Configuration#handle-wildcard-generics
+                        option("NullAway:HandleWildcardGenerics", "true")
+                        // Nullness models for the JDK, which replace the CheckerFramework stub files
+                        option("NullAway:JSpecifyJDKModels", "true")
+                        // Report the calls where NullAway cannot infer the type arguments instead of
+                        // silently assuming they are fine
+                        option("NullAway:WarnOnGenericInferenceFailure", "true")
+                        // Calcite runs its tests with assertions enabled
+                        option("NullAway:AssertsEnabled", "true")
+                        // Validate @Contract annotations rather than trusting them
+                        option("NullAway:CheckContracts", "true")
+                        // Check every override, not only the ones carrying @Override
+                        option("NullAway:ExhaustiveOverride", "true")
+                        option(
+                            "NullAway:CastToNonNullMethod",
+                            "org.apache.calcite.linq4j.Nullness.castNonNull"
+                        )
+                        // Immutables-generated code is not annotated, and Calcite does not own it
+                        option("NullAway:TreatGeneratedAsUnannotated", "true")
+                        option(
+                            "NullAway:CustomGeneratedCodeAnnotations",
+                            "org.immutables.value.Generated"
+                        )
+                    } else {
+                        // Nullness is verified in a dedicated CI job only, so a nullness problem
+                        // fails that job alone and leaves the test jobs reporting test failures
+                        disable("NullAway")
+                    }
                 }
             }
         }
-        if (enableCheckerframework) {
-            apply(plugin = "org.checkerframework")
-            dependencies {
-                "checkerFramework"("org.checkerframework:checker:${"checkerframework".v}")
-                // CheckerFramework annotations might be used in the code as follows:
-                // dependencies {
-                //     "compileOnly"("org.checkerframework:checker-qual")
-                //     "testCompileOnly"("org.checkerframework:checker-qual")
-                // }
-                if (JavaVersion.current() == JavaVersion.VERSION_1_8) {
-                    // only needed for JDK 8
-                    "checkerFrameworkAnnotatedJDK"("org.checkerframework:jdk8")
-                }
-            }
-            configure<org.checkerframework.gradle.plugin.CheckerFrameworkExtension> {
-                skipVersionCheck = true
-                // See https://checkerframework.org/manual/#introduction
-                checkers.add("org.checkerframework.checker.nullness.NullnessChecker")
-                // Below checkers take significant time and they do not provide much value :-/
-                // checkers.add("org.checkerframework.checker.optional.OptionalChecker")
-                // checkers.add("org.checkerframework.checker.regex.RegexChecker")
-                // https://checkerframework.org/manual/#creating-debugging-options-progress
-                // extraJavacArgs.add("-Afilenames")
-                extraJavacArgs.addAll(listOf("-Xmaxerrs", "10000"))
-                // Consider Java assert statements for nullness and other checks
-                extraJavacArgs.add("-AassumeAssertionsAreEnabled")
-                // https://checkerframework.org/manual/#stub-using
-                extraJavacArgs.add("-Astubs=" +
-                        fileTree("$rootDir/src/main/config/checkerframework") {
-                            include("**/*.astub")
-                        }.asPath
-                )
-                if (project.path == ":core") {
-                    extraJavacArgs.add("-AskipDefs=^org\\.apache\\.calcite\\.sql\\.parser\\.impl\\.")
-                }
-                if (project.path == ":server") {
-                    extraJavacArgs.add("-AskipDefs=^org\\.apache\\.calcite\\.sql\\.parser\\.ddl\\.")
-                }
-            }
-        }
-
         tasks {
             configureEach<Jar> {
                 manifest {
@@ -888,7 +1130,7 @@ allprojects {
                 if (werror) {
                     options.compilerArgs.add("-Werror")
                 }
-                if (enableCheckerframework) {
+                if (enableErrorprone) {
                     options.forkOptions.memoryMaximumSize = "2g"
                 }
                 excludeIntellijGenerated()
@@ -898,7 +1140,12 @@ allprojects {
                     false
                 }
                 useJUnitPlatform {
-                    excludeTags("slow")
+                    if (name != "testSlow") {
+                        excludeTags("slow")
+                    }
+                    if (project.path in modelClassLoadingAllowlist) {
+                        excludeTags("modelClassLoading")
+                    }
                 }
                 testLogging {
                     exceptionFormat = TestExceptionFormat.FULL
@@ -921,23 +1168,74 @@ allprojects {
                 passProperty("user.timezone", "UTC")
                 passProperty("calcite.avatica.version", props.string("calcite.avatica.version"))
                 passProperty("gradle.rootDir", rootDir.toString())
-                systemProperty("calcite.model.classes.allowed", "org.,java.lang.")
                 val props = System.getProperties()
                 for (e in props.propertyNames() as `java.util`.Enumeration<String>) {
+                    if (e == "calcite.model.classes.allowed") {
+                        continue
+                    }
                     if (e.startsWith("calcite.") || e.startsWith("avatica.")) {
                         passProperty(e)
                     }
                 }
+                // JVM arguments for the test JVM only, separated by spaces.
+                // CI sets the locale and the time zone here.
+                // A -D argument overrides the same property passed above.
+                project.props.string("testExtraJvmArgs").trim().takeIf { it.isNotEmpty() }?.let {
+                    jvmArgs(it.split(Regex("\\s+")))
+                }
+            }
+            fun Test.enableModelClassLoading(allowed: String) {
+                useJUnitPlatform {
+                    excludeTags.remove("modelClassLoading")
+                }
+                systemProperty(
+                    "calcite.model.classes.allowed",
+                    System.getProperty("calcite.model.classes.allowed") ?: allowed
+                )
             }
             // Cannot be moved above otherwise configure each will override
             // also the specific configurations below.
             register<Test>("testSlow") {
                 group = LifecycleBasePlugin.VERIFICATION_GROUP
                 description = "Runs the slow unit tests."
-                useJUnitPlatform() {
+                testClassesDirs = sourceSets["test"].output.classesDirs
+                classpath = sourceSets["test"].runtimeClasspath
+                useJUnitPlatform {
                     includeTags("slow")
                 }
+                modelClassLoadingAllowlist[project.path]?.let { allowed ->
+                    enableModelClassLoading(allowed)
+                }
                 jvmArgs("-Xmx6g")
+            }
+            modelClassLoadingAllowlist[project.path]?.let { allowed ->
+                val modelClassLoadingTask = register<Test>("testModelClassLoading") {
+                    group = LifecycleBasePlugin.VERIFICATION_GROUP
+                    description =
+                        "Runs tests that load classes from models with calcite.model.classes.allowed."
+                    testClassesDirs = sourceSets["test"].output.classesDirs
+                    classpath = sourceSets["test"].runtimeClasspath
+                    useJUnitPlatform {
+                        includeTags("modelClassLoading")
+                    }
+                    enableModelClassLoading(allowed)
+                    shouldRunAfter("test")
+                }
+                // "build -x test" must skip these tests too, so check does not depend on this task directly.
+                // With dependsOn instead of finalizedBy, a failure here would prevent "test" from running.
+                named<Test>("test") {
+                    finalizedBy(modelClassLoadingTask)
+                }
+                if (enableJacoco) {
+                    named<JacocoReport>("jacocoTestReport") {
+                        dependsOn(modelClassLoadingTask)
+                        executionData.from(
+                            modelClassLoadingTask.map {
+                                it.extensions.getByType<JacocoTaskExtension>().destinationFile!!
+                            }
+                        )
+                    }
+                }
             }
             register<AsmCheckerTask>("bytecodeCheck") {
                 group = LifecycleBasePlugin.VERIFICATION_GROUP
@@ -957,6 +1255,9 @@ allprojects {
                     classpath = sourceSets["test"].runtimeClasspath
                     include(includes)
                     systemProperty("calcite.hep.large.plan.mode", "true")
+                    modelClassLoadingAllowlist[project.path]?.let { allowed ->
+                        enableModelClassLoading(allowed)
+                    }
                     shouldRunAfter("test")
                 }
                 rootProject.tasks.named("testHepLargePlanMode") {

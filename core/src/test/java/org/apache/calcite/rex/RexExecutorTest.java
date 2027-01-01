@@ -136,6 +136,13 @@ class RexExecutorTest {
     });
   }
 
+  @Test void testSubstringIndexNegativeCount() {
+    checkConstant("b.c", rexBuilder ->
+        rexBuilder.makeCall(SqlLibraryOperators.SUBSTRING_INDEX,
+            rexBuilder.makeLiteral("a.b.c"), rexBuilder.makeLiteral("."),
+            rexBuilder.makeExactLiteral(BigDecimal.valueOf(-2))));
+  }
+
   /** Reduces several expressions to constants. */
   @Test void testConstant2() {
     // Same as testConstant; 10 -> 10
@@ -654,6 +661,32 @@ class RexExecutorTest {
           reducedValues);
       assertThat(reducedValues, hasSize(1));
       assertThat(reducedValues.get(0), instanceOf(RexCall.class));
+    });
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8079">[CALCITE-8079]
+   * RexBuilder.makeLiteral throws for an empty ARRAY, MAP or MULTISET</a>.
+   * An expression that evaluates to an empty array prevented the reduction of
+   * all expressions. */
+  @Test void testReduceToEmptyArray() {
+    check((rexBuilder, executor) -> {
+      final RelDataTypeFactory typeFactory = rexBuilder.getTypeFactory();
+      final RelDataType integer =
+          typeFactory.createSqlType(SqlTypeName.INTEGER);
+      final RelDataType arrayType = typeFactory.createArrayType(integer, -1);
+      final RexNode one = rexBuilder.makeLiteral(1, integer, true);
+      final RexNode array =
+          rexBuilder.makeLiteral(ImmutableList.of(1), arrayType, true);
+      final RexNode remove =
+          rexBuilder.makeCall(SqlLibraryOperators.ARRAY_REMOVE, array, one);
+      final RexNode plus =
+          rexBuilder.makeCall(SqlStdOperatorTable.PLUS, one, one);
+      final List<RexNode> reducedValues = new ArrayList<>();
+      executor.reduce(rexBuilder, ImmutableList.of(remove, plus),
+          reducedValues);
+      assertThat(reducedValues, hasToString("[ARRAY(), 2]"));
+      assertThat(reducedValues.get(0).getType(), is(remove.getType()));
     });
   }
 }

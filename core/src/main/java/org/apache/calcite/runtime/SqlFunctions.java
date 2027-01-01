@@ -17,6 +17,7 @@
 package org.apache.calcite.runtime;
 
 import org.apache.calcite.DataContext;
+import org.apache.calcite.annotations.Contract;
 import org.apache.calcite.avatica.util.ByteString;
 import org.apache.calcite.avatica.util.DateTimeUtils;
 import org.apache.calcite.avatica.util.Spaces;
@@ -74,13 +75,12 @@ import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
 import org.joou.UByte;
 import org.joou.UInteger;
 import org.joou.ULong;
 import org.joou.UShort;
 import org.joou.Unsigned;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
@@ -208,34 +208,6 @@ public class SqlFunctions {
   // Note: this variable handling is inspired by Apache Spark
   private static final int MAX_ARRAY_LENGTH = Integer.MAX_VALUE - 15;
 
-  private static final Function1<List<Object>, Enumerable<Object>> LIST_AS_ENUMERABLE =
-      a0 -> a0 == null ? Linq4j.emptyEnumerable() : Linq4j.asEnumerable(a0);
-
-  /** Like {@link #LIST_AS_ENUMERABLE}, for a collection whose struct elements
-   * are kept whole: each element is converted to an Object[] struct value. */
-  private static final Function1<List<Object>, Enumerable<@Nullable Object>>
-      STRUCT_LIST_AS_ENUMERABLE =
-          a0 -> a0 == null ? Linq4j.emptyEnumerable()
-              : Linq4j.asEnumerable(a0).<@Nullable Object>select(SqlFunctions::structValue);
-
-  /** Single NULL element, the outer-mode result for an empty or NULL
-   * collection. */
-  private static final List<@Nullable Object> SINGLE_NULL =
-      Collections.singletonList(null);
-
-  /** Like {@link #LIST_AS_ENUMERABLE}, but for outer join mode: an empty or NULL
-   * collection yields one NULL element rather than no elements. */
-  private static final Function1<List<Object>, Enumerable<@Nullable Object>>
-      OUTER_LIST_AS_ENUMERABLE =
-          a0 -> a0 == null || a0.isEmpty() ? Linq4j.asEnumerable(SINGLE_NULL)
-              : Linq4j.asEnumerable(a0);
-
-  /** Like {@link #STRUCT_LIST_AS_ENUMERABLE}, but for outer join mode. */
-  private static final Function1<List<Object>, Enumerable<@Nullable Object>>
-      OUTER_STRUCT_LIST_AS_ENUMERABLE =
-          a0 -> a0 == null || a0.isEmpty() ? Linq4j.asEnumerable(SINGLE_NULL)
-              : Linq4j.asEnumerable(a0).<@Nullable Object>select(SqlFunctions::structValue);
-
   /** Converts one element of a collection of structs to its Object[] struct
    * value. Elements arrive as List or as Object[]; null elements stay null. */
   @SuppressWarnings("rawtypes")
@@ -252,7 +224,8 @@ public class SqlFunctions {
 
   /**
    * WARNING: keep this logic as a static method. JDK 8 and 11 produce invalid bytecode when
-   * checkerframework annotations are used on static lambdas. See CALCITE-6393.
+   * type-use annotations such as {@code @Nullable} are used on static lambdas.
+   * See CALCITE-6393.
    */
   private static Enumerable<@Nullable Object[]> arrayCartesianProduct(Object[] lists) {
     final List<Enumerator<@Nullable Object>> enumerators = new ArrayList<>();
@@ -332,7 +305,8 @@ public class SqlFunctions {
 
   /** Whether the current Java version is 8 (1.8). */
   private static final boolean IS_JDK_8 =
-      System.getProperty("java.version").startsWith("1.8");
+      requireNonNull(System.getProperty("java.version"), "system property java.version")
+          .startsWith("1.8");
 
   private SqlFunctions() {
   }
@@ -1296,57 +1270,46 @@ public class SqlFunctions {
     return substring(c, clamp(s));
   }
 
-  /** SQL SUBSTRING(string FROM ... FOR ...) function. */
-  public static String substring(String c, int s, int l) {
-    int lc = c.length();
-    long e = (long) s + (long) l;
+  /** Returns the 0-based begin index of {@code SUBSTRING(value FROM s FOR l)}
+   * for a value of length {@code lc}. */
+  private static int substringBegin(int lc, long s) {
+    return (int) Math.min(Math.max(s, 1) - 1, lc);
+  }
+
+  /** Returns the 0-based end index (exclusive) of
+   * {@code SUBSTRING(value FROM s FOR l)} for a value of length {@code lc}.
+   * It is never less than {@link #substringBegin}. */
+  private static int substringEnd(int lc, long s, long l) {
     if (l < 0) {
       throw RESOURCE.illegalNegativeSubstringLength().ex();
     }
-    // Prevent overflow in addition
-    if (s > lc || e < 1L) {
-      return "";
+    if (s < 1) {
+      // Remove the positions before 1; s <= 0 and l >= 0, so s + l cannot overflow
+      l = Math.max(s + l, 1) - 1;
+      s = 1;
     }
-    final int s0 = Math.max(s - 1, 0);
-    final long e0 = Math.min(e - 1, (long) lc);
-    // We know that e0 cannot exceed Integer.MAX_VALUE, since it's smaller than lc
-    return c.substring(s0, (int) e0);
+    if (s > lc) {
+      return lc;
+    }
+    return (int) (s - 1 + Math.min(l, lc - s + 1));
+  }
+
+  /** SQL SUBSTRING(string FROM ... FOR ...) function. */
+  public static String substring(String c, long s, long l) {
+    final int lc = c.length();
+    return c.substring(substringBegin(lc, s), substringEnd(lc, s, l));
+  }
+
+  public static String substring(String c, int s, int l) {
+    return substring(c, (long) s, (long) l);
   }
 
   public static String substring(String c, int s, long l) {
-    if (s < 0) {
-      if (l > 0 && l + s > 0) {
-        l += s;
-        return substring(c, 0, l);
-      }
-    }
-    int l0 = clamp(l);
-    return SqlFunctions.substring(c, s, l0);
+    return substring(c, (long) s, l);
   }
 
   public static String substring(String c, long s, int l) {
-    if (s < 0) {
-      s += l;
-      if (s > 0) {
-        return substring(c, 0, s);
-      } else {
-        return "";
-      }
-    }
-    int s0 = clamp(s);
-    return SqlFunctions.substring(c, s0, l);
-  }
-
-  public static String substring(String c, long s, long l) {
-    if (s < 0) {
-      if (l > 0) {
-        l += s;
-        return substring(c, 0, clamp(l));
-      }
-    }
-    int s0 = clamp(s);
-    int l0 = clamp(l);
-    return SqlFunctions.substring(c, s0, l0);
+    return substring(c, s, (long) l);
   }
 
   /** SQL SUBSTRING(binary FROM ...) function for binary. */
@@ -1361,19 +1324,26 @@ public class SqlFunctions {
     return c.substring(s0);
   }
 
+  public static ByteString substring(ByteString c, long s) {
+    return substring(c, clamp(s));
+  }
+
   /** SQL SUBSTRING(binary FROM ... FOR ...) function for binary. */
+  public static ByteString substring(ByteString c, long s, long l) {
+    final int lc = c.length();
+    return c.substring(substringBegin(lc, s), substringEnd(lc, s, l));
+  }
+
   public static ByteString substring(ByteString c, int s, int l) {
-    int lc = c.length();
-    int e = s + l;
-    if (l < 0) {
-      throw RESOURCE.illegalNegativeSubstringLength().ex();
-    }
-    if (s > lc || e < 1) {
-      return ByteString.EMPTY;
-    }
-    final int s0 = Math.max(s - 1, 0);
-    final int e0 = Math.min(e - 1, lc);
-    return c.substring(s0, e0);
+    return substring(c, (long) s, (long) l);
+  }
+
+  public static ByteString substring(ByteString c, int s, long l) {
+    return substring(c, (long) s, l);
+  }
+
+  public static ByteString substring(ByteString c, long s, int l) {
+    return substring(c, s, (long) l);
   }
 
   /** SQL FORMAT_NUMBER(value, decimalOrFormat) function. */
@@ -2856,45 +2826,52 @@ public class SqlFunctions {
 
   /** SQL <code>+</code> operator applied to int values; left side may be
    * null. */
-  public static @PolyNull Integer plus(@PolyNull Integer b0, int b1) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable Integer plus(@Nullable Integer b0, int b1) {
     return b0 == null ? castNonNull(null) : (b0 + b1);
   }
 
   /** SQL <code>+</code> operator applied to int values; right side may be
    * null. */
-  public static @PolyNull Integer plus(int b0, @PolyNull Integer b1) {
+  @Contract("_, !null -> !null")
+  public static @Nullable Integer plus(int b0, @Nullable Integer b1) {
     return b1 == null ? castNonNull(null) : (b0 + b1);
   }
 
   /** SQL <code>+</code> operator applied to nullable int values. */
-  public static @PolyNull Integer plus(@PolyNull Integer b0, @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Integer plus(@Nullable Integer b0, @Nullable Integer b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : (b0 + b1);
   }
 
   /** SQL <code>+</code> operator applied to nullable long and int values. */
-  public static @PolyNull Long plus(@PolyNull Long b0, @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long plus(@Nullable Long b0, @Nullable Integer b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() + b1.longValue());
   }
 
   /** SQL <code>+</code> operator applied to nullable int and long values. */
-  public static @PolyNull Long plus(@PolyNull Integer b0, @PolyNull Long b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long plus(@Nullable Integer b0, @Nullable Long b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() + b1.longValue());
   }
 
   /** SQL <code>+</code> operator applied to BigDecimal values. */
-  public static @PolyNull BigDecimal plus(@PolyNull BigDecimal b0,
-      @PolyNull BigDecimal b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable BigDecimal plus(@Nullable BigDecimal b0,
+      @Nullable BigDecimal b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : b0.add(b1);
   }
 
   /** SQL <code>+</code> operator applied to Object values (at least one operand
    * has ANY type; either may be null). */
-  public static @PolyNull Object plusAny(@PolyNull Object b0,
-      @PolyNull Object b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Object plusAny(@Nullable Object b0,
+      @Nullable Object b1) {
     if (b0 == null || b1 == null) {
       return castNonNull(null);
     }
@@ -2906,25 +2883,29 @@ public class SqlFunctions {
     throw notArithmetic("+", b0, b1);
   }
 
-  public static @PolyNull UByte plus(@PolyNull UByte b0, @PolyNull UByte b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UByte plus(@Nullable UByte b0, @Nullable UByte b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.add(b1);
   }
 
-  public static @PolyNull UShort plus(@PolyNull UShort b0, @PolyNull UShort b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UShort plus(@Nullable UShort b0, @Nullable UShort b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.add(b1);
   }
 
-  public static @PolyNull UInteger plus(@PolyNull UInteger b0, @PolyNull UInteger b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UInteger plus(@Nullable UInteger b0, @Nullable UInteger b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.add(b1);
   }
 
-  public static @PolyNull ULong plus(@PolyNull ULong b0, @PolyNull ULong b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable ULong plus(@Nullable ULong b0, @Nullable ULong b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.add(b1);
@@ -2989,51 +2970,59 @@ public class SqlFunctions {
 
   /** SQL <code>-</code> operator applied to int values; left side may be
    * null. */
-  public static @PolyNull Integer minus(@PolyNull Integer b0, int b1) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable Integer minus(@Nullable Integer b0, int b1) {
     return b0 == null ? castNonNull(null) : (b0 - b1);
   }
 
   /** SQL <code>-</code> operator applied to int values; right side may be
    * null. */
-  public static @PolyNull Integer minus(int b0, @PolyNull Integer b1) {
+  @Contract("_, !null -> !null")
+  public static @Nullable Integer minus(int b0, @Nullable Integer b1) {
     return b1 == null ? castNonNull(null) : (b0 - b1);
   }
 
   /** SQL <code>-</code> operator applied to nullable int values. */
-  public static @PolyNull Integer minus(@PolyNull Integer b0, @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Integer minus(@Nullable Integer b0, @Nullable Integer b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : (b0 - b1);
   }
 
   /** SQL <code>-</code> operator applied to nullable long and int values. */
-  public static @PolyNull Long minus(@PolyNull Long b0, @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long minus(@Nullable Long b0, @Nullable Integer b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() - b1.longValue());
   }
 
   /** SQL <code>-</code> operator applied to nullable int and long values. */
-  public static @PolyNull Long minus(@PolyNull Integer b0, @PolyNull Long b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long minus(@Nullable Integer b0, @Nullable Long b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() - b1.longValue());
   }
 
   /** SQL <code>-</code> operator applied to nullable long and long values. */
-  public static @PolyNull Long minus(@PolyNull Long b0, @PolyNull Long b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long minus(@Nullable Long b0, @Nullable Long b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.longValue() - b1.longValue();
   }
 
   /** SQL <code>-</code> operator applied to nullable BigDecimal values. */
-  public static @PolyNull BigDecimal minus(@PolyNull BigDecimal b0,
-      @PolyNull BigDecimal b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable BigDecimal minus(@Nullable BigDecimal b0,
+      @Nullable BigDecimal b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : b0.subtract(b1);
   }
 
   /** SQL <code>-</code> operator applied to Object values (at least one operand
    * has ANY type; either may be null). */
-  public static @PolyNull Object minusAny(@PolyNull Object b0, @PolyNull Object b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Object minusAny(@Nullable Object b0, @Nullable Object b1) {
     if (b0 == null || b1 == null) {
       return castNonNull(null);
     }
@@ -3045,20 +3034,24 @@ public class SqlFunctions {
     throw notArithmetic("-", b0, b1);
   }
 
-  public static @PolyNull UByte minus(@PolyNull UByte b0, @PolyNull UByte b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UByte minus(@Nullable UByte b0, @Nullable UByte b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : b0.subtract(b1);
   }
 
-  public static @PolyNull UShort minus(@PolyNull UShort b0, @PolyNull UShort b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UShort minus(@Nullable UShort b0, @Nullable UShort b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : b0.subtract(b1);
   }
 
-  public static @PolyNull UInteger minus(@PolyNull UInteger b0, @PolyNull UInteger b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UInteger minus(@Nullable UInteger b0, @Nullable UInteger b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : b0.subtract(b1);
   }
 
   /** SQL <code>-</code> operator applied to nullable unsigned long and long values. */
-  public static @PolyNull ULong minus(@PolyNull ULong b0, @PolyNull ULong b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable ULong minus(@Nullable ULong b0, @Nullable ULong b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.subtract(b1);
@@ -3139,39 +3132,45 @@ public class SqlFunctions {
 
   /** SQL <code>/</code> operator applied to int values; left side may be
    * null. */
-  public static @PolyNull Integer divide(@PolyNull Integer b0, int b1) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable Integer divide(@Nullable Integer b0, int b1) {
     return b0 == null ? castNonNull(null) : (b0 / b1);
   }
 
   /** SQL <code>/</code> operator applied to int values; right side may be
    * null. */
-  public static @PolyNull Integer divide(int b0, @PolyNull Integer b1) {
+  @Contract("_, !null -> !null")
+  public static @Nullable Integer divide(int b0, @Nullable Integer b1) {
     return b1 == null ? castNonNull(null) : (b0 / b1);
   }
 
   /** SQL <code>/</code> operator applied to nullable int values. */
-  public static @PolyNull Integer divide(@PolyNull Integer b0,
-      @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Integer divide(@Nullable Integer b0,
+      @Nullable Integer b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : (b0 / b1);
   }
 
   /** SQL <code>/</code> operator applied to nullable long and int values. */
-  public static @PolyNull Long divide(Long b0, @PolyNull Integer b1) {
+  @Contract("_, !null -> !null")
+  public static @Nullable Long divide(Long b0, @Nullable Integer b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() / b1.longValue());
   }
 
   /** SQL <code>/</code> operator applied to nullable int and long values. */
-  public static @PolyNull Long divide(@PolyNull Integer b0, @PolyNull Long b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long divide(@Nullable Integer b0, @Nullable Long b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() / b1.longValue());
   }
 
   /** SQL <code>/</code> operator applied to BigDecimal values. */
-  public static @PolyNull BigDecimal divide(@PolyNull BigDecimal b0,
-      @PolyNull BigDecimal b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable BigDecimal divide(@Nullable BigDecimal b0,
+      @Nullable BigDecimal b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : b0.divide(b1, MathContext.DECIMAL64);
@@ -3179,8 +3178,9 @@ public class SqlFunctions {
 
   /** SQL <code>/</code> operator applied to Object values (at least one operand
    * has ANY type; either may be null). */
-  public static @PolyNull Object divideAny(@PolyNull Object b0,
-      @PolyNull Object b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Object divideAny(@Nullable Object b0,
+      @Nullable Object b1) {
     if (b0 == null || b1 == null) {
       return castNonNull(null);
     }
@@ -3202,26 +3202,30 @@ public class SqlFunctions {
         .divide(b1, RoundingMode.HALF_DOWN).longValue();
   }
 
-  public static @PolyNull UByte divide(@PolyNull UByte b0,
-      @PolyNull UByte b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UByte divide(@Nullable UByte b0,
+      @Nullable UByte b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : UByte.valueOf(b0.intValue() / b1.intValue());
   }
 
-  public static @PolyNull UShort divide(@PolyNull UShort b0,
-      @PolyNull UShort b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UShort divide(@Nullable UShort b0,
+      @Nullable UShort b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : UShort.valueOf(b0.intValue() / b1.intValue());
   }
 
-  public static @PolyNull UInteger divide(@PolyNull UInteger b0,
-      @PolyNull UInteger b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UInteger divide(@Nullable UInteger b0,
+      @Nullable UInteger b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : UInteger.valueOf(b0.longValue() / b1.longValue());
   }
 
-  public static @PolyNull ULong divide(@PolyNull ULong b0,
-      @PolyNull ULong b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable ULong divide(@Nullable ULong b0,
+      @Nullable ULong b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : ULong.valueOf(UnsignedType.toBigInteger(b0).divide(UnsignedType.toBigInteger(b1)));
   }
@@ -3293,42 +3297,49 @@ public class SqlFunctions {
 
   /** SQL <code>*</code> operator applied to int values; left side may be
    * null. */
-  public static @PolyNull Integer multiply(@PolyNull Integer b0, int b1) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable Integer multiply(@Nullable Integer b0, int b1) {
     return b0 == null ? castNonNull(null) : (b0 * b1);
   }
 
   /** SQL <code>*</code> operator applied to int values; right side may be
    * null. */
-  public static @PolyNull Integer multiply(int b0, @PolyNull Integer b1) {
+  @Contract("_, !null -> !null")
+  public static @Nullable Integer multiply(int b0, @Nullable Integer b1) {
     return b1 == null ? castNonNull(null) : (b0 * b1);
   }
 
   /** SQL <code>*</code> operator applied to nullable int values. */
-  public static @PolyNull Integer multiply(@PolyNull Integer b0,
-      @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Integer multiply(@Nullable Integer b0,
+      @Nullable Integer b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : (b0 * b1);
   }
 
-  public static @PolyNull UByte multiply(@PolyNull UByte b0,
-      @PolyNull UByte b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UByte multiply(@Nullable UByte b0,
+      @Nullable UByte b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : UByte.valueOf(b0.longValue() * b1.longValue());
   }
 
-  public static @PolyNull UShort multiply(@PolyNull UShort b0,
-      @PolyNull UShort b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UShort multiply(@Nullable UShort b0,
+      @Nullable UShort b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : UShort.valueOf(b0.intValue() * b1.intValue());
   }
 
-  public static @PolyNull UInteger multiply(@PolyNull UInteger b0,
-      @PolyNull UInteger b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable UInteger multiply(@Nullable UInteger b0,
+      @Nullable UInteger b1) {
     return (b0 == null || b1 == null) ? castNonNull(null)
         : UInteger.valueOf(b0.longValue() * b1.longValue());
   }
 
-  public static @PolyNull ULong multiply(@PolyNull ULong b0,
-      @PolyNull ULong b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable ULong multiply(@Nullable ULong b0,
+      @Nullable ULong b1) {
     if (b0 == null || b1 == null) {
       return castNonNull(null);
     }
@@ -3337,29 +3348,33 @@ public class SqlFunctions {
   }
 
   /** SQL <code>*</code> operator applied to nullable long and int values. */
-  public static @PolyNull Long multiply(@PolyNull Long b0, @PolyNull Integer b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long multiply(@Nullable Long b0, @Nullable Integer b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() * b1.longValue());
   }
 
   /** SQL <code>*</code> operator applied to nullable int and long values. */
-  public static @PolyNull Long multiply(@PolyNull Integer b0, @PolyNull Long b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Long multiply(@Nullable Integer b0, @Nullable Long b1) {
     return (b0 == null || b1 == null)
         ? castNonNull(null)
         : (b0.longValue() * b1.longValue());
   }
 
   /** SQL <code>*</code> operator applied to nullable BigDecimal values. */
-  public static @PolyNull BigDecimal multiply(@PolyNull BigDecimal b0,
-      @PolyNull BigDecimal b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable BigDecimal multiply(@Nullable BigDecimal b0,
+      @Nullable BigDecimal b1) {
     return (b0 == null || b1 == null) ? castNonNull(null) : b0.multiply(b1);
   }
 
   /** SQL <code>*</code> operator applied to Object values (at least one operand
    * has ANY type; either may be null). */
-  public static @PolyNull Object multiplyAny(@PolyNull Object b0,
-      @PolyNull Object b1) {
+  @Contract("!null, !null -> !null")
+  public static @Nullable Object multiplyAny(@Nullable Object b0,
+      @Nullable Object b1) {
     if (b0 == null || b1 == null) {
       return castNonNull(null);
     }
@@ -5470,7 +5485,8 @@ public class SqlFunctions {
    * @see #toInt(java.sql.Date, TimeZone)
    * @see #internalToDate(Integer) converse method
    */
-  public static @PolyNull Integer toIntOptional(java.sql.@PolyNull Date v) {
+  @Contract("!null -> !null")
+  public static @Nullable Integer toIntOptional(java.sql.@Nullable Date v) {
     return v == null
         ? castNonNull(null)
         : toInt(v);
@@ -5483,7 +5499,8 @@ public class SqlFunctions {
    *
    * @see #toInt(java.sql.Date, TimeZone)
    */
-  public static @PolyNull Integer toIntOptional(java.sql.@PolyNull Date v,
+  @Contract("!null, _ -> !null")
+  public static @Nullable Integer toIntOptional(java.sql.@Nullable Date v,
       TimeZone timeZone) {
     return v == null
         ? castNonNull(null)
@@ -5511,7 +5528,8 @@ public class SqlFunctions {
    * @see #toInt(java.sql.Time)
    * @see #internalToTime(Integer) converse method
    */
-  public static @PolyNull Integer toIntOptional(java.sql.@PolyNull Time v) {
+  @Contract("!null -> !null")
+  public static @Nullable Integer toIntOptional(java.sql.@Nullable Time v) {
     return v == null ? castNonNull(null) : toInt(v);
   }
 
@@ -5532,7 +5550,8 @@ public class SqlFunctions {
         : (Integer) cannotConvert(o, int.class);
   }
 
-  public static @PolyNull Integer toIntOptional(@PolyNull Object o) {
+  @Contract("!null -> !null")
+  public static @Nullable Integer toIntOptional(@Nullable Object o) {
     return o == null ? castNonNull(null) : toInt(o);
   }
 
@@ -5597,7 +5616,8 @@ public class SqlFunctions {
    * @see #toLong(Timestamp, TimeZone)
    * @see #internalToTimestamp(Long) converse method
    */
-  public static @PolyNull Long toLongOptional(@PolyNull Timestamp v) {
+  @Contract("!null -> !null")
+  public static @Nullable Long toLongOptional(@Nullable Timestamp v) {
     return v == null ? castNonNull(null) : toLong(v, LOCAL_TZ);
   }
 
@@ -5608,7 +5628,8 @@ public class SqlFunctions {
    *
    * @see #toLong(Timestamp, TimeZone)
    */
-  public static @PolyNull Long toLongOptional(@PolyNull Timestamp v,
+  @Contract("!null, _ -> !null")
+  public static @Nullable Long toLongOptional(@Nullable Timestamp v,
       TimeZone timeZone) {
     if (v == null) {
       return castNonNull(null);
@@ -5638,7 +5659,8 @@ public class SqlFunctions {
         : (Long) cannotConvert(o, long.class);
   }
 
-  public static @PolyNull Long toLongOptional(@PolyNull Object o) {
+  @Contract("!null -> !null")
+  public static @Nullable Long toLongOptional(@Nullable Object o) {
     return o == null ? castNonNull(null) : toLong(o);
   }
 
@@ -5735,7 +5757,8 @@ public class SqlFunctions {
    * @see #internalToDate(int)
    * @see #toIntOptional(java.sql.Date) converse method
    */
-  public static java.sql.@PolyNull Date internalToDate(@PolyNull Integer v) {
+  @Contract("!null -> !null")
+  public static java.sql.@Nullable Date internalToDate(@Nullable Integer v) {
     return v == null ? castNonNull(null) : internalToDate(v.intValue());
   }
 
@@ -5759,7 +5782,8 @@ public class SqlFunctions {
    * @see #internalToTime(Integer)
    * @see #toIntOptional(java.sql.Time) converse method
    */
-  public static java.sql.@PolyNull Time internalToTime(@PolyNull Integer v) {
+  @Contract("!null -> !null")
+  public static java.sql.@Nullable Time internalToTime(@Nullable Integer v) {
     return v == null ? castNonNull(null) : internalToTime(v.intValue());
   }
 
@@ -5769,7 +5793,8 @@ public class SqlFunctions {
     return DateTimeUtils.dateStringToUnixDate(s.trim());
   }
 
-  public static @PolyNull Integer toTimeWithLocalTimeZone(@PolyNull String v) {
+  @Contract("!null -> !null")
+  public static @Nullable Integer toTimeWithLocalTimeZone(@Nullable String v) {
     if (v == null) {
       return castNonNull(null);
     }
@@ -5779,7 +5804,8 @@ public class SqlFunctions {
         .getMillisOfDay();
   }
 
-  public static @PolyNull Integer toTimeWithLocalTimeZone(@PolyNull String v,
+  @Contract("!null, _ -> !null")
+  public static @Nullable Integer toTimeWithLocalTimeZone(@Nullable String v,
       TimeZone timeZone) {
     if (v == null) {
       return castNonNull(null);
@@ -5900,7 +5926,8 @@ public class SqlFunctions {
 
       final SimpleDateFormat sdf = new SimpleDateFormat(dateFormatString, Locale.ENGLISH);
       final Date date = sdf.parse(dateString, pos);
-      if (pos.getErrorIndex() >= 0 || pos.getIndex() != dateString.length()) {
+      if (date == null || pos.getErrorIndex() >= 0
+          || pos.getIndex() != dateString.length()) {
         SQLException e =
             new SQLException(
                 String.format(Locale.ROOT,
@@ -5997,7 +6024,7 @@ public class SqlFunctions {
             .maximumSize(FUNCTION_LEVEL_CACHE_MAX_SIZE.value())
             .build(CacheLoader.from(key -> key.toDateFormat(f)));
 
-    private <T> T withParser(String fmt, String timeZone,
+    private <T extends @Nullable Object> T withParser(String fmt, String timeZone,
         Function<DateFormat, T> action) {
       final DateFormat dateFormat = cache.getUnchecked(new Key(fmt, timeZone));
       return action.apply(dateFormat);
@@ -6015,7 +6042,8 @@ public class SqlFunctions {
           withParser(fmt, timeZone, parser -> parser.parse(datetime, pos));
       // Throw if either the parse was unsuccessful, or the format string did
       // not contain enough elements to parse the datetime string completely.
-      if (pos.getErrorIndex() >= 0 || pos.getIndex() != datetime.length()) {
+      if (parsed == null || pos.getErrorIndex() >= 0
+          || pos.getIndex() != datetime.length()) {
         SQLException e =
             new SQLException(
                 String.format(Locale.ROOT,
@@ -6144,7 +6172,8 @@ public class SqlFunctions {
    * @see #toLongOptional(Timestamp, TimeZone)
    * @see #toLongOptional(Timestamp) converse method
    */
-  public static java.sql.@PolyNull Timestamp internalToTimestamp(@PolyNull Long v) {
+  @Contract("!null -> !null")
+  public static java.sql.@Nullable Timestamp internalToTimestamp(@Nullable Long v) {
     return v == null ? castNonNull(null) : internalToTimestamp(v.longValue());
   }
 
@@ -6427,7 +6456,8 @@ public class SqlFunctions {
         / (1000L * 1000L)); // milli > micro > nano
   }
 
-  public static @PolyNull Long toTimestampWithLocalTimeZone(@PolyNull String v) {
+  @Contract("!null -> !null")
+  public static @Nullable Long toTimestampWithLocalTimeZone(@Nullable String v) {
     if (v == null) {
       return castNonNull(null);
     }
@@ -6437,7 +6467,8 @@ public class SqlFunctions {
         .getMillisSinceEpoch();
   }
 
-  public static @PolyNull Long toTimestampWithLocalTimeZone(@PolyNull String v,
+  @Contract("!null, _ -> !null")
+  public static @Nullable Long toTimestampWithLocalTimeZone(@Nullable String v,
       TimeZone timeZone) {
     if (v == null) {
       return castNonNull(null);
@@ -6451,7 +6482,8 @@ public class SqlFunctions {
   // Don't need shortValueOf etc. - Short.valueOf is sufficient.
 
   /** Helper for CAST(... AS VARCHAR(maxLength)). */
-  public static @PolyNull String truncate(@PolyNull String s, int maxLength) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable String truncate(@Nullable String s, int maxLength) {
     if (s == null) {
       return s;
     } else if (s.length() > maxLength) {
@@ -6462,7 +6494,8 @@ public class SqlFunctions {
   }
 
   /** Helper for CAST(... AS CHAR(maxLength)). */
-  public static @PolyNull String truncateOrPad(@PolyNull String s, int maxLength) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable String truncateOrPad(@Nullable String s, int maxLength) {
     if (s == null) {
       return s;
     } else {
@@ -6475,7 +6508,8 @@ public class SqlFunctions {
     }
   }
 
-  public static @PolyNull ByteString stringToBinary(@PolyNull String s, Charset charset) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable ByteString stringToBinary(@Nullable String s, Charset charset) {
     if (s == null) {
       return null;
     } else {
@@ -6483,7 +6517,8 @@ public class SqlFunctions {
     }
   }
 
-  public static @PolyNull ByteString byteArrayToByteString(byte @PolyNull [] bytes) {
+  @Contract("!null -> !null")
+  public static @Nullable ByteString byteArrayToByteString(byte @Nullable [] bytes) {
     if (bytes == null) {
       return null;
     } else {
@@ -6491,7 +6526,8 @@ public class SqlFunctions {
     }
   }
 
-  public static byte @PolyNull [] byteStringToByteArray(@PolyNull ByteString s) {
+  @Contract("!null -> !null")
+  public static byte @Nullable [] byteStringToByteArray(@Nullable ByteString s) {
     if (s == null) {
       return null;
     } else {
@@ -6500,7 +6536,8 @@ public class SqlFunctions {
   }
 
   /** Helper for CAST(... AS VARBINARY(maxLength)). */
-  public static @PolyNull ByteString truncate(@PolyNull ByteString s, int maxLength) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable ByteString truncate(@Nullable ByteString s, int maxLength) {
     if (s == null) {
       return s;
     } else if (s.length() > maxLength) {
@@ -6511,7 +6548,8 @@ public class SqlFunctions {
   }
 
   /** Helper for CAST(... AS BINARY(maxLength)). */
-  public static @PolyNull ByteString truncateOrPad(@PolyNull ByteString s, int maxLength) {
+  @Contract("!null, _ -> !null")
+  public static @Nullable ByteString truncateOrPad(@Nullable ByteString s, int maxLength) {
     if (s == null) {
       return s;
     } else {
@@ -7125,12 +7163,14 @@ public class SqlFunctions {
   }
 
   /** NULL &rarr; NULL, FALSE &rarr; TRUE, TRUE &rarr; FALSE. */
-  public static @PolyNull Boolean not(@PolyNull Boolean b) {
+  @Contract("!null -> !null")
+  public static @Nullable Boolean not(@Nullable Boolean b) {
     return b == null ? castNonNull(null) : !b;
   }
 
   /** Converts a JDBC array to a list. */
-  public static @PolyNull List arrayToList(final java.sql.@PolyNull Array a) {
+  @Contract("!null -> !null")
+  public static @Nullable List arrayToList(final java.sql.@Nullable Array a) {
     if (a == null) {
       return castNonNull(null);
     }
@@ -7185,7 +7225,7 @@ public class SqlFunctions {
   }
 
   /** Support the ARRAYS_ZIP function. */
-  @SuppressWarnings("argument.type.incompatible")
+  @SuppressWarnings("NullAway")
   public static List arraysZip(List... lists) {
     final int biggestCardinality = lists.length == 0
         ? 0
@@ -7336,7 +7376,7 @@ public class SqlFunctions {
       return null;
     }
     int posInt = (int) pos;
-    Object[] baseArray = baselist.toArray();
+    @Nullable Object[] baseArray = baselist.toArray();
     if (posInt == 0 || posInt >= MAX_ARRAY_LENGTH || posInt <= -MAX_ARRAY_LENGTH) {
       throw new IllegalArgumentException("The index 0 is invalid. "
           + "An index shall be either < 0 or > 0 (the first element has index 1) "
@@ -7636,7 +7676,7 @@ public class SqlFunctions {
     if (keysArray.size() != valuesArray.size()) {
       throw RESOURCE.illegalArgumentsInMapFromArraysFunc(keysArray.size(), valuesArray.size()).ex();
     }
-    final Map map = new LinkedHashMap<>();
+    final Map<@Nullable Object, @Nullable Object> map = new LinkedHashMap<>();
     for (int i = 0; i < keysArray.size(); i++) {
       map.put(keysArray.get(i), valuesArray.get(i));
     }
@@ -7645,7 +7685,7 @@ public class SqlFunctions {
 
   /** Support the MAP_FROM_ENTRIES function. */
   public static @Nullable Map mapFromEntries(List entries) {
-    final Map map = new LinkedHashMap<>();
+    final Map<@Nullable Object, @Nullable Object> map = new LinkedHashMap<>();
     for (Object entry : entries) {
       if (entry == null) {
         return null;
@@ -7660,7 +7700,7 @@ public class SqlFunctions {
    * <p>odd-indexed elements are keys and even-indexed elements are values.
    */
   public static Map map(Object... args) {
-    final Map map = new LinkedHashMap<>();
+    final Map<@Nullable Object, @Nullable Object> map = new LinkedHashMap<>();
     for (int i = 0; i < args.length; i += 2) {
       Object key = args[i];
       Object value = args[i + 1];
@@ -7708,7 +7748,7 @@ public class SqlFunctions {
 
   /** Support the STR_TO_MAP function. */
   public static Map strToMap(String string, String stringDelimiter, String keyValueDelimiter) {
-    final Map map = new LinkedHashMap();
+    final Map<String, @Nullable String> map = new LinkedHashMap<>();
     final String[] keyValues = string.split(stringDelimiter, -1);
     for (String s : keyValues) {
       String[] keyValueArray = s.split(keyValueDelimiter, 2);
@@ -7761,18 +7801,12 @@ public class SqlFunctions {
 
   /** Find the string from right to left. */
   private static int rfind(String string, String delim, int start) {
-    while (start >= 0) {
-      if (string.indexOf(delim, start) >= 0) {
-        return start;
-      }
-      start -= 1;
-    }
-    return -1;
+    return string.lastIndexOf(delim, start);
   }
 
   /** Support the SLICE function. */
   public static List slice(List list) {
-    List result = new ArrayList(list.size());
+    List<@Nullable Object> result = new ArrayList<>(list.size());
     for (Object e : list) {
       result.add(structAccess(e, 0, null));
     }
@@ -7982,6 +8016,8 @@ public class SqlFunctions {
   /**
    * Function that, given a certain List containing single-item structs (i.e. arrays / lists with
    * a single item), builds an Enumerable that returns those single items inside the structs.
+   *
+   * <p>Calcite no longer uses this function.
    */
   public static Function1<List<Object>, Enumerable<@Nullable Object>> flatList() {
     // A NULL collection unnests to no rows, like an empty one.
@@ -7991,196 +8027,242 @@ public class SqlFunctions {
   }
 
   /**
-   * Variant of {@link #flatList} for outer mode: an empty or {@code NULL}
-   * collection yields one {@code NULL} element rather than no elements.
-   */
-  public static Function1<List<Object>, Enumerable<@Nullable Object>> flatListOuter() {
-    return inputList -> inputList == null || inputList.isEmpty()
-        ? Linq4j.asEnumerable(SINGLE_NULL)
-        : Linq4j.asEnumerable(inputList)
-            .<@Nullable Object>select(v -> structAccess(v, 0, null));
-  }
-
-  /**
-   * Returns a function that, given a row containing one or more collection
-   * fields, produces an {@link Enumerable} of combined element rows using
-   * <em>zip</em> (positional pairing) semantics.
+   * Returns a function that implements the runtime of an
+   * {@link org.apache.calcite.rel.core.Uncollect}: for each input row it
+   * yields an enumerable of output rows, each holding the pass-through
+   * fields (in ascending input-index order) followed by the expanded
+   * elements of the collection fields.
    *
-   * <p>This is the standard semantics for SQL {@code UNNEST(a, b, ...)}: the
-   * i-th output row pairs element {@code a[i]} with element {@code b[i]}.
-   * Shorter collections are padded with {@code NULL}.
+   * <p>Multiple collections combine with <em>zip</em> (positional pairing)
+   * semantics: the i-th output row pairs element {@code a[i]} with element
+   * {@code b[i]}, and shorter collections are padded with {@code NULL}. This
+   * is the standard semantics for SQL {@code UNNEST(a, b, ...)}.
    *
    * <p>When {@code outer}, a row whose collections are all empty or
-   * {@code NULL} still produces one output row, with every element column set
-   * to {@code NULL}. This is the LEFT JOIN semantics of {@code Uncollect}.
+   * {@code NULL} still produces one output row, with every element column
+   * (and the ordinality column) set to {@code NULL} and the pass-through
+   * fields preserved. This is the LEFT JOIN semantics of {@code Uncollect}.
+   *
+   * @param passthroughIndices indices of the input fields to pass through,
+   *                           in ascending order
+   * @param collectionIndices  indices of the input fields that are collections,
+   *                           in the order their expansions appear in the output
+   * @param fieldCounts        output column count for each collection (-1 for a
+   *                           collection of scalars or of structs kept whole)
+   * @param inputTypes         type of elements in each unnested collection
+   *                           (SCALAR, LIST, STRUCT, or MAP)
+   * @param withOrdinality     whether to append a 1-based ORDINALITY column
+   * @param inputFieldCount    total number of fields in each input row; when 1,
+   *                           the input arrives in SCALAR row format (the row
+   *                           IS the field value)
+   * @param isOuter            if {@code true}, emit one NULL-padded row when all
+   *                           collections are null or empty (LEFT JOIN semantics);
+   *                           if {@code false}, drop the input row (INNER semantics)
    */
-  public static Function1<Object, Enumerable<ComparableList<Comparable>>> flatZip(
-      final int[] fieldCounts, final boolean withOrdinality,
-      final FlatProductInputType[] inputTypes, final boolean outer) {
-    if (fieldCounts.length == 1) {
-      if (!withOrdinality && inputTypes[0] == FlatProductInputType.SCALAR) {
-        // Simple unnest without ordinality
-        //noinspection unchecked
-        return outer ? (Function1) OUTER_LIST_AS_ENUMERABLE
-            : (Function1) LIST_AS_ENUMERABLE;
-      } else if (!withOrdinality && inputTypes[0] == FlatProductInputType.STRUCT) {
-        // A single collection of structs kept whole, without ordinality: the
-        // output row type has a single (ROW-typed) column, so PhysTypeImpl
-        // optimizes the row format down to SCALAR, under which rows are bare
-        // struct values rather than singleton lists.
-        //noinspection unchecked
-        return (Function1) (outer ? OUTER_STRUCT_LIST_AS_ENUMERABLE
-            : STRUCT_LIST_AS_ENUMERABLE);
-      } else {
-        // unnest with ordinality for a single column
-        return row -> z2(new Object[] { row }, fieldCounts, withOrdinality, inputTypes, outer);
-      }
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  public static Function1<Object, Enumerable<FlatLists.ComparableList<Comparable>>>
+      flatUncollect(
+          final int[] passthroughIndices,
+          final int[] collectionIndices, final int[] fieldCounts,
+          final FlatProductInputType[] inputTypes,
+          final boolean withOrdinality,
+          final int inputFieldCount,
+          final boolean isOuter) {
+    // Output-column width contributed by each collection (A value of -1, indicating a
+    // collection of scalars or of structs kept whole, contributes 1 output column).
+    final int[] widths = new int[collectionIndices.length];
+    int totalElemWidth = 0;
+    for (int i = 0; i < collectionIndices.length; i++) {
+      widths[i] = fieldCounts[i] < 0 ? 1 : fieldCounts[i];
+      totalElemWidth += widths[i];
     }
-    return lists -> z2((Object[]) lists, fieldCounts, withOrdinality, inputTypes, outer);
+    final int expandedOutputFieldCount = totalElemWidth + (withOrdinality ? 1 : 0);
+    final int outputFieldCount = passthroughIndices.length + expandedOutputFieldCount;
+
+    final Function1<Object, Enumerable<FlatLists.ComparableList<Comparable>>> rows =
+        flatUncollectRows(passthroughIndices, collectionIndices, inputTypes,
+            withOrdinality, inputFieldCount, isOuter, widths, totalElemWidth,
+            outputFieldCount);
+
+    if (outputFieldCount == 1) {
+      // A one-field output row type (no pass-through fields, one collection
+      // field expanding to a single column, no ordinality) makes
+      // PhysTypeImpl optimize the row format down to SCALAR, under which
+      // rows are bare values rather than singleton lists; unwrap to match.
+      // The unwrapped value need not itself be Comparable (e.g. a struct
+      // kept whole), so operate on raw types to avoid an incorrect checkcast.
+      final Function1<Object, Enumerable> scalarRows = inputRowObj -> {
+        final Enumerable rawRows = rows.apply(inputRowObj);
+        return rawRows.select(row -> requireNonNull((List) row, "row").get(0));
+      };
+      return (Function1) scalarRows;
+    }
+    return rows;
   }
 
-  /**
-   * Helper for {@link #flatZip}: unpacks each collection in {@code lists}
-   * into an enumerator and combines them using zip (positional) semantics,
-   * padding shorter collections with {@code NULL}.
-   *
-   * @param lists        one element per collection (scalar list, struct list, or map)
-   * @param fieldCounts  output column count for each collection (-1 for a collection
-   *                     of scalars or of structs kept whole)
-   * @param withOrdinality whether to append a 1-based ordinality column
-   * @param inputTypes   type of elements in each collection (SCALAR, LIST, STRUCT, or MAP)
-   * @param outer        whether to emit one all-NULL row when every collection is
-   *                     empty or NULL, rather than no rows
-   */
-  @SuppressWarnings("rawtypes")
-  private static Enumerable<FlatLists.ComparableList<Comparable>> z2(
-      Object[] lists, int[] fieldCounts, boolean withOrdinality,
-      FlatProductInputType[] inputTypes, boolean outer) {
-    final List<Enumerator<List<Comparable>>> enumerators = new ArrayList<>();
-    final int[] widths = new int[lists.length];
-    int totalFieldCount = 0;
-    for (int i = 0; i < lists.length; i++) {
-      final int fieldCount = fieldCounts[i];
-      final FlatProductInputType inputType = inputTypes[i];
-      final Object inputObject = lists[i];
-      if (inputObject == null) {
-        // A NULL collection contributes no elements, like an empty one. Under
-        // outer mode the wrapper below turns "no elements at all" into the
-        // single NULL-padded row.
-        enumerators.add(Linq4j.emptyEnumerator());
-        widths[i] = fieldCount < 0 ? 1 : fieldCount;
-        totalFieldCount += widths[i];
-        continue;
+  /** Helper for {@link #flatUncollect}; returns the row-producing function
+   * before the single-output-column unwrapping. */
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  private static Function1<Object, Enumerable<FlatLists.ComparableList<Comparable>>>
+      flatUncollectRows(
+          final int[] passthroughIndices,
+          final int[] collectionIndices,
+          final FlatProductInputType[] inputTypes,
+          final boolean withOrdinality,
+          final int inputFieldCount,
+          final boolean outer,
+          final int[] widths,
+          final int totalElemWidth,
+          final int outputFieldCount) {
+    return inputRowObj -> {
+      // When there is exactly one input field, JavaRowFormat.optimize() always
+      // picks SCALAR format, meaning inputRowObj IS the field value, not a row.
+      final List<Object> inputRow = inputFieldCount == 1
+          ? Collections.singletonList(inputRowObj)
+          : rowToList(inputRowObj);
+
+      // For outer (LEFT JOIN) semantics: if every collection is null or empty,
+      // emit one row with pass-through fields preserved and NULL for all
+      // element columns and the ordinality column.
+      if (outer) {
+        boolean allEmpty = true;
+        for (int collectionIndex : collectionIndices) {
+          if (!collectionIsNullOrEmpty(inputRow.get(collectionIndex))) {
+            allEmpty = false;
+            break;
+          }
+        }
+        if (allEmpty) {
+          final Object[] out = new Object[outputFieldCount];
+          int outCol = 0;
+          for (int i : passthroughIndices) {
+            out[outCol++] = inputRow.get(i);
+          }
+          return Linq4j.singletonEnumerable(
+              (FlatLists.ComparableList) FlatLists.of(Arrays.asList(out)));
+        }
       }
-      switch (inputType) {
-      case SCALAR:
-        @SuppressWarnings("unchecked") List<Comparable> list =
-            (List<Comparable>) inputObject;
-        enumerators.add(Linq4j.transform(Linq4j.enumerator(list), FlatLists::of));
-        widths[i] = 1;
-        break;
-      case STRUCT:
-        // A struct element kept whole occupies a single output column, like a
-        // scalar element, but its value must be converted to Object[].
-        @SuppressWarnings("unchecked") List<Object> structList =
-            (List<Object>) inputObject;
-        @SuppressWarnings("unchecked") Enumerator<List<Comparable>> structEnumerator =
-            (Enumerator) Linq4j.transform(Linq4j.enumerator(structList),
-                (Object e) -> FlatLists.ofSingle(structValue(e)));
-        enumerators.add(structEnumerator);
-        widths[i] = 1;
-        break;
-      case LIST:
-        @SuppressWarnings("unchecked") List<List<Comparable>> listList =
-            (List<List<Comparable>>) inputObject;
-        enumerators.add(Linq4j.enumerator(listList));
-        widths[i] = fieldCount;
-        break;
-      case MAP:
-        @SuppressWarnings("unchecked") Map<Comparable, Comparable> map =
-            (Map<Comparable, Comparable>) inputObject;
-        Enumerator<Map.Entry<Comparable, Comparable>> enumerator =
-            Linq4j.enumerator(map.entrySet());
-        enumerators.add(Linq4j.transform(enumerator, e -> FlatLists.of(e.getKey(), e.getValue())));
-        widths[i] = 2;
-        break;
-      default:
-        throw new IllegalArgumentException("Unknown input type: " + inputType);
+
+      // Build one enumerator per collection, in collectionIndices order.
+      final List<Enumerator<List<Comparable>>> enumerators = new ArrayList<>();
+      for (int q = 0; q < collectionIndices.length; q++) {
+        enumerators.add(
+            collectionEnumerator(inputRow.get(collectionIndices[q]), inputTypes[q]));
       }
-      totalFieldCount += (fieldCount < 0) ? 1 : fieldCount;
-    }
-    if (withOrdinality) {
-      ++totalFieldCount;
-    }
-    final int fieldCount = totalFieldCount;
-    if (!outer) {
+
+      final Enumerable<FlatLists.ComparableList<Comparable>> elemRows =
+          new AbstractEnumerable<ComparableList<Comparable>>() {
+            @Override public Enumerator<ComparableList<Comparable>> enumerator() {
+              return new ZipPaddedEnumerator(
+                  enumerators, widths, totalElemWidth + (withOrdinality ? 1 : 0),
+                  withOrdinality);
+            }
+          };
+
+      // For each element row from elemRows, prepend the pass-through input
+      // fields to produce the final output row. A field in both sets emits
+      // first its raw value and then its element columns.
       return new AbstractEnumerable<FlatLists.ComparableList<Comparable>>() {
         @Override public Enumerator<FlatLists.ComparableList<Comparable>> enumerator() {
-          return new ZipPaddedEnumerator(enumerators, widths, fieldCount, withOrdinality);
+          final Enumerator<FlatLists.ComparableList<Comparable>> elemEnum =
+              elemRows.enumerator();
+          return new Enumerator<FlatLists.ComparableList<Comparable>>() {
+            @Override public FlatLists.ComparableList<Comparable> current() {
+              final Object[] out = new Object[outputFieldCount];
+              int outIdx = 0;
+              // Pass-through fields first (in input-index order).
+              for (int i : passthroughIndices) {
+                out[outIdx++] = inputRow.get(i);
+              }
+              // Expanded element columns follow.
+              final List elemRow = elemEnum.current();
+              for (int e = 0; e < totalElemWidth; e++) {
+                out[outIdx++] = elemRow.get(e);
+              }
+              if (withOrdinality) {
+                out[outIdx] = elemRow.get(totalElemWidth);
+              }
+              return (FlatLists.ComparableList) FlatLists.of(Arrays.asList(out));
+            }
+
+            @Override public boolean moveNext() {
+              return elemEnum.moveNext();
+            }
+
+            @Override public void reset() {
+              elemEnum.reset();
+            }
+
+            @Override public void close() {
+              elemEnum.close();
+            }
+          };
         }
       };
-    }
-    @SuppressWarnings("unchecked") final FlatLists.ComparableList<Comparable> nullRow =
-        (FlatLists.ComparableList) FlatLists.of(Collections.nCopies(fieldCount, null));
-    return new AbstractEnumerable<FlatLists.ComparableList<Comparable>>() {
-      @Override public Enumerator<FlatLists.ComparableList<Comparable>> enumerator() {
-        return new DefaultIfEmptyEnumerator(
-            new ZipPaddedEnumerator(enumerators, widths, fieldCount, withOrdinality),
-            nullRow);
-      }
     };
   }
 
-  /** Enumerator that yields the rows of another enumerator, or a single
-   * default row if that enumerator yields none.
-   *
-   * <p>This is the {@code defaultIfEmpty} operation of LINQ. It implements
-   * the outer (LEFT JOIN) semantics of {@code Uncollect}, where the default
-   * row is all NULL. */
-  @SuppressWarnings("rawtypes")
-  private static class DefaultIfEmptyEnumerator
-      implements Enumerator<FlatLists.ComparableList<Comparable>> {
-    private final Enumerator<FlatLists.ComparableList<Comparable>> inner;
-    private final FlatLists.ComparableList<Comparable> defaultRow;
-    /** Whether {@link #inner} has yielded at least one row. */
-    private boolean innerMoved;
-    /** Whether {@link #defaultRow} is the row currently being returned. */
-    private boolean onDefaultRow;
-
-    DefaultIfEmptyEnumerator(
-        Enumerator<FlatLists.ComparableList<Comparable>> inner,
-        FlatLists.ComparableList<Comparable> defaultRow) {
-      this.inner = inner;
-      this.defaultRow = defaultRow;
+  /** Converts an input row (Object[], List, or scalar) to a {@link List}. */
+  @SuppressWarnings("unchecked")
+  private static List<Object> rowToList(Object rowObj) {
+    if (rowObj instanceof List) {
+      return (List<Object>) rowObj;
+    } else if (rowObj instanceof Object[]) {
+      return Arrays.asList((Object[]) rowObj);
+    } else {
+      return Collections.singletonList(rowObj);
     }
+  }
 
-    @Override public boolean moveNext() {
-      if (onDefaultRow) {
-        return false;
-      }
-      if (inner.moveNext()) {
-        innerMoved = true;
-        return true;
-      }
-      if (innerMoved) {
-        return false;
-      }
-      onDefaultRow = true;
+  /** Returns whether {@code collection} is {@code null} or empty. */
+  private static boolean collectionIsNullOrEmpty(@Nullable Object collection) {
+    if (collection == null) {
       return true;
     }
-
-    @Override public FlatLists.ComparableList<Comparable> current() {
-      return onDefaultRow ? defaultRow : inner.current();
+    if (collection instanceof Collection) {
+      return ((Collection<?>) collection).isEmpty();
     }
-
-    @Override public void reset() {
-      inner.reset();
-      innerMoved = false;
-      onDefaultRow = false;
+    if (collection instanceof Map) {
+      return ((Map<?, ?>) collection).isEmpty();
     }
+    if (collection instanceof Object[]) {
+      return ((Object[]) collection).length == 0;
+    }
+    return false;
+  }
 
-    @Override public void close() {
-      inner.close();
+  /** Creates an enumerator over element rows for a single collection field.
+   * Returns an empty enumerator for a {@code null} collection, so under outer
+   * mode the all-empty check above is what produces the NULL-padded row. */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  private static Enumerator<List<Comparable>> collectionEnumerator(
+      @Nullable Object collection, FlatProductInputType inputType) {
+    if (collection == null) {
+      return Linq4j.emptyEnumerator();
+    }
+    switch (inputType) {
+    case SCALAR:
+      return (Enumerator) Linq4j.transform(
+          Linq4j.enumerator((List) collection), FlatLists::of);
+    case STRUCT:
+      // A struct element kept whole occupies a single output column, like a
+      // scalar element, but its value must be converted to Object[].
+      return (Enumerator) Linq4j.transform(
+          Linq4j.enumerator((List) collection),
+          (Object e) -> FlatLists.ofSingle(structValue(e)));
+    case LIST:
+      final List<List<Comparable>> listColl =
+          collection instanceof Object[]
+              ? (List) Arrays.asList((Object[]) collection)
+              : (List<List<Comparable>>) collection;
+      return Linq4j.enumerator(listColl);
+    case MAP:
+      final Map<Comparable, Comparable> map = (Map<Comparable, Comparable>) collection;
+      return Linq4j.transform(
+          Linq4j.enumerator(map.entrySet()),
+          e -> FlatLists.of(e.getKey(), e.getValue()));
+    default:
+      throw new IllegalArgumentException("Unknown input type: " + inputType);
     }
   }
 
@@ -8399,7 +8481,7 @@ public class SqlFunctions {
     @Override public FlatLists.ComparableList<E> current() {
       int i = 0;
       for (Object element : (Object[]) elements) {
-        Object[] a;
+        @Nullable Object[] a;
         if (element.getClass().isArray()) {
           a = (Object[]) element;
         } else {
@@ -8429,7 +8511,7 @@ public class SqlFunctions {
     JSON_KEYS, JSON_KEYS_AND_VALUES, JSON_VALUES
   }
 
-  /** Type of argument passed into {@link #flatZip}. */
+  /** Type of argument passed into {@link #flatUncollect}. */
   public enum FlatProductInputType {
     SCALAR, LIST, MAP, STRUCT
   }

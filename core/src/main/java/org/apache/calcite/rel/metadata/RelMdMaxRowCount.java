@@ -26,6 +26,7 @@ import org.apache.calcite.rel.core.Exchange;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Intersect;
 import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Minus;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.Sample;
@@ -37,9 +38,10 @@ import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.util.Bug;
+import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.Util;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import static org.apache.calcite.rel.metadata.RelMdUtil.literalValueApproximatedByDouble;
 
@@ -160,7 +162,12 @@ public class RelMdMaxRowCount
     if (rowCount == null) {
       return null;
     }
-    return rowCount * rel.getGroupSets().size();
+    double maxRowCount = 0D;
+    for (ImmutableBitSet groupSet : rel.getGroupSets()) {
+      // The empty grouping set produces one row even when the input is empty.
+      maxRowCount += groupSet.isEmpty() ? 1D : rowCount;
+    }
+    return maxRowCount;
   }
 
   static boolean allGroupKeysAreConstant(Aggregate aggregate,
@@ -180,6 +187,13 @@ public class RelMdMaxRowCount
     Double right = mq.getMaxRowCount(rel.getRight());
     if (left == null || right == null) {
       return null;
+    }
+    if (rel.getJoinType() == JoinRelType.FULL) {
+      if (left.isInfinite() || right.isInfinite()) {
+        return Double.POSITIVE_INFINITY;
+      }
+      // With no matches, each input row is returned once, giving at most left + right rows.
+      return Math.max(left * right, left + right);
     }
     if (left < 1D && rel.getJoinType().generatesNullsOnLeft()) {
       left = 1D;

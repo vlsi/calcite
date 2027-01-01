@@ -1056,6 +1056,8 @@ ORDER BY d."deptno";
 # CorrelateUncollectOuterRule converts the LEFT correlate over an Uncollect
 # into an INNER correlate over an outer Uncollect; UnnestDecorrelateRule
 # then eliminates the correlate entirely, padding included.
+# RelDecorrelator runs before these rules, and merges the correlate into an
+# outer Uncollect itself, so with RelDecorrelator the plan is different.
 !set hep-rules "
 +CoreRules.CORRELATE_UNCOLLECT_OUTER
 +CoreRules.UNNEST_DECORRELATE"
@@ -1080,6 +1082,18 @@ ORDER BY u.x;
 !ok
 
 # The correlate is gone
+!if (use_old_decorr) {
+EnumerableSort(sort0=[$0], dir0=[ASC])
+  EnumerableCalc(expr#0..1=[{inputs}], X=[$t1])
+    EnumerableUncollect(passthrough=[{0}], collectionFields=[{0}], isOuter=[true])
+      EnumerableUnion(all=[true])
+        EnumerableCalc(expr#0=[{inputs}], expr#1=[10], expr#2=[20], expr#3=[ARRAY($t1, $t2)], EXPR$1=[$t3])
+          EnumerableValues(tuples=[[{ 0 }]])
+        EnumerableCalc(expr#0..1=[{inputs}], EXPR$1=[$t1])
+          EnumerableValues(tuples=[[{ 3, null }]])
+!plan
+!}
+!if (use_new_decorr) {
 EnumerableSort(sort0=[$0], dir0=[ASC])
   EnumerableUncollect(isOuter=[true])
     EnumerableUnion(all=[true])
@@ -1088,6 +1102,7 @@ EnumerableSort(sort0=[$0], dir0=[ASC])
       EnumerableCalc(expr#0..1=[{inputs}], EXPR$1=[$t1])
         EnumerableValues(tuples=[[{ 3, null }]])
 !plan
+!}
 
 # The same elimination for an array of single-field ROW values.
 WITH t(id, arr) AS (
@@ -1131,4 +1146,728 @@ ORDER BY u.x;
 
 !ok
 
+# Tests for [CALCITE-7608] Enhance Uncollect to support pass-through fields
+# The following rules ensure that plans use an Uncollect operator that
+# carries pass-through fields.
+!use scott
+!set hep-rules "
++CoreRules.CORRELATE_UNCOLLECT_MERGE
++CoreRules.PROJECT_MERGE
++CoreRules.PROJECT_UNCOLLECT_MERGE
++CoreRules.PROJECT_REMOVE"
+
+# Validated on Postgres by replacing COLLECT with ARRAY_AGG
+SELECT u.x, z
+FROM (
+    SELECT x, COLLECT(y) as ys
+    FROM (VALUES (1, 1), (2, 2), (1, 3)) AS t (x, y)
+    GROUP BY x) AS u,
+  UNNEST(u.ys) AS z;
++---+---+
+| X | Z |
++---+---+
+| 1 | 1 |
+| 1 | 3 |
+| 2 | 2 |
++---+---+
+(3 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}])
+  EnumerableAggregate(group=[{0}], YS=[COLLECT($1)])
+    EnumerableValues(tuples=[[{ 1, 1 }, { 2, 2 }, { 1, 3 }]])
+!plan
+
+# Lateral UNNEST with ordinality
+# Validated on Postgres by replacing COLLECT with ARRAY_AGG
+SELECT u.x, z, o
+FROM (
+    SELECT x, collect(y) as ys
+    FROM (VALUES (10, 'a'), (10, 'b'), (20, 'c')) AS t (x, y)
+    GROUP BY x) AS u,
+  UNNEST(u.ys) WITH ORDINALITY AS t(z, o);
++----+---+---+
+| X  | Z | O |
++----+---+---+
+| 10 | a | 1 |
+| 10 | b | 2 |
+| 20 | c | 1 |
++----+---+---+
+(3 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}], withOrdinality=[true])
+  EnumerableAggregate(group=[{0}], YS=[COLLECT($1)])
+    EnumerableValues(tuples=[[{ 10, 'a' }, { 10, 'b' }, { 20, 'c' }]])
+!plan
+
+# Two scalar arrays of different lengths: shorter is padded with NULL.
+# Pass-through field n is carried unchanged.
+# Validated on Postgres
+SELECT n, a, b
+FROM (SELECT 'test' AS n, ARRAY[1, 2, 3] AS arr1, ARRAY[10, 20] AS arr2) AS u,
+UNNEST(u.arr1, u.arr2) AS t(a, b);
++------+---+----+
+| N    | A | B  |
++------+---+----+
+| test | 3 |    |
+| test | 1 | 10 |
+| test | 2 | 20 |
++------+---+----+
+(3 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1, 2}])
+  EnumerableCalc(expr#0=[{inputs}], expr#1=['test'], expr#2=[1], expr#3=[2], expr#4=[3], expr#5=[ARRAY($t2, $t3, $t4)], expr#6=[10], expr#7=[20], expr#8=[ARRAY($t6, $t7)], N=[$t1], ARR1=[$t5], ARR2=[$t8])
+    EnumerableValues(tuples=[[{ 0 }]])
+!plan
+
+# Validated on Postgres
+SELECT n, b, a
+FROM (SELECT 'test' AS n, ARRAY[1, 2, 3] AS arr1, ARRAY[10, 20] AS arr2) AS u,
+UNNEST(u.arr2, u.arr1) AS t(b, a);
++------+----+---+
+| N    | B  | A |
++------+----+---+
+| test |    | 3 |
+| test | 10 | 1 |
+| test | 20 | 2 |
++------+----+---+
+(3 rows)
+
+!ok
+
+# The same collection unnested twice zipped with itself.
+# Validated on Postgres
+SELECT a, b
+FROM (SELECT ARRAY[1, 2] AS arr) AS u,
+UNNEST(u.arr, u.arr) AS t(a, b);
++---+---+
+| A | B |
++---+---+
+| 1 | 1 |
+| 2 | 2 |
++---+---+
+(2 rows)
+
+!ok
+
+# Validated on Postgres by replacing COLLECT with ARRAY_AGG
+SELECT *
+FROM (
+    SELECT x, COLLECT(y) as ys
+    FROM (VALUES (1, 1), (2, 2), (1, 3)) AS t (x, y)
+    GROUP BY x) AS u,
+  UNNEST(u.ys) AS z;
++---+--------+---+
+| X | YS     | Z |
++---+--------+---+
+| 1 | [1, 3] | 1 |
+| 1 | [1, 3] | 3 |
+| 2 | [2]    | 2 |
++---+--------+---+
+(3 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0, 1}], collectionFields=[{1}])
+  EnumerableAggregate(group=[{0}], YS=[COLLECT($1)])
+    EnumerableValues(tuples=[[{ 1, 1 }, { 2, 2 }, { 1, 3 }]])
+!plan
+
+# MAP column: each map entry produces a (KEY, VALUE) pair.
+# Pass-through field id is carried unchanged.
+# Postgres does not support UNNEST(MAP), so this is manually validated
+SELECT id, k, v
+FROM (SELECT 42 AS id, MAP['a', 1, 'b', 2] AS m) AS u,
+UNNEST(u.m) AS t(k, v);
++----+---+---+
+| ID | K | V |
++----+---+---+
+| 42 | a | 1 |
+| 42 | b | 2 |
++----+---+---+
+(2 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}])
+  EnumerableCalc(expr#0=[{inputs}], expr#1=[42], expr#2=['a'], expr#3=[1], expr#4=['b'], expr#5=[2], expr#6=[MAP($t2, $t3, $t4, $t5)], ID=[$t1], M=[$t6])
+    EnumerableValues(tuples=[[{ 0 }]])
+!plan
+
+# ARRAY of ROW: each element is a struct expanded into multiple columns.
+# Pass-through field id is carried unchanged.
+# validated on Postgres using a user-defined type for ROW
+SELECT id, a, b
+FROM (SELECT 99 AS id, ARRAY[ROW(1, 'x'), ROW(2, 'y')] AS arr) AS u,
+UNNEST(u.arr) AS t(a, b);
++----+---+---+
+| ID | A | B |
++----+---+---+
+| 99 | 1 | x |
+| 99 | 2 | y |
++----+---+---+
+(2 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}])
+  EnumerableCalc(expr#0=[{inputs}], expr#1=[99], expr#2=[1], expr#3=['x'], expr#4=[ROW($t2, $t3)], expr#5=[2], expr#6=['y'], expr#7=[ROW($t5, $t6)], expr#8=[ARRAY($t4, $t7)], ID=[$t1], ARR=[$t8])
+    EnumerableValues(tuples=[[{ 0 }]])
+!plan
+
+# LEFT JOIN UNNEST with pass-through fields
+!use hr
+
+# depts LEFT JOIN UNNEST(employees).
+# Marketing has 0 employees; the INNER comma-join drops Marketing;
+# the LEFT JOIN preserves Marketing with NULL-padded employee columns.
+# Validated on Postgres
+select d."name", e.*
+from "hr"."depts" as d
+LEFT JOIN UNNEST(d."employees") as e ON TRUE;
++-----------+-------+--------+-----------+---------+------------+
+| name      | empid | deptno | name0     | salary  | commission |
++-----------+-------+--------+-----------+---------+------------+
+| HR        |   200 |     20 | Eric      |  8000.0 |        500 |
+| Marketing |       |        |           |         |            |
+| Sales     |   100 |     10 | Bill      | 10000.0 |       1000 |
+| Sales     |   150 |     10 | Sebastian |  7000.0 |            |
++-----------+-------+--------+-----------+---------+------------+
+(4 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}], isOuter=[true])
+  EnumerableCalc(expr#0..3=[{inputs}], name=[$t1], employees=[$t2])
+    EnumerableTableScan(table=[[hr, depts]])
+!plan
+
+# depts LEFT JOIN UNNEST(employees) WITH ORDINALITY.
+# Marketing (empty employees) is preserved; its ORDINALITY is NULL.
+# Validated on Postgres
+select d."name", e.*
+from "hr"."depts" as d
+LEFT JOIN UNNEST(d."employees") WITH ORDINALITY as e ON TRUE;
++-----------+-------+--------+-----------+---------+------------+------------+
+| name      | empid | deptno | name0     | salary  | commission | ORDINALITY |
++-----------+-------+--------+-----------+---------+------------+------------+
+| HR        |   200 |     20 | Eric      |  8000.0 |        500 |          1 |
+| Marketing |       |        |           |         |            |            |
+| Sales     |   100 |     10 | Bill      | 10000.0 |       1000 |          1 |
+| Sales     |   150 |     10 | Sebastian |  7000.0 |            |          2 |
++-----------+-------+--------+-----------+---------+------------+------------+
+(4 rows)
+
+!ok
+
+# Null array tests for Uncollect.
+# INNER: rows 1 and 3 yield elements; row 2 (null array) is dropped.
+# Validated on Postgres
+SELECT u.x, z
+FROM (VALUES
+    (1, ARRAY[10, 20]),
+    (2, CAST(NULL AS INTEGER ARRAY)),
+    (3, ARRAY[30])) AS u(x, arr),
+UNNEST(u.arr) AS z;
++---+----+
+| X | Z  |
++---+----+
+| 1 | 10 |
+| 1 | 20 |
+| 3 | 30 |
++---+----+
+(3 rows)
+
+!ok
+
+# OUTER: rows 1 and 3 yield elements; row 2 (null array) yields one row with NULL z.
+# Validated on Postgres
+SELECT u.x, z
+FROM (VALUES
+    (1, ARRAY[10, 20]),
+    (2, CAST(NULL AS INTEGER ARRAY)),
+    (3, ARRAY[30])) AS u(x, arr)
+LEFT JOIN UNNEST(u.arr) AS z ON TRUE;
++---+----+
+| X | Z  |
++---+----+
+| 1 | 10 |
+| 1 | 20 |
+| 2 |    |
+| 3 | 30 |
++---+----+
+(4 rows)
+
+!ok
+
+# OUTER + ordinality: null array row is preserved with NULL element and NULL ordinality.
+# Validated on Postgres
+SELECT u.x, z, o
+FROM (VALUES
+    (1, ARRAY[10, 20]),
+    (2, CAST(NULL AS INTEGER ARRAY)),
+    (3, ARRAY[30])) AS u(x, arr)
+LEFT JOIN UNNEST(u.arr) WITH ORDINALITY AS t(z, o) ON TRUE;
++---+----+---+
+| X | Z  | O |
++---+----+---+
+| 1 | 10 | 1 |
+| 1 | 20 | 2 |
+| 2 |    |   |
+| 3 | 30 | 1 |
++---+----+---+
+(4 rows)
+
+!ok
+
+# OUTER with no pass-through column
+SELECT z
+FROM (VALUES
+    (1, ARRAY[10, 20]),
+    (2, CAST(NULL AS INTEGER ARRAY)),
+    (3, ARRAY[30])) AS u(x, arr)
+LEFT JOIN UNNEST(u.arr) AS z ON TRUE;
++----+
+| Z  |
++----+
+| 10 |
+| 20 |
+|    |
+| 30 |
++----+
+(4 rows)
+
+!ok
+
+# PRESTO conformance: UNNEST(array) AS t(col) does not expand a struct
+# element into its fields; col holds the whole struct, accessed by dot
+# notation.
+!use hr-presto
+
+# INNER comma-join: Marketing (0 employees) is dropped.
+select d."name" as dept, e.emp."name" as ename, e.emp."empid" as empid
+from "hr"."depts" as d,
+UNNEST(d."employees") as e(emp);
++-------+-----------+-------+
+| DEPT  | ENAME     | EMPID |
++-------+-----------+-------+
+| HR    | Eric      |   200 |
+| Sales | Bill      |   100 |
+| Sales | Sebastian |   150 |
++-------+-----------+-------+
+(3 rows)
+
+!ok
+EnumerableCalc(expr#0..1=[{inputs}], expr#2=[$t1.name], expr#3=[$t1.empid], DEPT=[$t0], ENAME=[$t2], EMPID=[$t3])
+  EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}], expandStructFields=[false])
+    EnumerableCalc(expr#0..3=[{inputs}], name=[$t1], employees=[$t2])
+      EnumerableTableScan(table=[[hr, depts]])
+!plan
+
+# LEFT JOIN UNNEST with a NULL struct column.
+select d."name" as dept, e.emp."name" as ename
+from "hr"."depts" as d
+LEFT JOIN UNNEST(d."employees") as e(emp) ON TRUE;
++-----------+-----------+
+| DEPT      | ENAME     |
++-----------+-----------+
+| HR        | Eric      |
+| Marketing |           |
+| Sales     | Bill      |
+| Sales     | Sebastian |
++-----------+-----------+
+(4 rows)
+
+!ok
+
+# WITH ORDINALITY: the struct column stays whole; ordinality still expands.
+select e.emp."name" as ename, e.rn
+from "hr"."depts" as d,
+UNNEST(d."employees") WITH ORDINALITY as e(emp, rn);
++-----------+----+
+| ENAME     | RN |
++-----------+----+
+| Eric      |  1 |
+| Bill      |  1 |
+| Sebastian |  2 |
++-----------+----+
+(3 rows)
+
+!ok
+EnumerableCalc(expr#0..1=[{inputs}], expr#2=[$t0.name], ENAME=[$t2], RN=[$t1])
+  EnumerableUncollect(withOrdinality=[true], expandStructFields=[false])
+    EnumerableCalc(expr#0..3=[{inputs}], employees=[$t2])
+      EnumerableTableScan(table=[[hr, depts]])
+!plan
+
+# Output a whole struct column
+select d."name" as dept, e.emp as emp
+from "hr"."depts" as d,
+UNNEST(d."employees") as e(emp);
++-------+------------------------------------+
+| DEPT  | EMP                                |
++-------+------------------------------------+
+| HR    | {200, 20, Eric, 8000.0, 500}       |
+| Sales | {100, 10, Bill, 10000.0, 1000}     |
+| Sales | {150, 10, Sebastian, 7000.0, null} |
++-------+------------------------------------+
+(3 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}], expandStructFields=[false])
+  EnumerableCalc(expr#0..3=[{inputs}], name=[$t1], employees=[$t2])
+    EnumerableTableScan(table=[[hr, depts]])
+!plan
+
+# The 3 following tests cannot be decorrelate if Uncollect does not support pass-through fields
+!use scott
+
+# Validated on PostgreSQL 14: same result.
+WITH t(id, arr) AS (
+  SELECT 1, ARRAY[10, 20] FROM (VALUES (0)) AS z(k)
+  UNION ALL
+  SELECT 2, ARRAY[30] FROM (VALUES (0)) AS z(k))
+SELECT t.id, u.x
+FROM t, UNNEST(t.arr) AS u(x);
++----+----+
+| ID | X  |
++----+----+
+|  1 | 10 |
+|  1 | 20 |
+|  2 | 30 |
++----+----+
+(3 rows)
+
+!ok
+EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}])
+  EnumerableUnion(all=[true])
+    EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[10], expr#3=[20], expr#4=[ARRAY($t2, $t3)], EXPR$0=[$t1], EXPR$1=[$t4])
+      EnumerableValues(tuples=[[{ 0 }]])
+    EnumerableCalc(expr#0=[{inputs}], expr#1=[2], expr#2=[30], expr#3=[ARRAY($t2)], EXPR$0=[$t1], EXPR$1=[$t3])
+      EnumerableValues(tuples=[[{ 0 }]])
+!plan
+
+# Validated on PostgreSQL 14: same result.
+WITH t(id, arr) AS (
+  SELECT 1, ARRAY[10, 20] FROM (VALUES (0)) AS z(k)),
+exploded AS (SELECT t.id, u.x FROM t, UNNEST(t.arr) AS u(x))
+SELECT e1.id, e1.x, e2.x
+FROM exploded AS e1 JOIN exploded AS e2 ON e1.x = e2.x;
++----+----+----+
+| ID | X  | X  |
++----+----+----+
+|  1 | 10 | 10 |
+|  1 | 20 | 20 |
++----+----+----+
+(2 rows)
+
+!ok
+EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])
+  EnumerableUncollect(passthrough=[{0}], collectionFields=[{1}])
+    EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[10], expr#3=[20], expr#4=[ARRAY($t2, $t3)], EXPR$0=[$t1], EXPR$1=[$t4])
+      EnumerableValues(tuples=[[{ 0 }]])
+  EnumerableUncollect
+    EnumerableCalc(expr#0=[{inputs}], expr#1=[10], expr#2=[20], expr#3=[ARRAY($t1, $t2)], EXPR$1=[$t3])
+      EnumerableValues(tuples=[[{ 0 }]])
+!plan
+
+# The same query is in lateral.iq. With pass-through fields the Correlate
+# disappears.
+# Validated on PostgreSQL 14 (dept replaced by inline VALUES): same result.
+select d.deptno, t.x
+from (select deptno,
+        case when deptno = 10 then array[deptno, deptno + 1] end as path
+      from dept) as d,
+lateral (select * from unnest(coalesce(d.path, array[cast(null as integer)])) as u(x)) as t
+order by d.deptno, t.x;
++--------+----+
+| DEPTNO | X  |
++--------+----+
+|     10 | 10 |
+|     10 | 11 |
+|     20 |    |
+|     30 |    |
+|     40 |    |
++--------+----+
+(5 rows)
+
+!ok
+EnumerableSort(sort0=[$0], sort1=[$1], dir0=[ASC], dir1=[ASC])
+  EnumerableUncollect(passthrough=[{0}], collectionFields=[{2}])
+    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[10], expr#5=[=($t3, $t4)], expr#6=[1], expr#7=[+($t0, $t6)], expr#8=[ARRAY($t3, $t7)], expr#9=[null:INTEGER NOT NULL ARRAY], expr#10=[CASE($t5, $t8, $t9)], expr#11=[IS NOT NULL($t10)], expr#12=[CAST($t10):INTEGER NOT NULL ARRAY NOT NULL], expr#13=[CAST($t12):INTEGER ARRAY NOT NULL], expr#14=[null:INTEGER], expr#15=[ARRAY($t14)], expr#16=[CASE($t11, $t13, $t15)], DEPTNO=[$t0], PATH=[$t10], $f2=[$t16])
+      EnumerableTableScan(table=[[scott, DEPT]])
+!plan
+
+!set hep-rules original
+
+# [CALCITE-5847] RelDecorrelator does not decorrelate a CROSS JOIN UNNEST
+# Both decorrelators remove the Correlate.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+SELECT val
+FROM (SELECT DISTINCT vals FROM (VALUES (ARRAY[2, 3])) t(vals)) tmp
+CROSS JOIN UNNEST(tmp.vals) tt(val);
++-----+
+| VAL |
++-----+
+|   2 |
+|   3 |
++-----+
+(2 rows)
+
+!ok
+!if (use_old_decorr) {
+EnumerableCalc(expr#0..1=[{inputs}], VAL=[$t1])
+  EnumerableUncollect(passthrough=[{0}], collectionFields=[{0}])
+    EnumerableCalc(expr#0=[{inputs}], expr#1=[2], expr#2=[3], expr#3=[ARRAY($t1, $t2)], VALS=[$t3])
+      EnumerableValues(tuples=[[{ 0 }]])
+!plan
+!}
+!if (use_new_decorr) {
+EnumerableUncollect
+  EnumerableCalc(expr#0=[{inputs}], expr#1=[2], expr#2=[3], expr#3=[ARRAY($t1, $t2)], VALS=[$t3])
+    EnumerableValues(tuples=[[{ 0 }]])
+!plan
+!}
+
+# Nested lateral joins. The merge of the inner Correlate gives an Uncollect
+# with pass-through fields, below the outer Correlate.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+SELECT *
+FROM (VALUES (1, ARRAY[10, 20])) AS t1(n, arr),
+LATERAL (SELECT * FROM (SELECT t1.n AS x, t1.arr AS a) AS s,
+  UNNEST(s.a) AS u(e)) AS t3;
++---+----------+---+----------+----+
+| N | ARR      | X | A        | E  |
++---+----------+---+----------+----+
+| 1 | [10, 20] | 1 | [10, 20] | 10 |
+| 1 | [10, 20] | 1 | [10, 20] | 20 |
++---+----------+---+----------+----+
+(2 rows)
+
+!ok
+
+# As above, with a Project that renames the columns.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+SELECT t1.n, t3.x2, t3.e2
+FROM (VALUES (1, ARRAY[10, 20])) AS t1(n, arr),
+LATERAL (SELECT s.x AS x2, u.e AS e2
+  FROM (SELECT t1.n AS x, t1.arr AS a) AS s,
+  UNNEST(s.a) AS u(e)) AS t3;
++---+----+----+
+| N | X2 | E2 |
++---+----+----+
+| 1 |  1 | 10 |
+| 1 |  1 | 20 |
++---+----+----+
+(2 rows)
+
+!ok
+
+# As above, with a LEFT join. For the NULL array, X is NULL.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+SELECT t1.n, t3.x, t3.e
+FROM (VALUES (1, ARRAY[10, 20]), (2, NULL)) AS t1(n, arr)
+LEFT JOIN LATERAL (SELECT * FROM (SELECT t1.n AS x, t1.arr AS a) AS s,
+  UNNEST(s.a) AS u(e)) AS t3 ON TRUE;
++---+---+----+
+| N | X | E  |
++---+---+----+
+| 1 | 1 | 10 |
+| 1 | 1 | 20 |
+| 2 |   |    |
++---+---+----+
+(3 rows)
+
+!ok
+
+# [CALCITE-8026] ClassCastException for query with Uncollect
+# The Uncollect passes the ARRAY column through, and has 8 output columns.
+# Result validated with PostgreSQL 14 and DuckDB 2.0.
+select *
+from (values (1, 2, 3, 4, 5, 6, array[10, 20])) as v(x1, x2, x3, x4, x5, x6, a),
+unnest(v.a) as u(v);
++----+----+----+----+----+----+----------+----+
+| X1 | X2 | X3 | X4 | X5 | X6 | A        | V  |
++----+----+----+----+----+----+----------+----+
+|  1 |  2 |  3 |  4 |  5 |  6 | [10, 20] | 10 |
+|  1 |  2 |  3 |  4 |  5 |  6 | [10, 20] | 20 |
++----+----+----+----+----+----+----------+----+
+(2 rows)
+
+!ok
+
+!use hr
+
+# As above, with an array of structs. The Uncollect has 7 output columns:
+# deptno, employees, and the 5 fields of each employee.
+# Result validated with DuckDB 2.0.
+select d."deptno", cardinality(d."employees") as n, e."name"
+from "hr"."depts" as d, unnest(d."employees") as e;
++--------+---+-----------+
+| deptno | N | name      |
++--------+---+-----------+
+|     10 | 2 | Bill      |
+|     10 | 2 | Sebastian |
+|     40 | 1 | Eric      |
++--------+---+-----------+
+(3 rows)
+
+!ok
+
+
+# [CALCITE-8056] Implicit type coercion is lost in the operands of a lateral
+# UNNEST. The validator casts the string S to a number in SIGN, ABS and +.
+# First, the expressions in the SELECT list.
+# Result validated with Spark 3.5.
+select sign(s) as a, abs(s) as b, s + 1 as c
+from (values ('1'), ('-2')) as t (s);
++----+-------------+----+
+| A  | B           | C  |
++----+-------------+----+
+| -1 | 2.000000000 | -1 |
+|  1 | 1.000000000 |  2 |
++----+-------------+----+
+(2 rows)
+
+!ok
+
+# The same expressions in the operands of a lateral UNNEST give the same
+# values.
+# Result validated with Spark 3.5, which writes the UNNEST as
+# LATERAL VIEW inline(arrays_zip(...)).
+select a, b, c
+from (values ('1'), ('-2')) as t (s),
+  unnest(array[sign(s)], array[abs(s)], array[s + 1]) as u (a, b, c);
++----+-------------+----+
+| A  | B           | C  |
++----+-------------+----+
+| -1 | 2.000000000 | -1 |
+|  1 | 1.000000000 |  2 |
++----+-------------+----+
+(2 rows)
+
+!ok
+
+# The operands use two columns of the left FROM item, and each operand
+# casts a string to a number (SIGN, + and *).
+# Result validated with Spark 3.5, which writes the UNNEST as
+# LATERAL VIEW inline(arrays_zip(...)).
+select a, b, c
+from (values ('1', '2'), ('-3', '4')) as t (s, n),
+  unnest(array[sign(s)], array[s + n], array[n * 2]) as u (a, b, c);
++----+-------------+---+
+| A  | B           | C |
++----+-------------+---+
+| -1 | 1.000000000 | 8 |
+|  1 | 3.000000000 | 4 |
++----+-------------+---+
+(2 rows)
+
+!ok
+
+# The cast is in an ARRAY inside the ARRAY.
+# Result validated with Spark 3.5, which writes the UNNEST as
+# LATERAL VIEW explode(...).
+select a
+from (values ('1'), ('-2')) as t (s),
+  unnest(array[array[s + 1]]) as u (a);
++------+
+| A    |
++------+
+| [-1] |
+| [2]  |
++------+
+(2 rows)
+
+!ok
+
+# The casts are in a ROW inside the ARRAY.
+# Result validated with Spark 3.5, which writes the UNNEST as
+# LATERAL VIEW inline(...).
+select a, b
+from (values ('1'), ('-2')) as t (s),
+  unnest(array[row(sign(s), s + 1)]) as u (a, b);
++----+----+
+| A  | B  |
++----+----+
+| -1 | -1 |
+|  1 |  2 |
++----+----+
+(2 rows)
+
+!ok
+
+# The second UNNEST uses A, the output of the first UNNEST. The first
+# UNNEST casts the string S to a number.
+# Result validated with Spark 3.5, which writes each UNNEST as
+# LATERAL VIEW explode(...).
+select b
+from (values ('1'), ('2')) as t (s),
+  unnest(array[s + 1]) as u (a),
+  unnest(array[a + 1]) as v (b);
++---+
+| B |
++---+
+| 3 |
+| 4 |
++---+
+(2 rows)
+
+!ok
+
+# [CALCITE-7831] CAST of an ARRAY of ROW to another ROW ARRAY type fails
+# at runtime in generated code: Cannot cast "Record1_0" to "Object[]"
+select * from unnest(cast(array[row(1)] as row(a integer) array)) as u(x);
++---+
+| X |
++---+
+| 1 |
++---+
+(1 row)
+
+!ok
+
+# Multiple fields, with a widening cast on each field
+select * from unnest(
+  cast(array[row(1, 'a'), row(2, 'b')] as row(a bigint, b varchar(5)) array))
+  as u(a, b);
++---+---+
+| A | B |
++---+---+
+| 1 | a |
+| 2 | b |
++---+---+
+(2 rows)
+
+!ok
+
+# Same cast, but the elements come from a column, not a literal
+with t(arr) as (
+  select array[row(1), row(2)] from (values (0)) as z(k))
+select u.x
+from t, unnest(cast(t.arr as row(a bigint) array)) as u(x)
+order by u.x;
++---+
+| X |
++---+
+| 1 |
+| 2 |
++---+
+(2 rows)
+
+!ok
+
+# Results validated on PostgreSQL 16.16. PostgreSQL has no anonymous
+# ROW types in casts, so named composite types are used:
+#   create type r1 as (a integer);
+#   create type r2 as (a bigint, b varchar(5));
+#   create type r3 as (a bigint);
+# Query 1:
+#   select * from unnest(cast(array[row(1)] as r1[])) as u(x);
+# Query 2:
+#   select * from unnest(
+#     cast(array[row(1, 'a'), row(2, 'b')] as r2[])) as u(a, b);
+# Query 3: PostgreSQL cannot cast record[] to r3[], so the values were
+# checked by casting each element's field after unnest:
+#   with t(arr) as (
+#     select array[row(1), row(2)]::r1[] from (values (0)) as z(k))
+#   select u.x::bigint from t, unnest(t.arr) as u(x) order by 1;
 # End unnest.iq

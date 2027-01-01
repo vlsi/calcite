@@ -19,6 +19,7 @@ package org.apache.calcite.sql;
 import org.apache.calcite.avatica.util.Casing;
 import org.apache.calcite.avatica.util.Quoting;
 import org.apache.calcite.avatica.util.TimeUnit;
+import org.apache.calcite.avatica.util.TimeUnitRange;
 import org.apache.calcite.config.CharLiteralStyle;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.linq4j.function.Experimental;
@@ -47,8 +48,7 @@ import org.apache.calcite.util.format.FormatModels;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.dataflow.qual.Pure;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -754,7 +754,6 @@ public class SqlDialect {
    * Returns whether the dialect supports character set names as part of a
    * data type, for instance {@code VARCHAR(30) CHARACTER SET `ISO-8859-1`}.
    */
-  @Pure
   public boolean supportsCharSet() {
     return true;
   }
@@ -962,6 +961,28 @@ public class SqlDialect {
     }
     // Otherwise, just return as it arrived
     return aggCall;
+  }
+
+  /**
+   * Returns the time unit of an {@code EXTRACT} call, or null if it cannot be
+   * determined.
+   *
+   * <p>Operand 0 is a {@link SqlIntervalQualifier} if the call was created by
+   * the parser, and a symbol {@link SqlLiteral} holding a {@link TimeUnitRange}
+   * if it was created by {@code RelToSqlConverter}. If it is anything else (for
+   * example, a custom time frame), returns null, and the caller should use
+   * the default unparse.
+   */
+  protected static @Nullable TimeUnitRange getExtractTimeUnitRange(SqlCall extractCall) {
+    final SqlNode operand = extractCall.operand(0);
+    if (operand instanceof SqlIntervalQualifier) {
+      return ((SqlIntervalQualifier) operand).timeUnitRange;
+    }
+    if (operand instanceof SqlLiteral
+        && ((SqlLiteral) operand).getValue() instanceof TimeUnitRange) {
+      return ((SqlLiteral) operand).getValueAs(TimeUnitRange.class);
+    }
+    return null;
   }
 
   /**
@@ -1565,7 +1586,6 @@ public class SqlDialect {
     @SuppressWarnings("ImmutableEnumChecker")
     private final Supplier<SqlDialect> dialect;
 
-    @SuppressWarnings("argument.type.incompatible")
     DatabaseProduct(String databaseProductName, @Nullable String quoteString,
         NullCollation nullCollation) {
       requireNonNull(databaseProductName, "databaseProductName");

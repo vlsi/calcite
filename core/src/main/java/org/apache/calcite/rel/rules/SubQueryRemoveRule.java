@@ -16,10 +16,11 @@
  */
 package org.apache.calcite.rel.rules;
 
+import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.RelRule;
-import org.apache.calcite.rel.RelHomogeneousShuttle;
+import org.apache.calcite.rel.CorrelationIdRenamer;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Collect;
 import org.apache.calcite.rel.core.Correlate;
@@ -32,6 +33,7 @@ import org.apache.calcite.rel.core.TableFunctionScan;
 import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.metadata.RelMdUtil;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.LogicVisitor;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCorrelVariable;
@@ -41,23 +43,32 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
+import org.apache.calcite.rex.RexVisitorImpl;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlKind;
-import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlQuantifyOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.sql2rel.RelDecorrelator;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.Pair;
+import org.apache.calcite.util.mapping.Mapping;
+import org.apache.calcite.util.mapping.MappingType;
+import org.apache.calcite.util.mapping.Mappings;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Iterables;
+import com.google.common.collect.ImmutableSet;
 
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -118,6 +129,68 @@ public class SubQueryRemoveRule
     default:
       throw new AssertionError(e.getKind());
     }
+  }
+
+  /** Returns a map from each id in {@code ids} to a new id. */
+  private static Map<CorrelationId, CorrelationId> newIds(Iterable<CorrelationId> ids,
+      RelOptCluster cluster) {
+    final Map<CorrelationId, CorrelationId> renaming = new HashMap<>();
+    for (CorrelationId id : ids) {
+      renaming.put(id, cluster.createCorrel());
+    }
+    return renaming;
+  }
+
+  /** Returns {@code e}, or a copy of {@code e} with new ids for some of its
+   * variables, so that each Correlate uses fresh ids.
+   *
+   * <p>The rule replaces each sub-query of a node with a Correlate that
+   * declares the variables of the sub-query. When two sub-queries of one node
+   * use the same variable, the first Correlate declares its id, and this
+   * method gives the variable a new id in the second sub-query.
+   *
+   * @param e            Sub-query
+   * @param variablesSet Variables of the sub-query
+   * @param declared     Ids already declared; this
+   *                     method adds to this set the ids of the sub-query
+   * @return The sub-query with the new ids, or {@code e} if no id changes
+   */
+  private static RexSubQuery withNewIds(RexSubQuery e,
+      Set<CorrelationId> variablesSet, Set<CorrelationId> declared,
+      RelOptCluster cluster) {
+    final Set<CorrelationId> redeclared = new HashSet<>(variablesSet);
+    redeclared.retainAll(declared);
+    declared.addAll(variablesSet);
+    if (redeclared.isEmpty()) {
+      return e;
+    }
+    final Map<CorrelationId, CorrelationId> renaming = newIds(redeclared, cluster);
+    variablesSet.removeAll(renaming.keySet());
+    variablesSet.addAll(renaming.values());
+    declared.addAll(renaming.values());
+    return e.clone(CorrelationIdRenamer.renameFreeIds(e.rel, renaming));
+  }
+
+  /** Pushes a copy of a sub-query in which the variables have new ids. A
+   * rewrite uses it when it builds a second Correlate for the same sub-query.
+   *
+   * @param builder      Builder; this method pushes the copy onto its stack
+   * @param rel          Plan of the sub-query
+   * @param variablesSet Variables of the sub-query that the first Correlate
+   *                     declares
+   * @return The variables of the copy: a new id for each id of
+   *         {@code variablesSet}, or {@code variablesSet} if it is empty
+   */
+  private static Set<CorrelationId> pushWithNewIds(RelBuilder builder, RelNode rel,
+      Set<CorrelationId> variablesSet) {
+    if (variablesSet.isEmpty()) {
+      builder.push(rel);
+      return variablesSet;
+    }
+    final Map<CorrelationId, CorrelationId> renaming =
+        newIds(variablesSet, builder.getCluster());
+    builder.push(CorrelationIdRenamer.renameFreeIds(rel, renaming));
+    return ImmutableSet.copyOf(renaming.values());
   }
 
   /**
@@ -219,24 +292,93 @@ public class SubQueryRemoveRule
       throw new AssertionError("unexpected " + op);
     }
 
+    String qAlias = "q";
+    if (subQueryIndex != 0) {
+      qAlias = "q" + subQueryIndex;
+    }
+
+    final RexNode caseRexNode;
+    final List<RexNode> operands = e.getOperands();
+    if (operands.size() == 1) {
+      caseRexNode =
+          rewriteSomeColumn(e.rel, op.comparisonKind, operands, 0, 0,
+              variablesSet, builder, qAlias);
+    } else {
+      // The SQL standard defines a comparison of rows with comparisons of
+      // their columns, and SOME distributes over OR.
+      // "(x0, x1) <> (a0, a1)" is "x0 <> a0 OR x1 <> a1", so
+      //
+      //   (x0, x1) <> SOME (SELECT a0, a1 FROM s)
+      //
+      // becomes
+      //
+      //   x0 <> SOME (SELECT a0 FROM s) OR x1 <> SOME (SELECT a1 FROM s)
+      //
+      // An ordering of rows is lexicographic:
+      // "(x0, x1) < (a0, a1)" is "x0 < a0 OR (x0 = a0 AND x1 < a1)", so
+      //
+      //   (x0, x1) < SOME (SELECT a0, a1 FROM s)
+      //
+      // becomes
+      //
+      //   x0 < SOME (SELECT a0 FROM s)
+      //   OR x1 < SOME (SELECT a1 FROM s WHERE a0 = x0)
+      //
+      // The filter "a0 = x0" drops the rows where it is UNKNOWN. For such a
+      // row "x0 < a0" is also UNKNOWN, so the first term is not FALSE, and
+      // the result does not change.
+      final List<RexNode> terms = new ArrayList<>();
+      for (int k = 0; k < operands.size(); k++) {
+        final SqlKind kind = k == operands.size() - 1
+            ? op.comparisonKind
+            : strict(op.comparisonKind);
+        final int prefixLength =
+            op.comparisonKind == SqlKind.NOT_EQUALS ? 0 : k;
+        terms.add(
+            rewriteSomeColumn(e.rel, kind, operands, k, prefixLength,
+                variablesSet, builder, qAlias + "_" + k));
+      }
+      caseRexNode = builder.or(terms);
+    }
+
+    // CASE statement above is created with nullable boolean type, but it might
+    // not be correct.  If the original sub-query node's type is not nullable it
+    // is guaranteed for case statement to not produce NULLs. Therefore to avoid
+    // planner complaining we need to add cast.  Note that nullable type is
+    // created due to the MIN aggregate call, since there is no GROUP BY.
+    if (!e.getType().isNullable()) {
+      return builder.cast(caseRexNode, e.getType().getSqlTypeName());
+    }
+    return caseRexNode;
+  }
+
+  /**
+   * Rewrites a SOME sub-query on one column of a row into a {@link Join}.
+   *
+   * <p>Compares {@code operands[column]} with field {@code column} of the
+   * rows of {@code rel} whose first {@code prefixLength} fields are equal to
+   * the first {@code prefixLength} operands.
+   *
+   * @return Expression that may be used to replace the comparison
+   */
+  private static RexNode rewriteSomeColumn(RelNode rel,
+      SqlKind comparisonKind, List<RexNode> operands, int column,
+      int prefixLength, Set<CorrelationId> variablesSet, RelBuilder builder,
+      String qAlias) {
+    final RexNode operand = operands.get(column);
     final RexNode caseRexNode;
     final RexNode literalFalse = builder.literal(false);
     final RexNode literalTrue = builder.literal(true);
     final RexLiteral literalUnknown =
         builder.getRexBuilder().makeNullLiteral(literalFalse.getType());
 
-    final SqlAggFunction minMax = op.comparisonKind == SqlKind.GREATER_THAN
-        || op.comparisonKind == SqlKind.GREATER_THAN_OR_EQUAL
+    final SqlAggFunction minMax = comparisonKind == SqlKind.GREATER_THAN
+        || comparisonKind == SqlKind.GREATER_THAN_OR_EQUAL
         ? SqlStdOperatorTable.MIN
         : SqlStdOperatorTable.MAX;
 
-    String qAlias = "q";
-    if (subQueryIndex != 0) {
-      qAlias = "q" + subQueryIndex;
-    }
-
-    if (variablesSet.isEmpty()) {
-      switch (op.comparisonKind) {
+    if (variablesSet.isEmpty() && prefixLength == 0) {
+      switch (comparisonKind) {
       case GREATER_THAN_OR_EQUAL:
       case LESS_THAN_OR_EQUAL:
       case LESS_THAN:
@@ -258,11 +400,11 @@ public class SubQueryRemoveRule
         // cross join (
         //   select max(deptno) as m, count(*) as c, count(deptno) as d
         //   from emp) as q
-        builder.push(e.rel)
+        builder.push(rel)
             .aggregate(builder.groupKey(),
-                builder.aggregateCall(minMax, builder.field(0)).as("m"),
+                builder.aggregateCall(minMax, builder.field(column)).as("m"),
                 builder.count(false, "c"),
-                builder.count(false, "d", builder.field(0)))
+                builder.count(false, "d", builder.field(column)))
             .as(qAlias)
             .join(JoinRelType.INNER);
         caseRexNode =
@@ -270,14 +412,14 @@ public class SubQueryRemoveRule
                 builder.equals(builder.field(qAlias, "c"), builder.literal(0)),
                 literalFalse,
                 builder.call(SqlStdOperatorTable.IS_TRUE,
-                    builder.call(RexUtil.op(op.comparisonKind),
-                        e.operands.get(0), builder.field(qAlias, "m"))),
+                    builder.call(RexUtil.op(comparisonKind),
+                        operand, builder.field(qAlias, "m"))),
                 literalTrue,
                 builder.greaterThan(builder.field(qAlias, "c"),
                     builder.field(qAlias, "d")),
                 literalUnknown,
-                builder.call(RexUtil.op(op.comparisonKind),
-                    e.operands.get(0), builder.field(qAlias, "m")));
+                builder.call(RexUtil.op(comparisonKind),
+                    operand, builder.field(qAlias, "m")));
         break;
 
       case NOT_EQUALS:
@@ -300,7 +442,8 @@ public class SubQueryRemoveRule
         // cross join (
         //   select count(*) as c, count(deptno) as d, max(deptno) as m
         //   from (select distinct deptno from emp)) as q
-        builder.push(e.rel);
+        builder.push(rel)
+            .project(builder.field(column));
         builder.distinct()
             .aggregate(builder.groupKey(),
                 builder.count(false, "c"),
@@ -310,19 +453,19 @@ public class SubQueryRemoveRule
             .join(JoinRelType.INNER);
         caseRexNode =
             builder.call(SqlStdOperatorTable.CASE,
-                builder.equals(builder.field("c"), builder.literal(0)),
+                builder.equals(builder.field(qAlias, "c"), builder.literal(0)),
                 literalFalse,
-                builder.isNull(e.getOperands().get(0)),
+                builder.isNull(operand),
                 literalUnknown,
                 builder.and(
-                    builder.notEquals(builder.field("d"), builder.field("c")),
-                    builder.lessThanOrEqual(builder.field("d"),
+                    builder.notEquals(builder.field(qAlias, "d"), builder.field(qAlias, "c")),
+                    builder.lessThanOrEqual(builder.field(qAlias, "d"),
                         builder.literal(1))),
                 builder.or(
-                    builder.notEquals(e.operands.get(0), builder.field(qAlias, "m")),
+                    builder.notEquals(operand, builder.field(qAlias, "m")),
                     literalUnknown),
-                builder.equals(builder.field("d"), builder.literal(1)),
-                builder.notEquals(e.operands.get(0), builder.field(qAlias, "m")),
+                builder.equals(builder.field(qAlias, "d"), builder.literal(1)),
+                builder.notEquals(operand, builder.field(qAlias, "m")),
                 literalTrue);
         break;
 
@@ -331,7 +474,7 @@ public class SubQueryRemoveRule
       }
     } else {
       final String indicator = "trueLiteral";
-      switch (op.comparisonKind) {
+      switch (comparisonKind) {
       case GREATER_THAN_OR_EQUAL:
       case LESS_THAN_OR_EQUAL:
       case LESS_THAN:
@@ -357,14 +500,24 @@ public class SubQueryRemoveRule
         //   select name, max(deptno) as m, count(*) as c, count(deptno) as d,
         //       LITERAL_AGG(true) as indicator
         //   from emp group by name) as q on e.name = q.name
-        builder.push(e.rel)
-            .aggregate(builder.groupKey(),
-                builder.aggregateCall(minMax, builder.field(0)).as("m"),
+        //
+        // For column k of a row, "q" also groups by the fields before k, and
+        // the join requires them to equal the operands before k. For example,
+        // the term for x2 in "(x0, x1, x2) < SOME (SELECT a0, a1, a2 FROM s)"
+        // groups by a0, a1 and joins on "x0 = q.a0 AND x1 = q.a1".
+        builder.push(rel)
+            .aggregate(builder.groupKey(ImmutableBitSet.range(prefixLength)),
+                builder.aggregateCall(minMax, builder.field(column)).as("m"),
                 builder.count(false, "c"),
-                builder.count(false, "d", builder.field(0)),
+                builder.count(false, "d", builder.field(column)),
                 builder.literalAgg(true, indicator));
         builder.as(qAlias);
-        builder.join(JoinRelType.LEFT, literalTrue, variablesSet);
+        final List<RexNode> prefixEquals = new ArrayList<>();
+        for (int i = 0; i < prefixLength; i++) {
+          prefixEquals.add(
+              builder.equals(operands.get(i), builder.field(2, 1, i)));
+        }
+        builder.join(JoinRelType.LEFT, builder.and(prefixEquals), variablesSet);
         caseRexNode =
             builder.call(SqlStdOperatorTable.CASE,
                 builder.isNull(builder.field(qAlias, indicator)),
@@ -372,14 +525,14 @@ public class SubQueryRemoveRule
                 builder.equals(builder.field(qAlias, "c"), builder.literal(0)),
                 literalFalse,
                 builder.call(SqlStdOperatorTable.IS_TRUE,
-                    builder.call(RexUtil.op(op.comparisonKind),
-                        e.operands.get(0), builder.field(qAlias, "m"))),
+                    builder.call(RexUtil.op(comparisonKind),
+                        operand, builder.field(qAlias, "m"))),
                 literalTrue,
                 builder.greaterThan(builder.field(qAlias, "c"),
                     builder.field(qAlias, "d")),
                 literalUnknown,
-                builder.call(RexUtil.op(op.comparisonKind),
-                    e.operands.get(0), builder.field(qAlias, "m")));
+                builder.call(RexUtil.op(comparisonKind),
+                    operand, builder.field(qAlias, "m")));
         break;
 
       case NOT_EQUALS:
@@ -416,7 +569,8 @@ public class SubQueryRemoveRule
         // the q.dd <= 1 part means: true if there is at most one non-null value
         // so this clause means:
         // "if there are any null values and there is at most one non-null value".
-        builder.push(e.rel)
+        builder.push(rel)
+            .project(builder.field(column))
             .aggregate(builder.groupKey(),
                 builder.count(false, "c"),
                 builder.count(false, "d", builder.field(0)),
@@ -429,19 +583,19 @@ public class SubQueryRemoveRule
             builder.call(SqlStdOperatorTable.CASE,
                 builder.isNull(builder.field(qAlias, indicator)),
                 literalFalse,
-                builder.equals(builder.field("c"), builder.literal(0)),
+                builder.equals(builder.field(qAlias, "c"), builder.literal(0)),
                 literalFalse,
-                builder.isNull(e.getOperands().get(0)),
+                builder.isNull(operand),
                 literalUnknown,
                 builder.and(
-                    builder.notEquals(builder.field("d"), builder.field("c")),
-                    builder.lessThanOrEqual(builder.field("dd"),
+                    builder.notEquals(builder.field(qAlias, "d"), builder.field(qAlias, "c")),
+                    builder.lessThanOrEqual(builder.field(qAlias, "dd"),
                         builder.literal(1))),
                 builder.or(
-                    builder.notEquals(e.operands.get(0), builder.field(qAlias, "m")),
+                    builder.notEquals(operand, builder.field(qAlias, "m")),
                     literalUnknown),
-                builder.equals(builder.field("dd"), builder.literal(1)),
-                builder.notEquals(e.operands.get(0), builder.field(qAlias, "m")),
+                builder.equals(builder.field(qAlias, "dd"), builder.literal(1)),
+                builder.notEquals(operand, builder.field(qAlias, "m")),
                 literalTrue);
         break;
 
@@ -449,16 +603,54 @@ public class SubQueryRemoveRule
         throw new AssertionError("not possible - per above check");
       }
     }
-
-    // CASE statement above is created with nullable boolean type, but it might
-    // not be correct.  If the original sub-query node's type is not nullable it
-    // is guaranteed for case statement to not produce NULLs. Therefore to avoid
-    // planner complaining we need to add cast.  Note that nullable type is
-    // created due to the MIN aggregate call, since there is no GROUP BY.
-    if (!e.getType().isNullable()) {
-      return builder.cast(caseRexNode, e.getType().getSqlTypeName());
-    }
     return caseRexNode;
+  }
+
+  /** Returns the strict form of an ordering comparison, for example
+   * {@code <} for {@code <=}. */
+  private static SqlKind strict(SqlKind kind) {
+    switch (kind) {
+    case LESS_THAN_OR_EQUAL:
+      return SqlKind.LESS_THAN;
+    case GREATER_THAN_OR_EQUAL:
+      return SqlKind.GREATER_THAN;
+    default:
+      return kind;
+    }
+  }
+
+  /** Expands a comparison of two ROWs into comparisons of their fields,
+   * as the SQL standard defines it.
+   *
+   * <p>For example, {@code (x0, x1) = (y0, y1)} becomes
+   * {@code x0 = y0 AND x1 = y1}, and {@code (x0, x1) < (y0, y1)} becomes
+   * {@code x0 < y0 OR (x0 = y0 AND x1 < y1)}. */
+  private static RexNode compareRows(RelBuilder builder, SqlKind kind,
+      List<RexNode> left, List<RexNode> right) {
+    final int n = left.size();
+    final List<RexNode> fieldComparisons = new ArrayList<>();
+    switch (kind) {
+    case EQUALS:
+    case NOT_EQUALS:
+      for (int i = 0; i < n; i++) {
+        fieldComparisons.add(
+            builder.call(RexUtil.op(kind), left.get(i), right.get(i)));
+      }
+      return kind == SqlKind.EQUALS
+          ? builder.and(fieldComparisons)
+          : builder.or(fieldComparisons);
+    default:
+      RexNode result =
+          builder.call(RexUtil.op(kind), left.get(n - 1), right.get(n - 1));
+      for (int i = n - 2; i >= 0; i--) {
+        result =
+            builder.or(
+                builder.call(RexUtil.op(strict(kind)), left.get(i),
+                    right.get(i)),
+                builder.and(builder.equals(left.get(i), right.get(i)), result));
+      }
+      return result;
+    }
   }
 
   /**
@@ -710,6 +902,7 @@ public class SubQueryRemoveRule
         builder.getRexBuilder().makeNullLiteral(trueLiteral.getType());
     boolean needsNullSafety = false;
     boolean needsNullRowJoin = false;
+    Set<CorrelationId> dtVariablesSet = variablesSet;
     if (allLiterals) {
       final List<RexNode> conditions =
           Pair.zip(expressionOperands, fields).stream()
@@ -718,6 +911,7 @@ public class SubQueryRemoveRule
       switch (logic) {
       case TRUE:
       case TRUE_FALSE:
+      case UNKNOWN_AS_FALSE: // rows with NULLs cannot make IN return TRUE
         builder.filter(conditions);
         builder.project(builder.alias(trueLiteral, "cs"));
         builder.distinct();
@@ -801,7 +995,8 @@ public class SubQueryRemoveRule
             builder.join(JoinRelType.INNER, trueLiteral, variablesSet);
           }
           offset += 2;
-          builder.push(e.rel);
+          // The join with "ct" declares the variables; the join with "dt" needs new ids
+          dtVariablesSet = pushWithNewIds(builder, e.rel, variablesSet);
         }
         // fall through
       default:
@@ -847,13 +1042,13 @@ public class SubQueryRemoveRule
     }
     switch (logic) {
     case TRUE:
-      builder.join(JoinRelType.INNER, builder.and(conditions), variablesSet);
+      builder.join(JoinRelType.INNER, builder.and(conditions), dtVariablesSet);
       return trueLiteral;
     default:
       break;
     }
     // Now the left join
-    builder.join(JoinRelType.LEFT, builder.and(conditions), variablesSet);
+    builder.join(JoinRelType.LEFT, builder.and(conditions), dtVariablesSet);
 
     final ImmutableList.Builder<RexNode> operands = ImmutableList.builder();
     RexLiteral b = trueLiteral;
@@ -863,11 +1058,10 @@ public class SubQueryRemoveRule
       // fall through
     case UNKNOWN_AS_TRUE:
       if (allLiterals) {
-        // Considers case when right side of IN is empty
-        // for the case of non-correlated sub-queries
-        if (variablesSet.isEmpty()) {
+        // If the right side of IN is empty, the result is FALSE even for a NULL key
+        if (variablesSet.isEmpty() || !keyIsNulls.isEmpty()) {
           operands.add(
-              builder.isNull(builder.field(dtAlias, "c")),
+              builder.isNull(builder.field(dtAlias, variablesSet.isEmpty() ? "c" : "cs")),
               falseLiteral);
         }
         operands.add(
@@ -966,25 +1160,37 @@ public class SubQueryRemoveRule
       RelOptRuleCall call) {
     final Project project = call.rel(0);
     final Set<CorrelationId> projectVariablesSet = project.getVariablesSet();
+    final Set<CorrelationId> declared = new HashSet<>();
     final RelBuilder builder = call.builder();
-    final RexSubQuery e =
-        requireNonNull(RexUtil.SubQueryFinder.find(project.getProjects()));
-    final RelOptUtil.Logic logic =
-        LogicVisitor.find(RelOptUtil.Logic.TRUE_FALSE_UNKNOWN,
-            project.getProjects(), e);
     builder.push(project.getInput());
-    final int fieldCount = builder.peek().getRowType().getFieldCount();
-    final Set<CorrelationId>  variablesSet =
-        RelOptUtil.getVariablesUsed(e.rel);
-    if (!projectVariablesSet.isEmpty()) {
+    // Rewrite all sub-queries in one call, as matchFilter does. If only one
+    // were rewritten per call, the Project created for the remaining ones
+    // would no longer define the correlation variables that they use, and a
+    // later call could not tell this Project's variables from those of an
+    // outer scope.
+    int count = 0;
+    List<RexNode> projects = project.getProjects();
+    while (true) {
+      final RexSubQuery e = RexUtil.SubQueryFinder.find(projects);
+      if (e == null) {
+        assert count > 0;
+        break;
+      }
+      ++count;
+      final RelOptUtil.Logic logic =
+          LogicVisitor.find(RelOptUtil.Logic.TRUE_FALSE_UNKNOWN, projects, e);
+      final Set<CorrelationId> variablesSet =
+          RelOptUtil.getVariablesUsed(e.rel);
       // Only consider the correlated variables which originated from this sub-query level.
       variablesSet.retainAll(projectVariablesSet);
+      final RexNode target =
+          rule.apply(withNewIds(e, variablesSet, declared, project.getCluster()),
+              variablesSet, logic,
+              builder, 1, builder.peek().getRowType().getFieldCount(), count);
+      final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
+      projects = shuttle.apply(projects);
     }
-    final RexNode target =
-        rule.apply(e, variablesSet, logic, builder, 1, fieldCount, 0);
-    final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
-    builder.project(shuttle.apply(project.getProjects()),
-        project.getRowType().getFieldNames());
+    builder.project(projects, project.getRowType().getFieldNames());
     call.transformTo(builder.build());
   }
 
@@ -992,6 +1198,7 @@ public class SubQueryRemoveRule
       RelOptRuleCall call) {
     final Filter filter = call.rel(0);
     final Set<CorrelationId> filterVariablesSet = filter.getVariablesSet();
+    final Set<CorrelationId> declared = new HashSet<>();
     final RelBuilder builder = call.builder();
     builder.push(filter.getInput());
     int count = 0;
@@ -1010,7 +1217,8 @@ public class SubQueryRemoveRule
       // Only consider the correlated variables which originated from this sub-query level.
       variablesSet.retainAll(filterVariablesSet);
       final RexNode target =
-          rule.apply(e, variablesSet, logic,
+          rule.apply(withNewIds(e, variablesSet, declared, filter.getCluster()),
+              variablesSet, logic,
               builder, 1, builder.peek().getRowType().getFieldCount(), count);
       final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
       c = c.accept(shuttle);
@@ -1095,195 +1303,363 @@ public class SubQueryRemoveRule
   private static void matchJoin(SubQueryRemoveRule rule, RelOptRuleCall call) {
     final Join join = call.rel(0);
     final RelBuilder builder = call.builder();
+    // rewrites one sub-query per call and relies on the rule firing repeatedly
     final RexSubQuery e =
         requireNonNull(RexUtil.SubQueryFinder.find(join.getCondition()));
 
-    ImmutableBitSet inputSet = RelOptUtil.InputFinder.bits(e.getOperands(), null);
-    int nFieldsLeft = join.getLeft().getRowType().getFieldCount();
-    int nFieldsRight = join.getRight().getRowType().getFieldCount();
+    final int nFieldsLeft = join.getLeft().getRowType().getFieldCount();
+    final int nFieldsRight = join.getRight().getRowType().getFieldCount();
 
-    // Correlation columns should also be considered.
-    // For example:
-    //                                   LogicalJoin
-    //              left                                          right
-    //                |                                             |
-    // LogicalProject.NONE.[0, 1]                            LogicalValues.NONE.[0]
-    // RecordType(INTEGER DEPTNO, CHAR(11) DNAME)            RecordType(INTEGER DEPTNO)
-    //
-    // and subquery: $SCALAR_QUERY with correlate
-    // LogicalProject(DEPTNO=[$1])
-    //   LogicalFilter(condition=[=(CAST($0):CHAR(11) NOT NULL, $cor0.DNAME)])
-    //
-    // In such a case $cor0.DNAME need to be accounted as input form left side.
-    final Set<CorrelationId> variablesSet = RelOptUtil.getVariablesUsed(e.rel);
-    variablesSet.retainAll(join.getVariablesSet());
-    for (CorrelationId id : variablesSet) {
-      ImmutableBitSet requiredColumns = RelOptUtil.correlationColumns(id, e.rel);
-      inputSet = ImmutableBitSet.union(ImmutableList.of(requiredColumns, inputSet));
-    }
+    final ImmutableBitSet subqueryUsedFields =
+        RelOptUtil.InputFinder.analyze(e, join.getVariablesSet()).build();
 
-    boolean inputIntersectsLeftSide = inputSet.intersects(ImmutableBitSet.range(0, nFieldsLeft));
-    boolean inputIntersectsRightSide =
-        inputSet.intersects(ImmutableBitSet.range(nFieldsLeft, nFieldsLeft + nFieldsRight));
-    if (inputIntersectsLeftSide && inputIntersectsRightSide) {
-      if (join.getJoinType() != JoinRelType.INNER) {
-        // Rewriting requires flattening the join into a cross-product first (see below).
-        // That transformation is only valid for INNER JOIN (A JOIN B ON c ≡ (A × B) WHERE c).
-        // For OUTER JOINs the semantics differ (NULL-padding), so we bail out.
-        return;
-      }
-
-      // The sub-query operands span both sides of the join, e.g.:
-      //   SELECT empno FROM emp JOIN dept
-      //   ON emp.deptno + dept.deptno >= SOME(SELECT deptno FROM dept)
-      //
-      // Because the sub-query references fields from both the left (emp) and right (dept)
-      // inputs, we cannot attach the sub-query rewrite to either side alone.
-      // The logic is to exploit the INNER JOIN equivalence:
-      //   L INNER JOIN R ON cond  ≡  (L CROSS JOIN R) WHERE cond
-
-      // Step 1 – flatten to a cross-product so every field is visible in one relation:
-      //
-      //   Before:                        After (builder stack):
-      //   LogicalJoin(INNER, cond)   →   LogicalJoin(INNER, true)   ← cross-product
-      //     LogicalTableScan(EMP)          LogicalTableScan(EMP)
-      //     LogicalTableScan(DEPT)         LogicalTableScan(DEPT)
-      builder.push(join.getLeft());
-      builder.push(join.getRight());
-      builder.join(JoinRelType.INNER, builder.literal(true));
-
-      // Step 2 – expand the sub-query against the flattened relation (rule.apply).
-      //   The sub-query rewrite pushes an auxiliary relation onto the stack, e.g. for SOME:
-      //
-      //   LogicalJoin(INNER, true)                ← sub-query auxiliary join
-      //     LogicalJoin(INNER, true)              ← cross-product from step 1
-      //       LogicalTableScan(EMP)
-      //       LogicalTableScan(DEPT)
-      //     LogicalAggregate(m, c, d)             ← aggregate over sub-query
-      //       LogicalTableScan(DEPT)
-      final int count = builder.peek().getRowType().getFieldCount();
-      final RelOptUtil.Logic logic =
-          LogicVisitor.find(RelOptUtil.Logic.TRUE, ImmutableList.of(join.getCondition()), e);
-      final RexNode target =
-          rule.apply(e, variablesSet, logic, builder, 1, count, 0);
-
-      // Step 3 – replace the sub-query in the ON condition with the expression (target)
-      //   produced by rule.apply (e.g. a CASE expression for SOME, IS NOT NULL for EXISTS),
-      //   then materialize it as a Filter (valid because the cross-product is already in place).
-      final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
-      final RexNode newCond = shuttle.apply(join.getCondition());
-      builder.filter(newCond);
-
-      // Step 4 – project away the auxiliary columns introduced by the sub-query rewrite,
-      //   restoring the original output schema (fields 0 .. count-1).
-      builder.project(fields(builder, count));
-      call.transformTo(builder.build());
+    final boolean inputIntersectsLeftSide =
+        subqueryUsedFields.intersects(ImmutableBitSet.range(0, nFieldsLeft));
+    final boolean inputIntersectsRightSide =
+        subqueryUsedFields.intersects(
+            ImmutableBitSet.range(nFieldsLeft, nFieldsLeft + nFieldsRight));
+    if (inputIntersectsLeftSide && inputIntersectsRightSide
+        && join.getJoinType() != JoinRelType.INNER) {
+      // Rewriting requires flattening the join into a cross-product first (see below).
+      // That transformation is only valid for INNER JOIN (A JOIN B ON c ≡ (A × B) WHERE c).
+      // For OUTER JOINs the semantics differ (NULL-padding), so we bail out. We bail
+      // out before creating any correlation id, so that an abandoned match does not
+      // shift the ids of unrelated plans.
       return;
     }
 
-    if (inputIntersectsLeftSide) {
-      builder.push(join.getLeft());
+    // This rule rewrites one sub-query, "e", per call; the other sub-queries
+    // remain in the condition, to be rewritten by later calls. Split the
+    // correlation variables of the join accordingly:
+    //  * subQueryVariables, used by "e", are bound by the rewrite of "e"
+    //    (rule.apply), against the row type of one input or of the
+    //    cross-product;
+    //  * remainingVariables, used by the other sub-queries, must still be
+    //    defined by the relational expression that replaces the join, against
+    //    its joint row type; otherwise those sub-queries would become
+    //    uncorrelated, with their variables undefined.
+    // A variable in both sets would be defined twice, with different row types,
+    // so "e" gets fresh ids for such variables. Only the relational expression
+    // of "e" is renamed: its operands stay in the join condition, where the
+    // join still declares the original ids. Variables that are bound by an
+    // outer scope are not the join's, and are left alone.
+    //
+    // ReplaceSubQueryShuttle replaces only the occurrences of "e" that it
+    // visits. It does not visit the operands of another sub-query, so a copy
+    // of "e" inside such an operand stays in the condition. The operands of
+    // "e" itself are also folded back into the rewritten condition. Both kinds
+    // of remaining sub-query must keep their variables declared.
+    final List<RexSubQuery> remainingSubQueries = new ArrayList<>();
+    collectRemainingSubQueries(join.getCondition(), e, remainingSubQueries);
 
-      final RelOptUtil.Logic logic =
-          LogicVisitor.find(join.getJoinType().generatesNullsOnRight()
-                  ? RelOptUtil.Logic.TRUE_FALSE_UNKNOWN : RelOptUtil.Logic.TRUE,
-              ImmutableList.of(join.getCondition()), e);
+    final Set<CorrelationId> subQueryVariables = new LinkedHashSet<>(join.getVariablesSet());
+    subQueryVariables.retainAll(RelOptUtil.getVariablesUsed(e.rel));
+    final Set<CorrelationId> remainingVariables = new LinkedHashSet<>(join.getVariablesSet());
+    remainingVariables.retainAll(RelOptUtil.getVariablesUsed(remainingSubQueries));
 
-      final RexNode target =
-          rule.apply(e, variablesSet, logic, builder, 1, nFieldsLeft, 0);
-      final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
+    final Set<CorrelationId> variablesSet = new LinkedHashSet<>(subQueryVariables);
+    final RexSubQuery unsharedSubQuery =
+        withNewIds(e, variablesSet, new HashSet<>(remainingVariables),
+            join.getCluster());
+    if (variablesSet.size() > 1) {
+      // The right-hand rewrite maps one correlation row onto the right input.
+      // More than one variable cannot be represented that way, and a plain
+      // join would leave those variables out of scope.
+      throw new IllegalArgumentException(
+          "Cannot rewrite a join sub-query that uses more than one "
+              + "correlation variable: " + variablesSet);
+    }
 
-      final RexNode newCond =
-          shuttle.apply(
-              RexUtil.shift(join.getCondition(), nFieldsLeft,
-                  builder.fields().size() - nFieldsLeft));
-      builder.push(join.getRight());
-      builder.join(join.getJoinType(), newCond);
-
-      final int nFields = builder.fields().size();
-      ImmutableList<RexNode> fields =
-          builder.fields(ImmutableBitSet.range(0, nFieldsLeft)
-              .union(ImmutableBitSet.range(nFields - nFieldsRight, nFields)));
-      builder.project(fields);
+    if (inputIntersectsLeftSide && inputIntersectsRightSide) {
+      rewriteJoinSubQueryOnBothSides(rule, builder, join, e, unsharedSubQuery,
+          variablesSet, remainingVariables);
+    } else if (inputIntersectsLeftSide) {
+      rewriteJoinSubQueryOnLeft(rule, builder, join, e, unsharedSubQuery,
+          variablesSet, remainingVariables);
     } else {
-      builder.push(join.getRight());
-
-      final RelOptUtil.Logic logic =
-          LogicVisitor.find(join.getJoinType().generatesNullsOnLeft()
-                  ? RelOptUtil.Logic.TRUE_FALSE_UNKNOWN : RelOptUtil.Logic.TRUE,
-              ImmutableList.of(join.getCondition()), e);
-
-      RexSubQuery subQuery = e;
-
-      if (!variablesSet.isEmpty()) {
-        // Original correlates reference joint row type, but we are about to create
-        // new join of original right side and correlated sub-query. Therefore we have
-        // to adjust correlated variables in following way:
-        //   1) new correlation variable must reference row type of right side only
-        //   2) field index must be shifted on the size of the left side
-        // Example:
-        // SELECT e1.*
-        // FROM emp e1
-        // JOIN dept d
-        //   ON e1.deptno = d.deptno
-        //   AND d.deptno IN (
-        //     SELECT e3.empno
-        //     FROM emp e3
-        //     WHERE d.deptno > e3.comm
-        //   )
-        // ORDER BY e1.empno, e1.deptno;
-        //
-        // LogicalJoin(condition=[AND(=($7, $8), IN(CAST($8):SMALLINT NOT NULL, {
-        // LogicalProject(EMPNO=[$0])
-        //   LogicalFilter(condition=[>(CAST($cor0.DEPTNO0):DECIMAL(7, 2) NOT NULL, $6)])
-        //     LogicalTableScan(table=[[scott, EMP]])
-        // }))], joinType=[inner])
-        //   LogicalTableScan(table=[[scott, EMP]])
-        //   LogicalProject(DEPTNO=[$0])
-        //     LogicalTableScan(table=[[scott, DEPT]])
-        //
-        // Rewrite to:
-        //
-        // LogicalProject(EMPNO=[$0], ENAME=[$1], ..., COMM=[$6], DEPTNO=[$7], DEPTNO0=[$8])
-        //   LogicalJoin(condition=[=($7, $8)], joinType=[inner])
-        //     LogicalTableScan(table=[[scott, EMP]])
-        //     LogicalFilter(condition=[=(CAST($0):SMALLINT NOT NULL, $1)])
-        //       LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
-        //         LogicalProject(DEPTNO=[$0])
-        //           LogicalTableScan(table=[[scott, DEPT]])
-        //         LogicalProject(EMPNO=[$0])
-        //           LogicalFilter(condition=[>(CAST($cor0.DEPTNO):DECIMAL(7, 2) NOT NULL, $6)])
-        //             LogicalTableScan(table=[[scott, EMP]])
-        CorrelationId id = Iterables.getOnlyElement(variablesSet);
-        RexBuilder rexBuilder = builder.getRexBuilder();
-
-        RelNode newSubQueryRel = e.rel.accept(new RelHomogeneousShuttle() {
-          @Override public RelNode visit(RelNode other) {
-            RelNode node =
-                RexUtil.shiftFieldAccess(rexBuilder, other, id, join.getRight(), -nFieldsLeft);
-            return super.visit(node);
-          }
-        });
-        subQuery = e.clone(newSubQueryRel);
-      }
-
-      subQuery =
-          subQuery.clone(subQuery.getType(), RexUtil.shift(subQuery.getOperands(), -nFieldsLeft));
-
-      final int nFields = join.getRowType().getFieldCount();
-      final RexNode target =
-          rule.apply(subQuery, variablesSet, logic, builder, 1, nFieldsRight, 0);
-      final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, RexUtil.shift(target, nFieldsLeft));
-
-      RelNode newRight = builder.build();
-      builder.push(join.getLeft());
-      builder.push(newRight);
-
-      builder.join(join.getJoinType(), shuttle.apply(join.getCondition()));
-      builder.project(fields(builder, nFields));
+      rewriteJoinSubQueryOnRight(rule, builder, join, e, unsharedSubQuery,
+          variablesSet, remainingVariables);
     }
 
     call.transformTo(builder.build());
+  }
+
+  /** Rewrites a join whose sub-query operands use fields from both inputs.
+   *
+   * <p>The sub-query operands span both sides of the join, e.g.:
+   * <pre>{@code
+   * SELECT empno FROM emp JOIN dept
+   * ON emp.deptno + dept.deptno >= SOME(SELECT deptno FROM dept)
+   * }</pre>
+   *
+   * <p>Because the sub-query references fields from both the left (emp) and
+   * right (dept) inputs, the rewrite cannot attach to either side alone.
+   * The rewrite uses the INNER JOIN equivalence:
+   * {@code L INNER JOIN R ON cond ≡ (L CROSS JOIN R) WHERE cond}. */
+  private static void rewriteJoinSubQueryOnBothSides(SubQueryRemoveRule rule,
+      RelBuilder builder, Join join, RexSubQuery e, RexSubQuery unsharedSubQuery,
+      Set<CorrelationId> variablesSet, Set<CorrelationId> remainingVariables) {
+    // Step 1 – flatten to a cross-product so every field is visible in one relation:
+    //
+    //   Before:                        After (builder stack):
+    //   LogicalJoin(INNER, cond)   →   LogicalJoin(INNER, true)   ← cross-product
+    //     LogicalTableScan(EMP)          LogicalTableScan(EMP)
+    //     LogicalTableScan(DEPT)         LogicalTableScan(DEPT)
+    builder.push(join.getLeft());
+    builder.push(join.getRight());
+    builder.join(JoinRelType.INNER, builder.literal(true));
+
+    // Step 2 – expand the sub-query against the flattened relation (rule.apply).
+    //   The sub-query rewrite pushes an auxiliary relation onto the stack, e.g. for SOME:
+    //
+    //   LogicalJoin(INNER, true)                ← sub-query auxiliary join
+    //     LogicalJoin(INNER, true)              ← cross-product from step 1
+    //       LogicalTableScan(EMP)
+    //       LogicalTableScan(DEPT)
+    //     LogicalAggregate(m, c, d)             ← aggregate over sub-query
+    //       LogicalTableScan(DEPT)
+    final int count = builder.peek().getRowType().getFieldCount();
+    final RelOptUtil.Logic logic =
+        LogicVisitor.find(RelOptUtil.Logic.TRUE, ImmutableList.of(join.getCondition()), e);
+    final RexNode target =
+        rule.apply(unsharedSubQuery, variablesSet, logic, builder, 1, count, 0);
+
+    // Step 3 – replace the sub-query in the ON condition with the expression (target)
+    //   produced by rule.apply (e.g. a CASE expression for SOME, IS NOT NULL for EXISTS),
+    //   then materialize it as a Filter (valid because the cross-product is already in place).
+    final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
+    RexNode newCond = requireNonNull(shuttle.apply(join.getCondition()));
+
+    // Keep the variables of the remaining sub-queries defined on the new Filter.
+    // The auxiliary fields are appended after both inputs, so field indexes do not
+    // change; only the row type that the variables reference is updated.
+    newCond =
+        remapCorrelationVariables(newCond, remainingVariables,
+            builder.peek().getRowType(), 0, 0, builder.getRexBuilder());
+    builder.filter(remainingVariables, newCond);
+
+    // Step 4 – project away the auxiliary columns introduced by the sub-query rewrite,
+    //   restoring the original output schema (fields 0 .. count-1).
+    builder.project(fields(builder, count));
+  }
+
+  /** Rewrites a join whose sub-query operands use fields from the left input. */
+  private static void rewriteJoinSubQueryOnLeft(SubQueryRemoveRule rule,
+      RelBuilder builder, Join join, RexSubQuery e, RexSubQuery unsharedSubQuery,
+      Set<CorrelationId> variablesSet, Set<CorrelationId> remainingVariables) {
+    final int nFieldsLeft = join.getLeft().getRowType().getFieldCount();
+    final int nFieldsRight = join.getRight().getRowType().getFieldCount();
+    builder.push(join.getLeft());
+
+    final RelOptUtil.Logic logic =
+        LogicVisitor.find(join.getJoinType().generatesNullsOnRight()
+                ? RelOptUtil.Logic.TRUE_FALSE_UNKNOWN : RelOptUtil.Logic.TRUE,
+            ImmutableList.of(join.getCondition()), e);
+
+    // The sub-query's variables now reference the left input only; the fields
+    // that it uses are at the same indexes, so only the row type changes.
+    final RexSubQuery subQuery =
+        (RexSubQuery) remapCorrelationVariables(unsharedSubQuery, variablesSet,
+            join.getLeft().getRowType(), 0, 0, builder.getRexBuilder());
+    final RexNode target =
+        rule.apply(subQuery, variablesSet, logic, builder, 1, nFieldsLeft, 0);
+    final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
+
+    final int nFieldsNewLeft = builder.fields().size();
+    final RexNode newCond =
+        requireNonNull(
+            shuttle.apply(
+                RexUtil.shift(join.getCondition(), nFieldsLeft,
+                    nFieldsNewLeft - nFieldsLeft)));
+
+    builder.push(join.getRight());
+    if (remainingVariables.isEmpty()) {
+      builder.join(join.getJoinType(), newCond);
+    } else {
+      // The remaining sub-queries reference right-side fields through the join's
+      // correlation variables, so their indexes must be shifted past the auxiliary
+      // fields that the rewrite appended to the left input.
+      rebuildJoin(builder, join, newCond, remainingVariables, nFieldsLeft,
+          nFieldsNewLeft - nFieldsLeft);
+    }
+
+    final int nFields = builder.fields().size();
+    ImmutableList<RexNode> fields =
+        builder.fields(ImmutableBitSet.range(0, nFieldsLeft)
+            .union(ImmutableBitSet.range(nFields - nFieldsRight, nFields)));
+    builder.project(fields);
+  }
+
+  /** Rewrites a join whose sub-query operands use fields from the right input. */
+  private static void rewriteJoinSubQueryOnRight(SubQueryRemoveRule rule,
+      RelBuilder builder, Join join, RexSubQuery e, RexSubQuery unsharedSubQuery,
+      Set<CorrelationId> variablesSet, Set<CorrelationId> remainingVariables) {
+    final int nFieldsLeft = join.getLeft().getRowType().getFieldCount();
+    final int nFieldsRight = join.getRight().getRowType().getFieldCount();
+    builder.push(join.getRight());
+
+    final RelOptUtil.Logic logic =
+        LogicVisitor.find(join.getJoinType().generatesNullsOnLeft()
+                ? RelOptUtil.Logic.TRUE_FALSE_UNKNOWN : RelOptUtil.Logic.TRUE,
+            ImmutableList.of(join.getCondition()), e);
+
+    RexSubQuery subQuery = unsharedSubQuery;
+
+    if (!variablesSet.isEmpty()) {
+      subQuery =
+          (RexSubQuery) remapCorrelationVariables(subQuery, variablesSet,
+              join.getRight().getRowType(), 0, -nFieldsLeft, builder.getRexBuilder());
+    }
+
+    subQuery =
+        subQuery.clone(subQuery.getType(), RexUtil.shift(subQuery.getOperands(), -nFieldsLeft));
+
+    final int nFields = join.getRowType().getFieldCount();
+    final RexNode target =
+        rule.apply(subQuery, variablesSet, logic, builder, 1, nFieldsRight, 0);
+    final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, RexUtil.shift(target, nFieldsLeft));
+
+    final RelNode newRight = builder.build();
+    final RexNode newCond = requireNonNull(shuttle.apply(join.getCondition()));
+
+    builder.push(join.getLeft());
+    builder.push(newRight);
+    if (remainingVariables.isEmpty()) {
+      builder.join(join.getJoinType(), newCond);
+    } else {
+      // The auxiliary fields are appended after the right-side fields, so the
+      // indexes that the remaining sub-queries use do not change (hence start
+      // and offset 0).
+      rebuildJoin(builder, join, newCond, remainingVariables, 0, 0);
+    }
+    builder.project(fields(builder, nFields));
+  }
+
+  /** Collects the sub-queries whose correlation variables must stay declared
+   * after {@code replaced} is rewritten.
+   *
+   * <p>{@link ReplaceSubQueryShuttle} replaces an occurrence of
+   * {@code replaced} and does not look inside any other sub-query. A copy of
+   * {@code replaced} that sits in the operand of another sub-query therefore
+   * stays in the condition. Sub-queries inside the operands of
+   * {@code replaced} also stay: SOME writes those operands back into the
+   * rewritten condition, and IN uses them in the join that implements the
+   * rewrite. */
+  private static void collectRemainingSubQueries(RexNode node,
+      RexSubQuery replaced, List<RexSubQuery> remaining) {
+    node.accept(new RexVisitorImpl<@Nullable Void>(true) {
+      @Override public @Nullable Void visitSubQuery(RexSubQuery subQuery) {
+        if (subQuery.equals(replaced)) {
+          for (RexNode operand : subQuery.operands) {
+            operand.accept(this);
+          }
+          return null;
+        }
+        remaining.add(subQuery);
+        final RexUtil.SubQueryCollector collector =
+            new RexUtil.SubQueryCollector(true);
+        for (RexNode operand : subQuery.operands) {
+          operand.accept(collector);
+        }
+        remaining.addAll(collector.getSubQueries());
+        return null;
+      }
+    });
+  }
+
+  /** Creates the join that replaces {@code join} once one of the sub-queries in
+   * its condition has been rewritten, and pushes it onto {@code builder}.
+   *
+   * <p>The sub-queries that are left in {@code condition} use the join's
+   * correlation variables {@code remainingVariables}, so the new join must keep
+   * defining them, otherwise they would be treated as uncorrelated and left
+   * undefined. Their field indexes are remapped as {@code start} and
+   * {@code offset} describe (see {@link #remapCorrelationVariables}), because
+   * the rewrite may have added auxiliary fields to one of the inputs.
+   *
+   * <p>The left and right inputs are already on {@code builder}'s stack. */
+  private static void rebuildJoin(RelBuilder builder, Join join,
+      RexNode condition, Set<CorrelationId> remainingVariables,
+      int start, int offset) {
+    final RelNode right = builder.peek();
+    final RelNode left = builder.peek(1);
+    // The correlation row type comes from createJoinType rather than from the
+    // join's output, because the ON condition sees both inputs even for the
+    // SEMI and ANTI joins that do not output the right one.
+    final RelDataType correlRowType =
+        SqlValidatorUtil.createJoinType(builder.getTypeFactory(),
+            left.getRowType(), right.getRowType(), null,
+            join.getSystemFieldList());
+    final RexNode newCondition =
+        remapCorrelationVariables(condition, remainingVariables, correlRowType,
+            start, offset, builder.getRexBuilder());
+
+    // The three-argument RelBuilder#join may turn one correlation variable
+    // into a Correlate, which cannot hold a condition that references both
+    // inputs. RelBuilder#joinNoCorrelate keeps a Join from the configured
+    // factory and preserves hints. Join#copy would keep the original, now
+    // stale, variablesSet.
+    builder.joinNoCorrelate(join.getJoinType(), newCondition, remainingVariables,
+        join.getHints(), join.isSemiJoinDone());
+  }
+
+  /** Rewrites references to the correlation variables {@code ids} inside the
+   * sub-queries of {@code node} so that they reference a row of type
+   * {@code rowType}, shifting fields whose index is at least {@code start} by
+   * {@code offset}, as {@link RexUtil#shift(RexNode, int, int)} does for input
+   * references. An {@code offset} of 0 leaves the indexes alone and only
+   * changes the row type that the variables reference.
+   *
+   * <p>For example, in
+   *
+   * <pre>{@code
+   * SELECT e.ename
+   * FROM emp e
+   * LEFT JOIN dept d
+   *   ON e.deptno IN (SELECT s.deptno FROM emp s)
+   *   AND e.deptno = d.deptno
+   *   AND EXISTS (SELECT 1 FROM emp s WHERE s.ename = d.dname)
+   * }</pre>
+   *
+   * <p>{@code $cor0} is a row of EMP (fields 0..7) + DEPT (fields 8..10), so
+   * {@code $cor0.DNAME} is field 9. Rewriting the IN appends 4 auxiliary fields
+   * to the left input, which moves DEPT to fields 12..14; with {@code start = 8}
+   * and {@code offset = 4}, {@code $cor0.DNAME} becomes field 13 of 15.
+   *
+   * <p>Fields that the shift pushes outside {@code rowType}, which can only
+   * happen when {@code offset} is negative, are left unmapped, so that a
+   * reference to one of them is an error rather than a silently wrong index. */
+  private static RexNode remapCorrelationVariables(RexNode node,
+      Set<CorrelationId> ids, RelDataType rowType, int start, int offset,
+      RexBuilder rexBuilder) {
+    if (ids.isEmpty()) {
+      return node;
+    }
+    final int targetCount = rowType.getFieldCount();
+    final Mapping mapping;
+    if (offset == 0) {
+      mapping = Mappings.createIdentity(targetCount);
+    } else {
+      // A mapping from the old positions of the correlation row to the new
+      // ones; fields before "start" keep their index, the others move by
+      // "offset".
+      mapping =
+          Mappings.create(MappingType.PARTIAL_FUNCTION, targetCount - offset,
+              targetCount);
+      for (int source = 0; source < mapping.getSourceCount(); source++) {
+        final int target = source < start ? source : source + offset;
+        if (target >= 0 && target < targetCount) {
+          mapping.set(source, target);
+        }
+      }
+    }
+    for (CorrelationId id : ids) {
+      node =
+          node.accept(
+              new RelOptUtil.RexCorrelVariableMapShuttle(id, rowType, mapping,
+                  rexBuilder));
+    }
+    return node;
   }
 
   private static void matchFilterEnableMarkJoin(SubQueryRemoveRule rule, RelOptRuleCall call) {
@@ -1313,6 +1689,7 @@ public class SubQueryRemoveRule
   private List<RexNode> applyEnableMarkJoin(Set<CorrelationId> variablesSetOfRelNode,
       List<RexNode> expressions, RelBuilder builder) {
     List<RexNode> newExpressions = new ArrayList<>(expressions);
+    final Set<CorrelationId> declared = new HashSet<>();
     int count = 0;
     while (true) {
       final RexSubQuery e = RexUtil.SubQueryFinder.find(newExpressions);
@@ -1325,6 +1702,7 @@ public class SubQueryRemoveRule
       // Only keep the correlation that are defined in the current RelNode level, to avoid creating
       // wrong Correlate node.
       variablesSet.retainAll(variablesSetOfRelNode);
+      final RexSubQuery e2 = withNewIds(e, variablesSet, declared, builder.getCluster());
 
       RexNode target;
       // rewrite EXISTS/IN/SOME to left mark join/correlate
@@ -1333,23 +1711,23 @@ public class SubQueryRemoveRule
       case IN:
       case SOME:
         target =
-            rewriteToMarkJoin(e, variablesSet, builder,
+            rewriteToMarkJoin(e2, variablesSet, builder,
                 builder.peek().getRowType().getFieldCount());
         break;
       case SCALAR_QUERY:
         target =
-            rewriteScalarQuery(e, variablesSet, builder, 1,
+            rewriteScalarQuery(e2, variablesSet, builder, 1,
                 builder.peek().getRowType().getFieldCount());
         break;
       case ARRAY_QUERY_CONSTRUCTOR:
       case MAP_QUERY_CONSTRUCTOR:
       case MULTISET_QUERY_CONSTRUCTOR:
         target =
-            rewriteCollection(e, variablesSet, builder, 1,
+            rewriteCollection(e2, variablesSet, builder, 1,
                 builder.peek().getRowType().getFieldCount());
         break;
       case UNIQUE:
-        target = rewriteUnique(e, builder);
+        target = rewriteUnique(e2, builder);
         break;
       default:
         throw new AssertionError(e.getKind());
@@ -1374,32 +1752,28 @@ public class SubQueryRemoveRule
       RelBuilder builder, int offset) {
     builder.push(e.rel);
     final List<RexNode> rightShiftRef = RexUtil.shift(builder.fields(), offset);
-    final List<RexNode> externalPredicate = new ArrayList<>();
-    final SqlOperator externalOperator;
+    final RexNode condition;
     switch (e.getKind()) {
     case SOME:
       SqlQuantifyOperator op = (SqlQuantifyOperator) e.op;
-      externalOperator = RelOptUtil.op(op.comparisonKind, SqlStdOperatorTable.EQUALS);
+      condition =
+          compareRows(builder, op.comparisonKind, e.getOperands(),
+              rightShiftRef);
       break;
     case IN:
-      externalOperator = SqlStdOperatorTable.EQUALS;
+      condition =
+          compareRows(builder, SqlKind.EQUALS, e.getOperands(), rightShiftRef);
       break;
     case EXISTS:
-      externalOperator = SqlStdOperatorTable.EQUALS;
       assert e.getOperands().isEmpty();
+      condition = builder.literal(true);
       break;
     default:
       throw new IllegalArgumentException("Only IN/SOME/EXISTS sub-query can be rewritten to "
           + "left mark join, but got: " + e.getKind());
     }
-    Pair.zip(e.getOperands(), rightShiftRef, false).stream()
-        .map(pair -> builder.call(externalOperator, pair.left, pair.right))
-        .forEach(externalPredicate::add);
 
-    builder.join(
-        JoinRelType.LEFT_MARK,
-        RexUtil.composeConjunction(builder.getRexBuilder(), externalPredicate),
-        variablesSet);
+    builder.join(JoinRelType.LEFT_MARK, condition, variablesSet);
     return last(builder.fields());
   }
 

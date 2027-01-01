@@ -390,6 +390,10 @@ public enum SqlConformanceEnum implements SqlConformance {
     }
   }
 
+  @Override public boolean allowGeography() {
+    return this == BABEL || this == LENIENT;
+  }
+
   @Override public boolean shouldConvertRaggedUnionTypesToVarying() {
     switch (this) {
     case PRAGMATIC_99:
@@ -576,6 +580,17 @@ public enum SqlConformanceEnum implements SqlConformance {
   @Override public boolean isGroupingSetsStarAllowed() {
     switch (this) {
     case BABEL:
+    case LENIENT:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  @Override public boolean isPipeSyntaxAllowed() {
+    switch (this) {
+    case BABEL:
+    case BIG_QUERY:
     case LENIENT:
       return true;
     default:

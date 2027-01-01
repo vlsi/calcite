@@ -25,7 +25,7 @@ import org.apache.calcite.util.Util;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -62,6 +62,17 @@ public abstract class ListScope extends DelegatingScope {
       boolean nullable) {
     requireNonNull(alias, "alias");
     children.add(new ScopeChild(children.size(), alias, ns, nullable));
+  }
+
+  /** Replaces the children of this scope, renumbering them. */
+  void replaceChildren(List<ScopeChild> newChildren) {
+    final List<ScopeChild> list = ImmutableList.copyOf(newChildren);
+    children.clear();
+    for (ScopeChild child : list) {
+      children.add(
+          new ScopeChild(children.size(), child.name, child.namespace,
+              child.nullable));
+    }
   }
 
   /**

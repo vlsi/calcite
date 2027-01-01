@@ -38,13 +38,14 @@ import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexVisitorImpl;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.validate.SqlValidatorUtil;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.AbstractList;
 import java.util.List;
@@ -65,6 +66,35 @@ class ElasticsearchRules {
   };
 
   private ElasticsearchRules() {}
+
+  /**
+   * Checks if the relational expression or any of its inputs
+   * is an Aggregate (LogicalAggregate or ElasticsearchAggregate).
+   */
+  static boolean containsAggregate(RelNode node) {
+    // Handle RelSubset by checking its best or original node
+    if (node instanceof RelSubset) {
+      RelSubset subset = (RelSubset) node;
+      RelNode best = subset.getBest();
+      if (best != null) {
+        return containsAggregate(best);
+      }
+      RelNode original = subset.getOriginal();
+      if (original != null) {
+        return containsAggregate(original);
+      }
+      return false;
+    }
+    if (node instanceof Aggregate) {
+      return true;
+    }
+    for (RelNode input : node.getInputs()) {
+      if (containsAggregate(input)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /**
    * Returns 'string' if it is a call to item['string'], null otherwise.
@@ -292,6 +322,18 @@ class ElasticsearchRules {
       super(config);
     }
 
+    @Override public boolean matches(RelOptRuleCall call) {
+      final LogicalFilter filter = call.rel(0);
+      // Bound variables of a prepared statement are not known at planning
+      // time, so a condition that references them cannot be translated into
+      // an Elasticsearch query. Keep such filters above the adapter and let
+      // Calcite evaluate them once the parameters are bound.
+      if (RexUtil.containsDynamicParam(filter.getCondition())) {
+        return false;
+      }
+      return !containsAggregate(filter.getInput());
+    }
+
     @Override public RelNode convert(RelNode relNode) {
       final LogicalFilter filter = (LogicalFilter) relNode;
       final RelTraitSet traitSet = filter.getTraitSet().replace(out);
@@ -314,35 +356,6 @@ class ElasticsearchRules {
 
     protected ElasticsearchAggregateRule(Config config) {
       super(config);
-    }
-
-    /**
-     * Checks if the relational expression or any of its inputs
-     * is an Aggregate (LogicalAggregate or ElasticsearchAggregate).
-     */
-    private static boolean containsAggregate(RelNode node) {
-      // Handle RelSubset by checking its best or original node
-      if (node instanceof RelSubset) {
-        RelSubset subset = (RelSubset) node;
-        RelNode best = subset.getBest();
-        if (best != null) {
-          return containsAggregate(best);
-        }
-        RelNode original = subset.getOriginal();
-        if (original != null) {
-          return containsAggregate(original);
-        }
-        return false;
-      }
-      if (node instanceof Aggregate) {
-        return true;
-      }
-      for (RelNode input : node.getInputs()) {
-        if (containsAggregate(input)) {
-          return true;
-        }
-      }
-      return false;
     }
 
     @Override public @Nullable RelNode convert(RelNode rel) {

@@ -16,6 +16,7 @@
  */
 package org.apache.calcite.rel.externalize;
 
+import org.apache.calcite.annotations.Contract;
 import org.apache.calcite.avatica.AvaticaUtils;
 import org.apache.calcite.avatica.util.ByteString;
 import org.apache.calcite.avatica.util.TimeUnit;
@@ -89,9 +90,8 @@ import com.google.common.collect.ImmutableRangeSet;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 
-import org.checkerframework.checker.nullness.qual.NonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
+import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -196,7 +196,7 @@ public class RelJson {
   }
 
   @SuppressWarnings("unchecked")
-  private static <T extends Object> T get(Map<String, ? extends @Nullable Object> map,
+  private static <T> T get(Map<String, ? extends @Nullable Object> map,
       String key) {
     return (T) requireNonNull(map.get(key), () -> "entry for key " + key);
   }
@@ -377,7 +377,8 @@ public class RelJson {
       final Map<String, Object> map = (Map<String, Object>) o;
       final RelDataType type = getRelDataType(typeFactory, map);
       final boolean nullable = get(map, "nullable");
-      return typeFactory.createTypeWithNullability(type, nullable);
+      // ROW fields have their own serialized nullability.
+      return typeFactory.enforceTypeWithNullability(type, nullable);
     } else {
       final SqlTypeName sqlTypeName =
           requireNonNull(Util.enumVal(SqlTypeName.class, (String) o),
@@ -457,6 +458,21 @@ public class RelJson {
     map.put("distinct", node.isDistinct());
     map.put("operands", node.getArgList());
     map.put("name", node.getName());
+    if (node.isApproximate()) {
+      map.put("approximate", true);
+    }
+    if (node.ignoreNulls()) {
+      map.put("ignoreNulls", true);
+    }
+    if (node.filterArg >= 0) {
+      map.put("filter", node.filterArg);
+    }
+    if (node.distinctKeys != null) {
+      map.put("distinctKeys", toJson(node.distinctKeys));
+    }
+    if (!node.collation.getFieldCollations().isEmpty()) {
+      map.put("collation", toJson(node.collation));
+    }
     return map;
   }
 
@@ -738,6 +754,11 @@ public class RelJson {
         case MINUS:
         case CAST:
         case SAFE_CAST:
+        case ARRAY_VALUE_CONSTRUCTOR:
+        case MAP_VALUE_CONSTRUCTOR:
+        case MULTISET_VALUE_CONSTRUCTOR:
+          // The type cannot always be derived from the operands. For example,
+          // an empty ARRAY has no operands.
           map.put("type", toJson(node.getType()));
           break;
         default:
@@ -829,7 +850,8 @@ public class RelJson {
   }
 
   @SuppressWarnings({"rawtypes", "unchecked"})
-  @PolyNull RexNode toRex(RelInput relInput, @PolyNull Object o) {
+  @Contract("_, !null -> !null")
+  @Nullable RexNode toRex(RelInput relInput, @Nullable Object o) {
     final RelOptCluster cluster = relInput.getCluster();
     final RexBuilder rexBuilder = cluster.getRexBuilder();
     if (o == null) {
@@ -839,7 +861,7 @@ public class RelJson {
       final Map<String, @Nullable Object> map = (Map) o;
       final RelDataTypeFactory typeFactory = cluster.getTypeFactory();
       if (map.containsKey("op")) {
-        final Map<String, @Nullable Object> opMap = get(map, "op");
+        final Map<String, Object> opMap = get(map, "op");
         if (map.containsKey("class")) {
           opMap.put("class", get(map, "class"));
         }

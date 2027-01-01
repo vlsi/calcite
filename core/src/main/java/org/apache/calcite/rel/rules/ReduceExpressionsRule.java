@@ -75,8 +75,8 @@ import org.apache.calcite.util.Util;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -145,6 +145,12 @@ public abstract class ReduceExpressionsRule<C extends ReduceExpressionsRule.Conf
           .withOperandFor(filterClass)
           .withMatchNullability(matchNullability)
           .as(FilterReduceExpressionsRuleConfig.class));
+    }
+
+    @Override public boolean matches(RelOptRuleCall call) {
+      final Filter filter = call.rel(0);
+      // This rule does not preserve correlation variables; see guideline 6 in RelRule
+      return filter.getVariablesSet().isEmpty();
     }
 
     @Override public void onMatch(RelOptRuleCall call) {
@@ -303,6 +309,12 @@ public abstract class ReduceExpressionsRule<C extends ReduceExpressionsRule.Conf
           .withOperandFor(projectClass)
           .withMatchNullability(matchNullability)
           .as(ProjectReduceExpressionsRuleConfig.class));
+    }
+
+    @Override public boolean matches(RelOptRuleCall call) {
+      final Project project = call.rel(0);
+      // This rule does not preserve correlation variables; see guideline 6 in RelRule
+      return project.getVariablesSet().isEmpty();
     }
 
     @Override public void onMatch(RelOptRuleCall call) {
@@ -471,9 +483,46 @@ public abstract class ReduceExpressionsRule<C extends ReduceExpressionsRule.Conf
       for (RexNode expr : exprList) {
         expandedExprList.add(expr.accept(shuttle));
       }
+
+      final List<RexNode> origProjectExprs = new ArrayList<>();
+      for (RexLocalRef projectExpr : program.getProjectList()) {
+        origProjectExprs.add(expandedExprList.get(projectExpr.getIndex()));
+      }
+      final RexLocalRef origConditionRef = program.getCondition();
+      final RexNode origConditionExpr =
+          origConditionRef != null
+              ? expandedExprList.get(origConditionRef.getIndex())
+              : null;
+
       final RelOptPredicateList predicates = RelOptPredicateList.EMPTY;
       if (reduceExpressions(calc, expandedExprList, predicates, false,
           config.matchNullability(), config.treatDynamicCallsAsConstant())) {
+
+        // Check whether the output expressions actually changed.
+        // reduceExpressions may return true because it simplified an
+        // intermediate expression, but the output (projects + condition)
+        // may still be equivalent to the original.
+        boolean outputChanged = false;
+        final List<RexLocalRef> projectList = program.getProjectList();
+        assert projectList.size() == origProjectExprs.size()
+            : "projectList and origProjectExprs must have the same size";
+        for (int i = 0; i < projectList.size(); i++) {
+          if (!expandedExprList.get(projectList.get(i).getIndex())
+              .equals(origProjectExprs.get(i))) {
+            outputChanged = true;
+            break;
+          }
+        }
+        if (!outputChanged && origConditionRef != null) {
+          if (!expandedExprList.get(origConditionRef.getIndex())
+              .equals(origConditionExpr)) {
+            outputChanged = true;
+          }
+        }
+        if (!outputChanged) {
+          return;
+        }
+
         final RexProgramBuilder builder =
             new RexProgramBuilder(
                 calc.getInput().getRowType(),
@@ -605,10 +654,17 @@ public abstract class ReduceExpressionsRule<C extends ReduceExpressionsRule.Conf
         final ImmutableBitSet keys = keyBuilder.build();
         reduced |= keys.cardinality() != group.keys.cardinality();
 
+        // A RANGE frame with an offset bound (e.g. RANGE BETWEEN 1 FOLLOWING
+        // AND 2 FOLLOWING) computes its bounds from the value of the ORDER BY
+        // key. Keep the key, even if it is constant: if all rows have key 10,
+        // the frame of each row is the rows with key 11 or 12, so it is empty.
+        final boolean rangeWithOffset = !group.isRows
+            && (group.lowerBound.getOffset() != null
+                || group.upperBound.getOffset() != null);
         final List<RelFieldCollation> collationsList = group.orderKeys
             .getFieldCollations().stream()
-            .filter(fc ->
-                !predicates.constantMap.containsKey(
+            .filter(fc -> rangeWithOffset
+                || !predicates.constantMap.containsKey(
                     rexBuilder.makeInputRef(window.getInput(),
                         fc.getFieldIndex())))
             .collect(Collectors.toList());
@@ -982,7 +1038,7 @@ public abstract class ReduceExpressionsRule<C extends ReduceExpressionsRule.Conf
    * Helper class used to locate expressions that either can be reduced to
    * literals or contain redundant casts.
    */
-  protected static class ReducibleExprLocator extends RexVisitorImpl<Void> {
+  protected static class ReducibleExprLocator extends RexVisitorImpl<@Nullable Void> {
     /** Whether an expression is constant, and if so, whether it can be
      * reduced to a simpler constant. */
     enum Constancy {

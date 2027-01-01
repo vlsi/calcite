@@ -70,7 +70,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.nio.charset.Charset;
 import java.util.ArrayList;
@@ -99,6 +99,48 @@ import static java.util.Objects.requireNonNull;
  * Utility methods related to validation.
  */
 public class SqlValidatorUtil {
+  /** Validates an ordering key after the caller has resolved its scope. */
+  public static void validateGeographyOrderKey(SqlValidator validator,
+      SqlValidatorScope scope, SqlNode item) {
+    final SqlNode key = SqlUtil.stripOrderModifiers(item);
+    validateGeographyOrderKey(validator, key, validator.deriveType(scope, key));
+  }
+
+  static void validateGeographyOrderKey(SqlValidator validator, SqlNode key, RelDataType type) {
+    if (SqlTypeUtil.containsGeography(type)) {
+      throw validator.newValidationError(key, RESOURCE.geographyOrderKey());
+    }
+  }
+
+  /** Validates a key for an operation that requires value equality and hashing. */
+  public static void validateGeographyHashKey(SqlValidator validator, SqlNode node,
+      RelDataType type, String context) {
+    if (SqlTypeUtil.containsGeography(type)) {
+      throw validator.newValidationError(node, RESOURCE.geographyHashKey(context));
+    }
+  }
+
+  /** Rejects GEOGRAPHY keys in any MAP contained in a validated type. */
+  static void validateGeographyMapKeys(SqlValidator validator, SqlNode node, RelDataType type) {
+    final RelDataType key = type.getKeyType();
+    if (key != null) {
+      validateGeographyHashKey(validator, node, key, "MAP");
+    }
+    final RelDataType value = type.getValueType();
+    if (value != null) {
+      validateGeographyMapKeys(validator, node, value);
+    }
+    final RelDataType component = type.getComponentType();
+    if (component != null) {
+      validateGeographyMapKeys(validator, node, component);
+    }
+    if (type.isStruct()) {
+      for (RelDataTypeField field : type.getFieldList()) {
+        validateGeographyMapKeys(validator, node, field.getType());
+      }
+    }
+  }
+
   private SqlValidatorUtil() {}
 
   //~ Methods ----------------------------------------------------------------
@@ -122,16 +164,17 @@ public class SqlValidatorUtil {
       boolean @Nullable [] usedDataset) {
     if (namespace.isWrapperFor(TableNamespace.class)) {
       final TableNamespace tableNamespace =
-          namespace.unwrap(TableNamespace.class);
+          requireNonNull(namespace.unwrap(TableNamespace.class), "tableNamespace");
       return getRelOptTable(tableNamespace,
           requireNonNull(catalogReader, "catalogReader"), datasetName, usedDataset,
           tableNamespace.extendedFields);
     } else if (namespace.isWrapperFor(SqlValidatorImpl.DmlNamespace.class)) {
       final SqlValidatorImpl.DmlNamespace dmlNamespace =
-          namespace.unwrap(SqlValidatorImpl.DmlNamespace.class);
+          requireNonNull(namespace.unwrap(SqlValidatorImpl.DmlNamespace.class), "dmlNamespace");
       final SqlValidatorNamespace resolvedNamespace = dmlNamespace.resolve();
       if (resolvedNamespace.isWrapperFor(TableNamespace.class)) {
-        final TableNamespace tableNamespace = resolvedNamespace.unwrap(TableNamespace.class);
+        final TableNamespace tableNamespace =
+            requireNonNull(resolvedNamespace.unwrap(TableNamespace.class), "tableNamespace");
         final SqlValidatorTable validatorTable = tableNamespace.getTable();
         final List<RelDataTypeField> extendedFields = dmlNamespace.extendList == null
             ? ImmutableList.of()
@@ -246,10 +289,7 @@ public class SqlValidatorUtil {
         ImmutableBitSet.of(
             Util.transform(sourceRowType.getFieldList(),
                 RelDataTypeField::getIndex));
-    // checkerframework: found   : Set<@KeyFor("indexToField") Integer>
-    //noinspection RedundantCast
-    ImmutableBitSet target =
-        ImmutableBitSet.of((Iterable<Integer>) indexToField.keySet());
+    ImmutableBitSet target = ImmutableBitSet.of(indexToField.keySet());
     return source.intersect(target);
   }
 
@@ -826,6 +866,8 @@ public class SqlValidatorUtil {
   public static boolean hasEmptyGroup(List<SqlNode> groupClause) {
     for (SqlNode groupItem : groupClause) {
       switch (groupItem.getKind()) {
+      case GROUP_BY_DISTINCT:
+        return hasEmptyGroup(((SqlCall) groupItem).getOperandList());
       case ROLLUP:
       case CUBE:
         break;
@@ -1548,7 +1590,7 @@ public class SqlValidatorUtil {
     SqlCall call = sqlCallBinding.getCall();
     List<RelDataType> operandTypes = sqlCallBinding.collectOperandTypes();
     List<SqlNode> operands = call.getOperandList();
-    @Nullable List<SqlNode> adjustedOperands = null;
+    List<SqlNode> adjustedOperands = null;
     RelDataType elementType;
     for (int i = 0; i < operands.size(); i++) {
       if (i % 2 == 0) {
@@ -1627,7 +1669,7 @@ public class SqlValidatorUtil {
     /** Copies a list of nodes. */
     public static @Nullable SqlNodeList copy(SqlValidatorScope scope, SqlNodeList list) {
       //noinspection deprecation
-      return (@Nullable SqlNodeList) list.accept(new DeepCopier(scope));
+      return (SqlNodeList) list.accept(new DeepCopier(scope));
     }
 
     @Override public SqlNode visit(SqlNodeList list) {

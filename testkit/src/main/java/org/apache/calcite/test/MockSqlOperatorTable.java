@@ -55,7 +55,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -94,6 +94,7 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
                 new DedupFunction(),
                 new TableFunctionReturnTableFunction(),
                 new MyFunction(),
+                new DescriptorConsumerFunction(),
                 new MyAvgAggFunction(),
                 new RowFunction(),
                 new NotATableFunction(),
@@ -216,6 +217,9 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
   /** "TFRT" user-defined table function. */
   public static class TableFunctionReturnTableFunction extends SqlFunction
       implements SqlTableFunction {
+    /** Set by the constructor after the super call, which needs the operator
+     * to exist first. */
+    @SuppressWarnings("NullAway.Init")
     TableFunctionReturnTypeInference inference;
 
     public TableFunctionReturnTableFunction() {
@@ -283,7 +287,7 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
       return ScoreTableFunction::inferRowType;
     }
 
-    @Override public TableCharacteristic tableCharacteristic(int ordinal) {
+    @Override public @Nullable TableCharacteristic tableCharacteristic(int ordinal) {
       return tableParams.get(ordinal);
     }
 
@@ -356,7 +360,7 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
       return TopNTableFunction::inferRowType;
     }
 
-    @Override public TableCharacteristic tableCharacteristic(int ordinal) {
+    @Override public @Nullable TableCharacteristic tableCharacteristic(int ordinal) {
       return tableParams.get(ordinal);
     }
 
@@ -435,7 +439,7 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
           .build();
     }
 
-    @Override public TableCharacteristic tableCharacteristic(int ordinal) {
+    @Override public @Nullable TableCharacteristic tableCharacteristic(int ordinal) {
       return tableParams.get(ordinal);
     }
 
@@ -505,7 +509,7 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
           .build();
     }
 
-    @Override public TableCharacteristic tableCharacteristic(int ordinal) {
+    @Override public @Nullable TableCharacteristic tableCharacteristic(int ordinal) {
       return tableParams.get(ordinal);
     }
 
@@ -530,6 +534,26 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
       final RelDataTypeFactory typeFactory =
           opBinding.getTypeFactory();
       return typeFactory.createSqlType(SqlTypeName.BIGINT);
+    }
+  }
+
+  /** A scalar function that takes a single DESCRIPTOR argument. Unlike the
+   * window table functions, it does not validate the column names itself; it
+   * relies on {@code DESCRIPTOR} enforcing that each argument is an
+   * identifier. */
+  public static class DescriptorConsumerFunction extends SqlFunction {
+    public DescriptorConsumerFunction() {
+      super("DESCRIPTOR_CONSUMER",
+          new SqlIdentifier("DESCRIPTOR_CONSUMER", SqlParserPos.ZERO),
+          SqlKind.OTHER_FUNCTION,
+          null,
+          null,
+          OperandTypes.family(SqlTypeFamily.COLUMN_LIST),
+          SqlFunctionCategory.USER_DEFINED_FUNCTION);
+    }
+
+    @Override public RelDataType inferReturnType(SqlOperatorBinding opBinding) {
+      return opBinding.getTypeFactory().createSqlType(SqlTypeName.BIGINT);
     }
   }
 

@@ -19,12 +19,29 @@ package org.apache.calcite.rex;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.SqlKind;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Objects;
 
+import static org.apache.calcite.linq4j.Nullness.castNonNull;
+
 /**
  * Variable that references a field of a lambda expression.
+ *
+ * <p>The index of a reference is its de Bruijn index: it counts the
+ * parameters between the reference and the parameter that it refers to. The
+ * parameters of the innermost lambda that contains the reference have the
+ * indexes 0, 1, and so on; the parameters of the lambda that contains that
+ * lambda have the next indexes. For example, in
+ * {@code x -> x > 0 AND EXISTS(b, y -> y > x)}, X has index 0 in
+ * {@code x > 0}, Y has index 0 and X has index 1 in {@code y > x}.
+ * Thus, in a lambda body, two references are equal only if they refer to the
+ * same parameter.
+ *
+ * <p>A lambda that reads no parameter of an enclosing lambda has the same
+ * indexes wherever it is. Thus a rule can move such a lambda into the body of
+ * another lambda, for example when it merges two projections, and the lambda
+ * keeps its meaning. {@link RexLambda} checks the indexes.
  */
 public class RexLambdaRef extends RexSlot {
 
@@ -36,12 +53,14 @@ public class RexLambdaRef extends RexSlot {
     return SqlKind.LAMBDA_REF;
   }
 
-  @Override public <R> R accept(RexVisitor<R> visitor) {
+  @Override public <R extends @Nullable Object> R accept(RexVisitor<R> visitor) {
     return visitor.visitLambdaRef(this);
   }
 
-  @Override public <R, P> R accept(RexBiVisitor<R, P> visitor, P arg) {
-    return (R) null;
+  @Override public <R extends @Nullable Object, P extends @Nullable Object> R accept(
+      RexBiVisitor<R, P> visitor, P arg) {
+    // a lambda reference has no payload to hand a bi-visitor
+    return castNonNull(null);
   }
 
   @Override public boolean equals(final @Nullable Object obj) {

@@ -74,7 +74,7 @@ import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1017,7 +1017,6 @@ public class SubstitutionVisitor {
 
   /** Abstract base class for implementing {@link UnifyRule}. */
   public abstract static class AbstractUnifyRule extends UnifyRule {
-    @SuppressWarnings("method.invocation.invalid")
     protected AbstractUnifyRule(Operand queryOperand, Operand targetOperand,
         int slotCount) {
       super(slotCount, queryOperand, targetOperand);
@@ -1483,7 +1482,7 @@ public class SubstitutionVisitor {
         try {
           // Fail the matching when filtering condition references
           // non-grouping columns in target.
-          qInputCond.accept(new RexVisitorImpl<Void>(true) {
+          qInputCond.accept(new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitInputRef(RexInputRef inputRef) {
               if (!target.groupSets.stream()
                   .allMatch(groupSet -> groupSet.get(inputRef.getIndex()))) {
@@ -1510,6 +1509,11 @@ public class SubstitutionVisitor {
       final MutableRel unifiedAggregate =
           unifyAggregates(aggregate2, targetCond, target);
       if (unifiedAggregate == null) {
+        // permute wrapped the query's input in a throw-away aggregate, which
+        // re-parented it; undo that re-parenting, or the stale parent pointer
+        // makes later replacements land in a detached subtree and go() loop
+        // forever. See CALCITE-8033.
+        qInput.setInput(0, qInput.getInput());
         return null;
       }
       // Add Project if the mapping breaks order of fields in GroupSet
@@ -1839,7 +1843,7 @@ public class SubstitutionVisitor {
     }
 
     try {
-      RexVisitor rexVisitor = new RexVisitorImpl<Void>(true) {
+      RexVisitor rexVisitor = new RexVisitorImpl<@Nullable Void>(true) {
         @Override public Void visitInputRef(RexInputRef inputRef) {
           if (!(projects.get(inputRef.getIndex()) instanceof RexInputRef)) {
             throw Util.FoundOne.NULL;
@@ -1968,7 +1972,7 @@ public class SubstitutionVisitor {
       for (AggregateCall aggregateCall : query.aggCalls) {
         AggregateCall newAggCall = null;
         // 1. try to find rollup agg-call.
-        if (!aggregateCall.isDistinct()) {
+        if (!aggregateCall.isDistinct() && aggregateCall.distinctKeys == null) {
           int i = target.aggCalls.indexOf(aggregateCall);
           if (i >= 0) {
             // When an SqlAggFunction does not support roll up, it will return null,
@@ -2031,6 +2035,15 @@ public class SubstitutionVisitor {
       }
       newArgList.add(newArgIndex);
     }
+    final int newFilterArg;
+    if (queryAggCall.hasFilter()) {
+      newFilterArg = targetGroupByIndexes.indexOf(queryAggCall.filterArg);
+      if (newFilterArg < 0) {
+        return null;
+      }
+    } else {
+      newFilterArg = -1;
+    }
     final boolean isAllowBuild;
     if (newArgList.isEmpty()) {
       // Size of agg-call's args is empty, we stop to build a new agg-call,
@@ -2052,7 +2065,7 @@ public class SubstitutionVisitor {
     return AggregateCall.create(queryAggCall.getParserPosition(), aggregation,
         queryAggCall.isDistinct(), queryAggCall.isApproximate(),
         queryAggCall.ignoreNulls(), queryAggCall.rexList,
-        newArgList, -1, queryAggCall.distinctKeys,
+        newArgList, newFilterArg, queryAggCall.distinctKeys,
         queryAggCall.collation, queryAggCall.type,
         queryAggCall.name);
   }

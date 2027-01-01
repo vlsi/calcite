@@ -53,7 +53,7 @@ import com.google.common.collect.RangeSet;
 import com.google.common.collect.Sets;
 import com.google.common.collect.TreeRangeSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -709,6 +709,13 @@ public class RexSimplify {
         && right.getType().getSqlTypeName() == SqlTypeName.BOOLEAN;
   }
 
+  /** Returns whether {@code compareTo} can compare two literal values. The
+   * classes must be the same; for example, a DOUBLE literal can hold a
+   * BigDecimal or a Double value, and these cannot be compared. */
+  private static boolean canCompare(Comparable<?> v0, Comparable<?> v1) {
+    return v0.getClass() == v1.getClass();
+  }
+
   // e must be a comparison (=, >, >=, <, <=, !=)
   private RexNode simplifyComparison(RexCall e, RexUnknownAs unknownAs) {
     //noinspection unchecked
@@ -827,28 +834,25 @@ public class RexSimplify {
             ? rexBuilder.makeLiteral(false)
             : rexBuilder.makeNullLiteral(e.getType());
       }
-      final int comparisonResult = v0.compareTo(v1);
-      switch (e.getKind()) {
-      case EQUALS:
-        return rexBuilder.makeLiteral(comparisonResult == 0);
-      case GREATER_THAN:
-        return rexBuilder.makeLiteral(comparisonResult > 0);
-      case GREATER_THAN_OR_EQUAL:
-        return rexBuilder.makeLiteral(comparisonResult >= 0);
-      case LESS_THAN:
-        return rexBuilder.makeLiteral(comparisonResult < 0);
-      case LESS_THAN_OR_EQUAL:
-        return rexBuilder.makeLiteral(comparisonResult <= 0);
-      case NOT_EQUALS:
-        return rexBuilder.makeLiteral(comparisonResult != 0);
-      default:
-        throw new AssertionError();
+      if (canCompare(v0, v1)) {
+        final int comparisonResult = v0.compareTo(v1);
+        switch (e.getKind()) {
+        case EQUALS:
+          return rexBuilder.makeLiteral(comparisonResult == 0);
+        case GREATER_THAN:
+          return rexBuilder.makeLiteral(comparisonResult > 0);
+        case GREATER_THAN_OR_EQUAL:
+          return rexBuilder.makeLiteral(comparisonResult >= 0);
+        case LESS_THAN:
+          return rexBuilder.makeLiteral(comparisonResult < 0);
+        case LESS_THAN_OR_EQUAL:
+          return rexBuilder.makeLiteral(comparisonResult <= 0);
+        case NOT_EQUALS:
+          return rexBuilder.makeLiteral(comparisonResult != 0);
+        default:
+          throw new AssertionError();
+        }
       }
-    }
-
-    RexNode node = simplifyComparisonWithNull(e, unknownAs);
-    if (node instanceof RexLiteral) {
-      return node;
     }
 
     // If none of the arguments were simplified, return the call unchanged.
@@ -857,6 +861,10 @@ public class RexSimplify {
       e2 = e;
     } else {
       e2 = rexBuilder.makeCall(e.getParserPosition(), e.op, operands);
+    }
+    RexNode node = simplifyComparisonWithNull(e2, unknownAs);
+    if (node instanceof RexLiteral) {
+      return node;
     }
     return simplifyUsingPredicates(e2, clazz, unknownAs);
   }
@@ -929,6 +937,11 @@ public class RexSimplify {
     RexSimplify simplify = this;
     for (int i = 0; i < terms.size(); i++) {
       RexNode t = terms.get(i);
+      if (t.getKind() == SqlKind.IS_TRUE && unknownAs == FALSE) {
+        // "x IS TRUE" is "x" here, and "x" may be usable as a predicate
+        t = simplify.simplify(t, unknownAs);
+        terms.set(i, t);
+      }
       if (Predicate.of(t) == null) {
         continue;
       }
@@ -1012,7 +1025,9 @@ public class RexSimplify {
               ImmutableList.of(ref,
                   rexBuilder.makeLiteral(requireNonNull(sarg, "sarg").negate(), literal.getType(),
                       literal.getTypeName()))),
-          unknownAs.negate());
+          // The negated Sarg includes the NOT, so the new SEARCH has the same value
+          // as the NOT call; thus it is simplified with the same unknownAs.
+          unknownAs);
 
     case LITERAL:
       if (a.getType().getSqlTypeName() == SqlTypeName.BOOLEAN
@@ -1228,25 +1243,45 @@ public class RexSimplify {
   }
 
   private @Nullable RexNode simplifyIsNotNull(RexNode a) {
+    return simplifyIs(a, false);
+  }
+
+  private @Nullable RexNode simplifyIsNull(RexNode a) {
+    return simplifyIs(a, true);
+  }
+
+  /**
+   * Common implementation of {@link #simplifyIsNotNull} and {@link #simplifyIsNull}.
+   *
+   * @param a operand to simplify
+   * @param nullWanted whether to simplify {@code a IS NULL} ({@code true})
+   *                   or {@code a IS NOT NULL} ({@code false})
+   */
+  private @Nullable RexNode simplifyIs(RexNode a, boolean nullWanted) {
+    final SqlOperator op = nullWanted
+        ? SqlStdOperatorTable.IS_NULL
+        : SqlStdOperatorTable.IS_NOT_NULL;
     // Simplify the argument first,
     // call ourselves recursively to see whether we can make more progress.
     // For example, given
-    // "(CASE WHEN FALSE THEN 1 ELSE 2) IS NOT NULL" we first simplify the
-    // argument to "2", and only then we can simplify "2 IS NOT NULL" to "TRUE".
+    // "(CASE WHEN FALSE THEN 1 ELSE 2) IS [NOT] NULL" we first simplify the
+    // argument to "2", and only then we can simplify "2 IS [NOT] NULL" to a
+    // literal.
     a = simplify(a, UNKNOWN);
     boolean isSafe = isSafeExpression(a);
+    SqlParserPos pos = RexUtil.getPos(a);
     if (!a.getType().isNullable() && isSafe) {
-      return rexBuilder.makeLiteral(true);
+      return rexBuilder.makeLiteral(!nullWanted);
     }
     RexNode simplifiedResult = null;
-    SqlParserPos pos = RexUtil.getPos(a);
     if (RexUtil.isLosslessCast(a)) {
       a = RexUtil.removeCast(a);
-      // to keep this simplification, we must return IS NOT NULL(a),
+      // to keep this simplification, we must return IS [NOT] NULL(a),
       // even if we cannot do anything else
-      simplifiedResult = rexBuilder.makeCall(pos, SqlStdOperatorTable.IS_NOT_NULL, a);
+      simplifiedResult = rexBuilder.makeCall(pos, op, a);
     }
-    if (predicates.pulledUpPredicates.contains(a)) {
+    if (nullWanted ? RexUtil.isNull(a)
+        : predicates.pulledUpPredicates.contains(a)) {
       return rexBuilder.makeLiteral(true);
     }
     if (hasCustomNullabilityRules(a.getKind())) {
@@ -1258,10 +1293,11 @@ public class RexSimplify {
       if (!isSafe) {
         return simplifiedResult;
       }
-      return rexBuilder.makeLiteral(true);
+      return rexBuilder.makeLiteral(!nullWanted);
     case ANY:
-      // "f" is a strong operator, so "f(operand0, operand1) IS NOT NULL"
-      // simplifies to "operand0 IS NOT NULL AND operand1 IS NOT NULL";
+      // "f" is a strong operator, so "f(operand0, operand1) IS [NOT] NULL"
+      // simplifies to the disjunction (IS NULL) or conjunction (IS NOT NULL)
+      // of "operandX IS [NOT] NULL";
       // this branch PRESERVES the operand subtrees, so it only
       // needs SHALLOW safety of the outer operator
       if (!SafeRexVisitor.INSTANCE.isShallowSafe(a)) {
@@ -1269,82 +1305,35 @@ public class RexSimplify {
       }
       final List<RexNode> operands = new ArrayList<>();
       for (RexNode operand : ((RexCall) a).getOperands()) {
-        final RexNode simplified = simplifyIsNotNull(operand);
+        final RexNode simplified = simplifyIs(operand, nullWanted);
         if (simplified == null) {
-          operands.add(
-              rexBuilder.makeCall(RexUtil.getPos(a), SqlStdOperatorTable.IS_NOT_NULL, operand));
-        } else if (simplified.isAlwaysFalse()) {
+          operands.add(rexBuilder.makeCall(RexUtil.getPos(a), op, operand));
+        } else if (!nullWanted && simplified.isAlwaysFalse()) {
           return rexBuilder.makeLiteral(false);
         } else {
           operands.add(simplified);
         }
       }
-      return RexUtil.composeConjunction(rexBuilder, operands);
+      return nullWanted
+          ? RexUtil.composeDisjunction(rexBuilder, operands, false)
+          : RexUtil.composeConjunction(rexBuilder, operands);
     case CUSTOM:
-      if (!isSafe) {
-        return simplifiedResult;
-      }
-      switch (a.getKind()) {
-      case LITERAL:
-        return rexBuilder.makeLiteral(!((RexLiteral) a).isNull());
-      default:
-        throw new AssertionError("every CUSTOM policy needs a handler, "
-            + a.getKind());
-      }
-    case AS_IS:
-    default:
-      return simplifiedResult;
-    }
-  }
-
-  private @Nullable RexNode simplifyIsNull(RexNode a) {
-    // Simplify the argument first,
-    // call ourselves recursively to see whether we can make more progress.
-    // For example, given
-    // "(CASE WHEN FALSE THEN 1 ELSE 2) IS NULL" we first simplify the
-    // argument to "2", and only then we can simplify "2 IS NULL" to "FALSE".
-    SqlParserPos pos = RexUtil.getPos(a);
-    a = simplify(a, UNKNOWN);
-    boolean isSafe = isSafeExpression(a);
-    if (!a.getType().isNullable() && isSafe) {
-      return rexBuilder.makeLiteral(false);
-    }
-    RexNode simplifiedResult = null;
-    if (RexUtil.isLosslessCast(a)) {
-      a = RexUtil.removeCast(a);
-      // to keep this simplification, we must return IS NULL(a),
-      // even if we cannot do anything else
-      simplifiedResult = rexBuilder.makeCall(pos, SqlStdOperatorTable.IS_NULL, a);
-    }
-    if (RexUtil.isNull(a)) {
-      return rexBuilder.makeLiteral(true);
-    }
-    if (hasCustomNullabilityRules(a.getKind())) {
-      return simplifiedResult;
-    }
-    switch (Strong.policy(a)) {
-    case NOT_NULL:
-      // Drops the subtree; require full-tree safety so we don't hide runtime errors
-      if (!isSafe) {
-        return simplifiedResult;
-      }
-      return rexBuilder.makeLiteral(false);
-    case ANY:
-      // See symmetric comment in simplifyIsNotNull
-      if (!SafeRexVisitor.INSTANCE.isShallowSafe(a)) {
-        return simplifiedResult;
-      }
-      final List<RexNode> operands = new ArrayList<>();
-      for (RexNode operand : ((RexCall) a).getOperands()) {
-        final RexNode simplified = simplifyIsNull(operand);
-        if (simplified == null) {
-          operands.add(
-              rexBuilder.makeCall(RexUtil.getPos(a), SqlStdOperatorTable.IS_NULL, operand));
-        } else {
-          operands.add(simplified);
+      // LITERAL is the only kind with CUSTOM policy;
+      // for IS NULL both literal cases are already handled above
+      // (see RexUtil.isNull and the non-nullable check), so fall through
+      if (!nullWanted) {
+        if (!isSafe) {
+          return simplifiedResult;
+        }
+        switch (a.getKind()) {
+        case LITERAL:
+          return rexBuilder.makeLiteral(!((RexLiteral) a).isNull());
+        default:
+          throw new AssertionError("every CUSTOM policy needs a handler, "
+              + a.getKind());
         }
       }
-      return RexUtil.composeDisjunction(rexBuilder, operands, false);
+      // fall through
     case AS_IS:
     default:
       return simplifiedResult;
@@ -1428,6 +1417,30 @@ public class RexSimplify {
     }
   }
 
+  /** Converts a CASE branch value that was simplified with {@code unknownAs}
+   * to the type of the CASE.
+   *
+   * <p>A BOOLEAN value simplified with UNKNOWN as FALSE may be NULL where the
+   * original value was FALSE, so a cast to BOOLEAN NOT NULL would keep the
+   * NULL. IS TRUE gives the original value. Likewise, IS NOT FALSE for UNKNOWN
+   * as TRUE. */
+  private RexNode convertCaseValue(SqlParserPos pos, RelDataType caseType,
+      RexNode value, RexUnknownAs unknownAs) {
+    if (caseType.getSqlTypeName() == SqlTypeName.BOOLEAN
+        && !caseType.isNullable()
+        && value.getType().isNullable()) {
+      switch (unknownAs) {
+      case FALSE:
+        return isTrue(value);
+      case TRUE:
+        return isNotFalse(value);
+      default:
+        break;
+      }
+    }
+    return rexBuilder.makeAbstractCast(pos, caseType, value, false);
+  }
+
   private RexNode simplifyCase(RexCall call, RexUnknownAs unknownAs) {
     List<CaseBranch> inputBranches =
         CaseBranch.fromCaseOperands(rexBuilder, new ArrayList<>(call.getOperands()));
@@ -1502,7 +1515,7 @@ public class RexSimplify {
       if (sameTypeOrNarrowsNullability(caseType, value.getType())) {
         return value;
       } else {
-        return rexBuilder.makeAbstractCast(call.getParserPosition(), caseType, value, false);
+        return convertCaseValue(call.getParserPosition(), caseType, value, unknownAs);
       }
     }
 
@@ -1791,7 +1804,7 @@ public class RexSimplify {
   }
 
   private @Nullable RexNode simplifyBooleanCase(RexBuilder rexBuilder,
-      List<CaseBranch> inputBranches, @SuppressWarnings("unused") RexUnknownAs unknownAs,
+      List<CaseBranch> inputBranches, RexUnknownAs unknownAs,
       RelDataType branchType) {
     RexNode result;
 
@@ -1807,7 +1820,9 @@ public class RexSimplify {
       final RexNode cond = isTrue(branch.cond);
       final RexNode value;
       if (!branchType.equals(branch.value.getType())) {
-        value = rexBuilder.makeAbstractCast(branchType, branch.value, false);
+        value =
+            convertCaseValue(SqlParserPos.ZERO, branchType, branch.value,
+                unknownAs);
       } else {
         value = branch.value;
       }
@@ -2290,6 +2305,39 @@ public class RexSimplify {
     }
   }
 
+  /** Returns the class of the bounds of a range, or null if it has no
+   * bound. */
+  private static @Nullable Class<?> boundClass(Range<?> range) {
+    if (range.hasLowerBound()) {
+      return range.lowerEndpoint().getClass();
+    }
+    if (range.hasUpperBound()) {
+      return range.upperEndpoint().getClass();
+    }
+    return null;
+  }
+
+  /** Returns the class of the bounds of the ranges in a range set, or null if
+   * no range has a bound. */
+  private static @Nullable Class<?> boundClass(RangeSet<?> rangeSet) {
+    for (Range<?> range : rangeSet.asRanges()) {
+      final Class<?> boundClass = boundClass(range);
+      if (boundClass != null) {
+        return boundClass;
+      }
+    }
+    return null;
+  }
+
+  /** Returns whether {@code compareTo} can compare values of a class with the
+   * bounds of a range set. The classes must be the same; for example, the
+   * BigDecimal value of an exact literal cannot be compared with the Double
+   * value of an approximate literal. */
+  private static boolean canCompare(RangeSet<?> rangeSet, Class<?> valueClass) {
+    final Class<?> boundClass = boundClass(rangeSet);
+    return boundClass == null || boundClass == valueClass;
+  }
+
   /** Weakens a term so that it checks only what is not implied by predicates.
    *
    * <p>The term is broken into "ref comparison constant",
@@ -2325,6 +2373,9 @@ public class RexSimplify {
           if (c1 == null) {
             throw new AssertionError("value must not be null in "
                 + comparison.literal);
+          }
+          if (!canCompare(result, c1.getClass())) {
+            break;
           }
           switch (predicate.getKind()) {
           case NOT_EQUALS:
@@ -2452,6 +2503,12 @@ public class RexSimplify {
               final Comparable comparable1 = notEqualsComparison.literal.getValue();
               final Comparable comparable2 =
                   castNonNull(Comparison.of(prevNotEquals)).literal.getValue();
+              if (comparable1 != null
+                  && comparable2 != null
+                  && comparable1.getClass() != comparable2.getClass()) {
+                // The values cannot be compared; keep the term
+                break;
+              }
               //noinspection unchecked
               if (comparable1 != null
                   && comparable2 != null
@@ -2548,7 +2605,8 @@ public class RexSimplify {
     }
   }
 
-  private Pair<Comparable, RuntimeException> evaluate(RexNode e, Map<RexNode, Comparable> map) {
+  private Pair<@Nullable Comparable, @Nullable RuntimeException> evaluate(RexNode e,
+      Map<RexNode, Comparable> map) {
     Comparable c = null;
     RuntimeException ex = null;
     try {
@@ -2592,8 +2650,8 @@ public class RexSimplify {
           continue assignment_loop;
         }
       }
-      Pair<Comparable, RuntimeException> p0 = evaluate(foo0.e, map);
-      Pair<Comparable, RuntimeException> p1 = evaluate(foo1.e, map);
+      Pair<@Nullable Comparable, @Nullable RuntimeException> p0 = evaluate(foo0.e, map);
+      Pair<@Nullable Comparable, @Nullable RuntimeException> p1 = evaluate(foo1.e, map);
       if (p0.right != null || p1.right != null) {
         if (p0.right == null || p1.right == null) {
           throw Util.first(p0.right, p1.right);
@@ -2641,7 +2699,9 @@ public class RexSimplify {
   private RexNode simplifySearch(RexCall call, RexUnknownAs unknownAs) {
     assert call.getKind() == SqlKind.SEARCH;
     final RexNode operand = call.getOperands().get(0);
-    final RexNode simplifiedOperand = simplify(operand, unknownAs);
+    // unknownAs applies to the result of SEARCH, not to its operand. SEARCH can give
+    // different results for a NULL and a FALSE operand, so keep the value of the operand.
+    final RexNode simplifiedOperand = simplify(operand, UNKNOWN);
     final boolean operandUnchanged = operand.equals(simplifiedOperand);
     final RexNode searchOperand = operandUnchanged ? operand : simplifiedOperand;
     if (call.getOperands().get(1) instanceof RexLiteral) {
@@ -2668,11 +2728,13 @@ public class RexSimplify {
       } else if (searchOperand instanceof RexLiteral) {
         // Subject is a constant; expand and re-simplify regardless of point count,
         // since a constant subject can always be fully evaluated.
-        return simplify(RexUtil.expandSearch(rexBuilder, null, call), unknownAs);
+        return simplify(
+            RexUtil.expandSearch(rexBuilder, null, call, -1, unknownAs),
+            unknownAs);
       } else if (sarg.isPoints() && sarg.pointCount <= 1) {
         // Expand "SEARCH(x, Sarg([point]))" to "x = point"
         // and "SEARCH(x, Sarg([]))" to "false".
-        return RexUtil.expandSearch(rexBuilder, null, call);
+        return RexUtil.expandSearch(rexBuilder, null, call, -1, unknownAs);
       }
     }
     return operandUnchanged
@@ -3047,6 +3109,9 @@ public class RexSimplify {
       Map<RexNode, Pair<Range<C>, List<RexNode>>> rangeTerms, RexNode term,
       RexNode ref, C v0, SqlKind comparison) {
     Pair<Range<C>, List<RexNode>> p = rangeTerms.get(ref);
+    if (p != null && !canCompare(ImmutableRangeSet.of(p.left), v0.getClass())) {
+      return null;
+    }
     if (p == null) {
       rangeTerms.put(ref,
           Pair.of(range(comparison, v0),
@@ -3304,7 +3369,7 @@ public class RexSimplify {
   /**
    * Visitor which finds all inputs used by an expressions.
    */
-  private static class VariableCollector extends RexVisitorImpl<Void> {
+  private static class VariableCollector extends RexVisitorImpl<@Nullable Void> {
     private final Set<RexInputRef> refs = new HashSet<>();
 
     VariableCollector() {
@@ -3550,7 +3615,6 @@ public class RexSimplify {
    * <p>Returns whether the value was found.
    */
   private static <E> boolean replaceLast(List<E> list, E oldVal, E newVal) {
-    @SuppressWarnings("argument.type.incompatible")
     final int index = list.lastIndexOf(oldVal);
     if (index < 0) {
       return false;
@@ -3693,6 +3757,17 @@ public class RexSimplify {
         // is better handled by other simplifications.
         return false;
       }
+      final Comparable value =
+          requireNonNull(literal.getValueAs(Comparable.class), "value");
+      final Class<?> valueClass =
+          value instanceof Sarg ? boundClass(((Sarg<?>) value).rangeSet)
+              : value.getClass();
+      final RexSargBuilder b0 = map.get(e);
+      if (b0 != null
+          && valueClass != null
+          && !canCompare(b0.rangeSet, valueClass)) {
+        return false;
+      }
       final RexSargBuilder b =
           map.computeIfAbsent(e, e2 ->
               addFluent(newTerms, new RexSargBuilder(pos, e2, rexBuilder, negate)));
@@ -3700,8 +3775,6 @@ public class RexSimplify {
       if (negate) {
         kind = kind.negateNullSafe();
       }
-      final Comparable value =
-          requireNonNull(literal.getValueAs(Comparable.class), "value");
       switch (kind) {
       case LESS_THAN:
         b.addRange(Range.lessThan(value), literal.getType());
@@ -3859,11 +3932,12 @@ public class RexSimplify {
           () -> "Can't find leastRestrictive type among " + distinctTypes);
     }
 
-    @Override public <R> R accept(RexVisitor<R> visitor) {
+    @Override public <R extends @Nullable Object> R accept(RexVisitor<R> visitor) {
       throw new UnsupportedOperationException();
     }
 
-    @Override public <R, P> R accept(RexBiVisitor<R, P> visitor, P arg) {
+    @Override public <R extends @Nullable Object, P extends @Nullable Object> R accept(
+        RexBiVisitor<R, P> visitor, P arg) {
       throw new UnsupportedOperationException();
     }
 

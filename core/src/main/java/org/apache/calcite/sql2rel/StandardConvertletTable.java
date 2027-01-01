@@ -86,13 +86,13 @@ import org.apache.calcite.util.Util;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.initialization.qual.UnknownInitialization;
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
@@ -740,7 +740,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   protected RexNode convertCast(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       final SqlCall call) {
     RelDataTypeFactory typeFactory = cx.getTypeFactory();
@@ -875,7 +874,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   protected RexNode convertCharset(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx, SqlCall call) {
     final RexBuilder rexBuilder = cx.getRexBuilder();
     final SqlParserPos pos = call.getParserPosition();
@@ -912,7 +910,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   protected RexNode translateCharset(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx, SqlCall call) {
     final SqlParserPos pos = call.getParserPosition();
     final SqlNode expr = call.operand(0);
@@ -968,7 +965,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   public RexNode convertDatetimeMinus(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       SqlDatetimeSubtractionOperator op,
       SqlCall call) {
@@ -1137,7 +1133,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   private RexNode convertItem(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       SqlCall call) {
     final RexBuilder rexBuilder = cx.getRexBuilder();
@@ -1173,7 +1168,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   private RexNode convertColon(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       SqlCall call) {
     final RexBuilder rexBuilder = cx.getRexBuilder();
@@ -1199,11 +1193,21 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
    * @return Rex call
    */
   public RexNode convertCall(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       SqlCall call) {
     final SqlOperator op = call.getOperator();
     final RexBuilder rexBuilder = cx.getRexBuilder();
+
+    // For associative operators (AND, OR), flatten the SqlNode tree iteratively
+    // to avoid StackOverflowError on deeply nested expressions.
+    // The parser creates a left-deep binary tree for chains like
+    // "a AND b AND c AND d ...", and the default convertOperands would recurse
+    // into each nested level, causing stack overflow for large operand counts.
+    final SqlKind kind = op.getKind();
+    if (kind == SqlKind.AND || kind == SqlKind.OR) {
+      return convertAssociativeCall(cx, rexBuilder, call, op, kind);
+    }
+
     SqlOperandTypeChecker operandTypeChecker = op.getOperandTypeChecker();
     final SqlOperandTypeChecker.Consistency consistency =
         operandTypeChecker == null
@@ -1274,6 +1278,69 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
       }
     }
     return rexBuilder.makeCall(call.getParserPosition(), type, op, RexUtil.flatten(exprs, op));
+  }
+
+  /**
+   * Converts a call to an associative operator (AND, OR) by iteratively
+   * flattening the nested binary SqlNode tree into a flat list of operands,
+   * then converting each operand. This avoids StackOverflowError on deeply
+   * nested expressions.
+   */
+  private static RexNode convertAssociativeCall(
+      SqlRexContext cx,
+      RexBuilder rexBuilder,
+      SqlCall call,
+      SqlOperator op,
+      SqlKind kind) {
+    // Step 1: Iteratively collect all leaf operands from the nested
+    // binary tree. For example, AND(AND(AND(a, b), c), d) becomes [a, b, c, d].
+    final List<SqlNode> operands = new ArrayList<>();
+    final Deque<SqlNode> stack = new ArrayDeque<>();
+    stack.push(call);
+    while (!stack.isEmpty()) {
+      final SqlNode node = stack.pop();
+      if (node instanceof SqlCall && node.getKind() == kind) {
+        final SqlCall subCall = (SqlCall) node;
+        // Push right operand first, then left, so that left is processed first
+        final List<SqlNode> subOperands = subCall.getOperandList();
+        for (int i = subOperands.size() - 1; i >= 0; i--) {
+          stack.push(subOperands.get(i));
+        }
+      } else {
+        operands.add(node);
+      }
+    }
+
+    // Step 2: Convert each leaf operand.
+    final List<RexNode> exprs = new ArrayList<>();
+    for (SqlNode operand : operands) {
+      exprs.add(cx.convertExpression(operand));
+    }
+
+    // Step 3: Apply type coercion consistent with the original binary call.
+    // The validator has already checked the original binary call's operand types.
+    // We replicate the same coercion for all operands.
+    final List<RelDataType> operandTypes =
+        cx.getValidator().getValidatedOperandTypes(call);
+    if (operandTypes != null && !operandTypes.isEmpty()) {
+      // Use the first operand's validated type as the template
+      // (both operands of AND/OR have the same validated type)
+      final RelDataType targetType = operandTypes.get(0);
+      final List<RexNode> coercedExprs = new ArrayList<>();
+      for (RexNode expr : exprs) {
+        coercedExprs.add(
+            rexBuilder.ensureType(call.getParserPosition(), targetType, expr, true));
+      }
+      exprs.clear();
+      exprs.addAll(coercedExprs);
+    }
+
+    // Step 4: Flatten any nested AND/OR RexNodes that may have resulted from
+    // operand conversion (e.g. IN-to-OR expansion), then derive the return type
+    // and create a flat n-ary RexCall.
+    final List<RexNode> flatExprs = RexUtil.flatten(exprs, op);
+    final RelDataType type = rexBuilder.deriveReturnType(op, flatExprs);
+    return rexBuilder.makeCall(call.getParserPosition(), type, op, flatExprs);
   }
 
   private static List<Integer> elseArgs(int count) {
@@ -1381,7 +1448,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   private RexNode convertPlus(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx, SqlCall call) {
     final RexNode rex = convertCall(cx, call);
     switch (rex.getType().getSqlTypeName()) {
@@ -1422,7 +1488,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
   }
 
   private RexNode convertIsDistinctFrom(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       SqlCall call,
       boolean neg) {
@@ -1640,7 +1705,6 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
 
   @Deprecated // to be removed before 2.0
   public RexNode castToValidatedType(
-      @UnknownInitialization StandardConvertletTable this,
       SqlRexContext cx,
       SqlCall call,
       RexNode value) {
@@ -1900,9 +1964,8 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
       final SqlParserPos pos = SqlParserPos.ZERO;
       final RelDataType highPrecision = highPrecision(cx, varType);
 
-      final SqlNode arg =
-          getCastedSqlNode(argInput, highPrecision, pos,
-              cx.convertExpression(argInput));
+      final RexNode argRex = cx.convertExpression(argInput);
+      final SqlNode arg = getCastedSqlNode(argInput, highPrecision, pos, argRex);
 
       final SqlNode argSquared =
           SqlStdOperatorTable.MULTIPLY.createCall(pos, arg, arg);
@@ -1931,9 +1994,23 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
       final SqlNode avgSumSquaredCasted =
           getCastedSqlNode(avgSumSquared, highPrecision, pos,
               cx.convertExpression(avgSumSquared));
-      final SqlNode diff =
+      final SqlNode rawDiff =
           SqlStdOperatorTable.MINUS.createCall(pos, sumArgSquaredCasted,
               avgSumSquaredCasted);
+      final SqlNode diff;
+      switch (argRex.getType().getSqlTypeName()) {
+      case DOUBLE: case DECIMAL:
+        // As in AggregateReduceFunctionsRule, guard against a negative variance
+        // numerator caused by rounding.
+        final SqlNumericLiteral zero = SqlLiteral.createExactNumeric("0", pos);
+        diff =
+            new SqlCase(pos, null,
+                SqlNodeList.of(SqlStdOperatorTable.LESS_THAN.createCall(pos, rawDiff, zero)),
+                SqlNodeList.of(zero), rawDiff);
+        break;
+      default:
+        diff = rawDiff;
+      }
       final SqlNode diffCasted =
           getCastedSqlNode(diff, highPrecision, pos, cx.convertExpression(diff));
       final SqlNode denominator;

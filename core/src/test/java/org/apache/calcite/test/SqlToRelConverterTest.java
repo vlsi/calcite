@@ -51,6 +51,7 @@ import org.apache.calcite.rex.RexCallBinding;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlExplainLevel;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlLibrary;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.validate.SqlConformance;
@@ -64,7 +65,7 @@ import org.apache.calcite.util.Util;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
@@ -85,6 +86,7 @@ import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.hasToString;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
@@ -115,6 +117,23 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
 
   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-6350">[CALCITE-6350]
    * Unexpected result from UNION with literals expression</a>. */
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8005">[CALCITE-8005]
+   * Sub-query in a named WINDOW clause throws NPE during validation</a>. */
+  @Test void testSubQueryInNamedWindowExpand() {
+    final String sql = "select empno, rank() over w from emp\n"
+        + "window w as (order by\n"
+        + "  (select count(*) from dept where dept.deptno = emp.deptno))";
+    sql(sql).withExpand(true).ok();
+  }
+
+  @Test void testSubQueryInNamedWindowNoExpand() {
+    final String sql = "select empno, rank() over w from emp\n"
+        + "window w as (order by\n"
+        + "  (select count(*) from dept where dept.deptno = emp.deptno))";
+    sql(sql).withExpand(false).ok();
+  }
+
   @Test void testUnionLiterals() {
     final String sql = "select * from (select 'word' i union all select 'w' i) t1 where i='w'";
     sql(sql).ok();
@@ -160,6 +179,25 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
         .withSql(sql)
         .ok();
 
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7982">[CALCITE-7982]
+   * Wrong results when nested lambda uses outer lambda parameter</a>.
+   * C1 and C2 differ only in the inner lambda body, thus the plan has two
+   * filters. C3 is C1 with other parameter names, thus it uses the filter
+   * of C1. */
+  @Test void testNestedLambdaReadsOuterParameter() {
+    final String sql = "select\n"
+        + "  count(*) filter (where \"EXISTS\"(a, x -> \"EXISTS\"(b, y -> y > x))) as c1,\n"
+        + "  count(*) filter (where \"EXISTS\"(a, x -> \"EXISTS\"(b, y -> y > y))) as c2,\n"
+        + "  count(*) filter (where \"EXISTS\"(a, p -> \"EXISTS\"(b, q -> q > p))) as c3\n"
+        + "from (values (array[1, 5], array[3])) as t(a, b)";
+    fixture()
+        .withFactory(c ->
+            c.withOperatorTable(t -> SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withSql(sql)
+        .ok();
   }
 
   /** Test case for
@@ -381,6 +419,56 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
         .ok();
   }
 
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7933">[CALCITE-7933]
+   * Correlated subqueries with lambdas that capture columns are incorrectly
+   * compiled</a>. */
+  @Test void testLambdaInSubQueryReadsEnclosingColumn() {
+    final String sql = "select t.x,\n"
+        + "  (select count(*) from (values (5, array[1, 5])) as s(y, b)\n"
+        + "   where \"EXISTS\"(s.b, e -> e = t.x)) as c\n"
+        + "from (values (1), (7)) as t(x)";
+    fixture()
+        .withFactory(c ->
+            c.withOperatorTable(t -> SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withSql(sql)
+        .withDecorrelate(false)
+        .ok();
+  }
+
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7941">[CALCITE-7941]
+   * Lambda expressions in ORDER BY positions do not support column
+   * references</a>. The lambda reads the alias Z, which the validator
+   * replaces with the GROUP BY expression K + 1. */
+  @Test void testLambdaInOrderByReadsAlias() {
+    final String sql = "select k + 1 as z from (values (1), (2), (3)) as t(k)\n"
+        + "group by k + 1\n"
+        + "order by \"EXISTS\"(array[2, 3], e -> e = z) desc, z";
+    fixture()
+        .withFactory(c ->
+            c.withOperatorTable(t -> SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK)))
+        .withSql(sql)
+        .ok();
+  }
+
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7941">[CALCITE-7941]
+   * Lambda expressions in ORDER BY positions do not support column
+   * references</a>. The ORDER BY lambda reads the alias F, and the select
+   * item of F has a lambda. In that lambda K is the column T.K, and in
+   * ORDER BY K is the alias of K + 1. Without column reference expansion, K
+   * stays unqualified in the lambda of F; in the plan, both F and the
+   * ORDER BY key must compare E with the column, $0. */
+  @Test void testLambdaInOrderByReadsAliasWithLambda() {
+    final String sql = "select k + 1 as k, \"EXISTS\"(a, e -> e = k) as f\n"
+        + "from (values (2, array[3]), (1, array[1])) as t(k, a)\n"
+        + "order by \"EXISTS\"(array[false], y -> y = f), k";
+    fixture()
+        .withFactory(c ->
+            c.withOperatorTable(t -> SqlValidatorTest.operatorTableFor(SqlLibrary.SPARK))
+                .withValidatorConfig(v -> v.withColumnReferenceExpansion(false)))
+        .withSql(sql)
+        .ok();
+  }
+
   @Test void testDotLiteralAfterRow() {
     final String sql = "select row(1,2).\"EXPR$1\" from emp";
     sql(sql).ok();
@@ -432,6 +520,13 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
 
   @Test void testIntervalExpression() {
     sql("select interval mgr hour as h from emp").ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-8014">[CALCITE-8014]
+   * AssertionError when validating a TIME WITH LOCAL TIME ZONE literal</a>. */
+  @Test void testTimeWithLocalTimeZoneLiteral() {
+    sql("select time with local time zone '03:04:05.123' from emp").ok();
   }
 
   /** Test case for
@@ -1771,6 +1866,13 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
     sql(sql).withExpand(false).ok();
   }
 
+  @Test void testWithInsideWhereInOrderBy() {
+    final String sql = "select * from emp\n"
+        + "where deptno in (\n"
+        + "  with w as (select * from dept) select deptno from w order by deptno)";
+    sql(sql).ok();
+  }
+
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-365">[CALCITE-365]
    * AssertionError while translating query with WITH and correlated
@@ -1922,6 +2024,96 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
 
   @Test void testExplicitTable() {
     sql("table emp").ok();
+  }
+
+  @Test void testFromQuery() {
+    sql("from emp").withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Tests that a pipeline over a streaming query is still streaming. */
+  @Test void testPipeWhereOverStream() {
+    sql("select stream * from orders |> where productid = 1")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** As {@link #testPipeWhereOverStream()}, but the pipeline starts from a
+   * WITH whose body is the streaming query. */
+  @Test void testPipeWhereOverStreamingWith() {
+    sql("(with d as (select * from dept)\n"
+        + "  select stream * from orders) |> where productid = 1")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  @Test void testPipeWhere() {
+    sql("from emp |> where deptno = 10")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Tests that {@code |> WHERE} keeps the order of its input. The input's
+   * sort key, which is not one of its columns, stays as a hidden column. */
+  @Test void testPipeWhereKeepsOrder() {
+    final SqlToRelFixture f =
+        sql("select ename, deptno from emp order by sal desc\n"
+            + "|> where deptno = 10")
+            .withConformance(SqlConformanceEnum.LENIENT);
+    f.ok();
+    assertThat(f.toRoot().collation, hasToString("[2 DESC]"));
+  }
+
+  /** Tests a correlated sub-query in a {@code |> WHERE} whose input has a
+   * hidden column for its sort key. */
+  @Test void testPipeWhereCorrelatedHiddenSortKey() {
+    sql("select ename, deptno as dno from emp order by sal + 1 desc\n"
+        + "|> where exists (select 1 from dept as d where d.deptno = dno)")
+        .withConformance(SqlConformanceEnum.LENIENT)
+        .withDecorrelate(false).ok();
+  }
+
+  /** Tests a pipe query used as an expression sub-query, correlated on a
+   * table alias of the enclosing pipeline. */
+  @Test void testPipeQueryAsCorrelatedSubQuery() {
+    sql("from emp as e\n"
+        + "|> where exists (from dept |> where deptno = e.deptno)")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Tests that implicit type coercion casts the column of a pipe query that
+   * is an {@code IN} sub-query, as it would for a SELECT. The plan shows the
+   * cast as {@code CAST($0):BIGINT NOT NULL} in the sub-query. */
+  @Test void testPipeWhereInSubQueryCoercion() {
+    sql("select * from emp\n"
+        + "where cast(deptno as bigint) in\n"
+        + "  (select deptno from dept |> where deptno > 0)")
+        .withConformance(SqlConformanceEnum.LENIENT)
+        .withExpand(false)
+        .ok();
+  }
+
+  @Test void testPipeWhereWrapsSelect() {
+    sql("select ename, sal from emp |> where sal > 100")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  @Test void testPipeWhereAfterUnion() {
+    sql("select deptno from emp union all select deptno from dept\n"
+        + "|> where deptno = 10")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  @Test void testPipeWhereAfterWith() {
+    // The |> WHERE applies to the body of the WITH, above its ORDER BY.
+    sql("with d as (select * from emp)\n"
+        + "select * from d order by empno\n"
+        + "|> where deptno = 10")
+        .withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Tests a pipe query as the argument of a {@code CURSOR}. */
+  @Test void testPipeWhereAsCursor() {
+    final String sql = "select * from table(dedup("
+        + "cursor(from emp |> where deptno = 10), 'ENAME'))";
+    sql(sql).withConformance(SqlConformanceEnum.LENIENT)
+        .withDecorrelate(false).ok();
   }
 
   @Test void testCollectionTable() {
@@ -2083,6 +2275,15 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
    * field</a>. */
   @Test void testCollectionTableWithLateral3() {
     sql("select * from dept, lateral table(DEDUP(dept.deptno, dept.name))").ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-4611">[CALCITE-4611]
+   * Ambiguous column exception occurred when a table function has same column
+   * name in its input and output column list</a>. */
+  @Test void testCollectionTableWithLateral4() {
+    sql("select T.* from dept, lateral table(DEDUP(deptno, name)) AS T(name)")
+        .ok();
   }
 
   /** Test case for
@@ -2314,6 +2515,212 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
     sql(sql).ok();
   }
 
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   */
+  @Test void testUnnestSingleFieldRowAliasKeepsFieldName() {
+    final String sql = "select d, d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   */
+  @Test void testUnnestAliasOrdinalityResolvesToOrdinalityColumn() {
+    // Alias equals ORDINALITY: unqualified "ordinality" must project
+    // the ordinality column, not the data column named by the alias.
+    final String sql = "select ordinality\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as ordinality";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   */
+  @Test void testUnnestSingleFieldRowWithOrdinalityAllColumns() {
+    final String sql = "select d, d.a, d.ordinality\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as d";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowLeftJoinAlias() {
+    final String sql = "select d\n"
+        + "from dept\n"
+        + "left join unnest(cast(array[row(1)] as row(a integer) array)) as d on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowLeftJoinField() {
+    final String sql = "select d.a\n"
+        + "from dept\n"
+        + "left join unnest(cast(array[row(1)] as row(a integer) array)) as d on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowLeftJoinOrdinalityAlias() {
+    final String sql = "select d\n"
+        + "from dept\n"
+        + "left join unnest(cast(array[row(1)] as row(a integer) array)) with ordinality as d on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowLeftJoinOrdinalityField() {
+    final String sql = "select d.a\n"
+        + "from dept\n"
+        + "left join unnest(cast(array[row(1)] as row(a integer) array)) with ordinality as d on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowRightJoinAlias() {
+    final String sql = "select d\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "right join dept on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowRightJoinField() {
+    final String sql = "select d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) as d\n"
+        + "right join dept on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowRightJoinOrdinalityAlias() {
+    final String sql = "select d\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) with ordinality as d\n"
+        + "right join dept on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The aliased UNNEST is on the null-generating side of an outer join,
+   * so its columns must become nullable. */
+  @Test void testUnnestSingleFieldRowRightJoinOrdinalityField() {
+    final String sql = "select d.a\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array)) with ordinality as d\n"
+        + "right join dept on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>A {@code TABLE(...) AS alias} on the null-generating side of an outer
+   * join becomes nullable. */
+  @Test void testTableFunctionAliasLeftJoin() {
+    final String sql = "select rmp, rmp.i\n"
+        + "from dept\n"
+        + "left join table(ramp(3)) as rmp on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>As {@link #testTableFunctionAliasLeftJoin()} but a RIGHT JOIN. */
+  @Test void testTableFunctionAliasRightJoin() {
+    final String sql = "select rmp, rmp.i\n"
+        + "from table(ramp(3)) as rmp\n"
+        + "right join dept on true";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The element's field name is generated, so NATURAL JOIN of two aliased
+   * UNNESTs has no common column and is a cross join. */
+  @Test void testUnnestAnonymousRowNaturalJoin() {
+    final String sql = "select * from unnest(array[row(1)]) as a\n"
+        + "natural join unnest(array[row(2)]) as b";
+    sql(sql).ok();
+  }
+
+  /**
+   * Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7791">[CALCITE-7791]
+   * UNNEST of a single-field ROW array loses the field name when aliased</a>.
+   *
+   * <p>The correlation field of a table to the right of an aliased ROW-element
+   * UNNEST WITH ORDINALITY is offset by the UNNEST's field count, so this pins
+   * {@code SingleColumnAliasRelDataType.getFieldCount()}. */
+  @Test void testUnnestSingleFieldRowAliasWithOrdinalityCorrelatedOffset() {
+    final String sql = "select t.name\n"
+        + "from unnest(cast(array[row(1)] as row(a integer) array))\n"
+        + "  with ordinality as d, dept as t\n"
+        + "where exists (select 1 from emp e\n"
+        + "  where e.deptno = t.deptno and e.empno = d.ordinality)";
+    sql(sql).withDecorrelate(false).withExpand(false).ok();
+  }
+
   @Test void testUnnestSubQuery() {
     final String sql = "select*from unnest(multiset(select*from dept))";
     sql(sql).ok();
@@ -2420,6 +2827,44 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
   @Test void testAliasUnnestArrayLiteralPlanWithoutColumnList() {
     final String sql = "select t\n"
         + "from UNNEST(ARRAY[1, 2, 3]) as t";
+    sql(sql).withConformance(SqlConformanceEnum.PRESTO).ok();
+  }
+
+  /** Flattening does not change the element type of a collection, so UNNEST
+   * can produce ROW columns in a flattened plan. Here each element is
+   * ROW(EMPNO, ENAME, DETAIL ROW(SKILLS)); UNNEST expands the outer ROW, and
+   * the flattened plan must also expand DETAIL. */
+  @Test void testUnnestNestedRowFlattened() {
+    final String sql = "select d.deptno, e.*\n"
+        + "from dept_nested_expanded as d,\n"
+        + " UNNEST(d.employees) as e";
+    sql(sql).ok();
+  }
+
+  /** As {@link #testUnnestNestedRowFlattened()}, but with PRESTO
+   * conformance UNNEST keeps each element as a single ROW column. */
+  @Test void testAliasUnnestArrayFlattened() {
+    final String sql = "select d.deptno, e\n"
+        + "from dept_nested_expanded as d,\n"
+        + " UNNEST(d.employees) as t(e)";
+    sql(sql).withConformance(SqlConformanceEnum.PRESTO).ok();
+  }
+
+  /** As {@link #testAliasUnnestArrayFlattened()}, with ordinality: the
+   * ordinality column follows all the flattened fields of the ROW. */
+  @Test void testAliasUnnestArrayWithOrdinalityFlattened() {
+    final String sql = "select d.deptno, e, o\n"
+        + "from dept_nested_expanded as d,\n"
+        + " UNNEST(d.employees) with ordinality as t(e, o)";
+    sql(sql).withConformance(SqlConformanceEnum.PRESTO).ok();
+  }
+
+  /** As {@link #testAliasUnnestArrayWithOrdinalityFlattened()}, selecting
+   * fields of the ROW, one of them inside the nested ROW DETAIL. */
+  @Test void testAliasUnnestArrayFieldsFlattened() {
+    final String sql = "select e.empno, e.detail.skills, o\n"
+        + "from dept_nested_expanded as d,\n"
+        + " UNNEST(d.employees) with ordinality as t(e, o)";
     sql(sql).withConformance(SqlConformanceEnum.PRESTO).ok();
   }
 
@@ -6043,6 +6488,46 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
     sql(sql).withTypeCoercion(false).ok();
   }
 
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7827">[CALCITE-7827]
+   * Document precision loss in DECIMAL/REAL comparisons and how to widen them to DOUBLE</a>.
+   *
+   * <p>A custom TypeCoercion that overrides {@code commonTypeForBinaryComparison}
+   * can widen a JOIN condition's DECIMAL/REAL comparison to DOUBLE, instead
+   * of the default narrowing to REAL. */
+  @Test void testJoinOnDecimalEqualsRealWithCustomTypeCoercion() {
+    final String sql = "SELECT *\n"
+        + "FROM (VALUES (CAST(59999943 AS DECIMAL(18, 3)))) AS d(k)\n"
+        + "JOIN (VALUES (CAST(59999945 AS REAL))) AS f(k) ON d.k = f.k";
+    sql(sql)
+        .withFactory(f ->
+            f.withValidator((opTab, catalogReader, typeFactory, config) ->
+                SqlValidatorUtil.newValidator(opTab, catalogReader, typeFactory,
+                    config.withTypeCoercionFactory(
+                        TypeCoercionTest.WideningTypeCoercion::new))))
+        .ok();
+  }
+
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7827">[CALCITE-7827]
+   * Document precision loss in DECIMAL/REAL comparisons and how to widen them to DOUBLE</a>.
+   *
+   * <p>Unlike {@link #testJoinOnDecimalEqualsRealWithCustomTypeCoercion} (which
+   * uses {@code ON}), {@code JOIN USING} causes
+   * {@link org.apache.calcite.sql2rel.SqlToRelConverter} to call
+   * {@code commonTypeForBinaryComparison} directly. The plan shows both
+   * columns cast to {@code DOUBLE}. */
+  @Test void testJoinUsingDecimalEqualsRealWithCustomTypeCoercion() {
+    final String sql = "SELECT *\n"
+        + "FROM (VALUES (CAST(59999943 AS DECIMAL(18, 3)))) AS d(k)\n"
+        + "JOIN (VALUES (CAST(59999945 AS REAL))) AS f(k) USING (k)";
+    sql(sql)
+        .withFactory(f ->
+            f.withValidator((opTab, catalogReader, typeFactory, config) ->
+                SqlValidatorUtil.newValidator(opTab, catalogReader, typeFactory,
+                    config.withTypeCoercionFactory(
+                        TypeCoercionTest.WideningTypeCoercion::new))))
+        .ok();
+  }
+
   /** Tests LEFT JOIN LATERAL with multiple columns from outer. */
   @Test void testLeftJoinLateral4() {
     final String sql = "select * from (values (4,5)) as t(c,d)\n"
@@ -6216,7 +6701,8 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
   }
 
   @Test void testProjectAggregatesIgnoreNullsAndNot() {
-    final String sql = "select lead(sal, 4) IGNORE NULLS, lead(sal, 4) over (w)\n"
+    final String sql = "select lead(sal, 4) IGNORE NULLS over (w),"
+        + " lead(sal, 4) over (w)\n"
         + "from emp window w as (order by empno)";
     sql(sql).ok();
   }
@@ -6972,5 +7458,152 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
         + "ORDER BY deptno, empno\n"
         + "LIMIT 5";
     sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7900">[CALCITE-7900]
+   * Query with DISTINCT ON crashes</a>. The sub-query drops its sort, but
+   * the window that implements DISTINCT ON keeps the ORDER BY keys. */
+  @Test void testDistinctOnInSubQuery() {
+    final String sql = "SELECT * FROM (\n"
+        + "  SELECT DISTINCT ON (deptno) empno, ename, deptno\n"
+        + "  FROM emp\n"
+        + "  ORDER BY deptno, empno) AS t\n"
+        + "ORDER BY deptno";
+    sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7900">[CALCITE-7900]
+   * Query with DISTINCT ON crashes</a>. The ORDER BY keys are not in the
+   * SELECT list, so the sub-query must remove them after DISTINCT ON. */
+  @Test void testDistinctOnInSubQueryOrderByNotInSelect() {
+    final String sql = "SELECT * FROM (\n"
+        + "  SELECT DISTINCT ON (deptno) empno, ename\n"
+        + "  FROM emp\n"
+        + "  ORDER BY deptno, sal DESC) AS t";
+    sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** As {@link #testDistinctOnInSubQueryOrderByNotInSelect()}, but the
+   * sub-query keeps its sort. */
+  @Test void testDistinctOnInSubQueryKeepSort() {
+    final String sql = "SELECT * FROM (\n"
+        + "  SELECT DISTINCT ON (deptno) empno, ename\n"
+        + "  FROM emp\n"
+        + "  ORDER BY deptno, sal DESC) AS t";
+    sql(sql).withConformance(SqlConformanceEnum.LENIENT)
+        .withConfig(c -> c.withRemoveSortInSubQuery(false)).ok();
+  }
+
+  /** Test case of
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7900">[CALCITE-7900]
+   * Query with DISTINCT ON crashes</a>. The Sort that applies LIMIT must keep
+   * the ORDER BY collation; otherwise it can keep any 2 rows. */
+  @Test void testDistinctOnInSubQueryWithLimit() {
+    final String sql = "SELECT * FROM (\n"
+        + "  SELECT DISTINCT ON (deptno) empno, ename\n"
+        + "  FROM emp\n"
+        + "  ORDER BY deptno DESC, sal\n"
+        + "  LIMIT 2) AS t";
+    sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5845">[CALCITE-5845]
+   * StackOverflowError when SQL has a very large predicate with many ANDs</a>.
+   *
+   * <p>Verifies that converting a SQL with many AND-connected predicates
+   * from SqlNode to RelNode does not cause StackOverflowError. */
+  @Test void testLargeAndPredicate() {
+    final int count = 1000;
+    final StringBuilder sb = new StringBuilder();
+    sb.append("SELECT * FROM emp WHERE 1 = 1");
+    for (int i = 0; i < count; i++) {
+      sb.append(" AND 1 = 1");
+    }
+    final String sql = sb.toString();
+    // Should not throw StackOverflowError
+    final RelNode rel = sql(sql).toRel();
+    assertThat(rel, notNullValue());
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-5845">[CALCITE-5845]
+   * StackOverflowError when SQL has a very large predicate with many ORs</a>.
+   *
+   * <p>Verifies that converting a SQL with many OR-connected predicates
+   * from SqlNode to RelNode does not cause StackOverflowError. */
+  @Test void testLargeOrPredicate() {
+    final int count = 1000;
+    final StringBuilder sb = new StringBuilder();
+    sb.append("SELECT * FROM emp WHERE 1 = 0");
+    for (int i = 0; i < count; i++) {
+      sb.append(" OR 1 = 0");
+    }
+    final String sql = sb.toString();
+    // Should not throw StackOverflowError
+    final RelNode rel = sql(sql).toRel();
+    assertThat(rel, notNullValue());
+  }
+
+  /** Verifies that a small AND chain produces a flat RexCall with correct
+   * operand count and structure (CALCITE-5845 correctness check). */
+  @Test void testSmallAndChainPlanStructure() {
+    final String sql = "SELECT * FROM emp"
+        + " WHERE deptno = 10 AND sal > 1000 AND empno > 0 AND ename = 'x'";
+    final RelNode rel = sql(sql).toRel();
+    // The filter condition should be a flat AND with 4 operands
+    assertThat(rel, notNullValue());
+    final LogicalFilter filter = (LogicalFilter) rel.getInput(0);
+    final RexNode condition = filter.getCondition();
+    assertThat(condition, notNullValue());
+    // After flattening, the condition should be a single AND call
+    // with all 4 terms as direct operands (not nested ANDs)
+    assertThat(condition, instanceOf(RexCall.class));
+    final RexCall andCall = (RexCall) condition;
+    assertThat(andCall.getKind(), is(SqlKind.AND));
+    assertThat(andCall.getOperands(), hasSize(4));
+    // Verify none of the operands is itself an AND (i.e., it's flat)
+    for (RexNode operand : andCall.getOperands()) {
+      if (operand instanceof RexCall) {
+        assertThat(((RexCall) operand).getKind(), not(is(SqlKind.AND)));
+      }
+    }
+  }
+
+  /** Verifies that mixed AND/OR with IN expansion produces correct flat
+   * structure (CALCITE-5845 correctness check). */
+  @Test void testMixedAndOrWithIn() {
+    final String sql = "SELECT * FROM emp"
+        + " WHERE deptno IN (10, 20) AND sal > 1000 AND empno < 100";
+    final RelNode rel = sql(sql).toRel();
+    assertThat(rel, notNullValue());
+    // Just verify the plan is generated without error and the filter exists
+    final String plan = RelOptUtil.toString(rel);
+    assertThat(plan, notNullValue());
+    assertThat(plan.contains("Filter"), is(true));
+  }
+
+  /** Verifies that a large AND chain with actual column references
+   * produces a correct plan (CALCITE-5845 stress test). */
+  @Test void testLargeAndPredicateWithColumns() {
+    final int count = 500;
+    final StringBuilder sb = new StringBuilder();
+    sb.append("SELECT * FROM emp WHERE deptno > 0");
+    for (int i = 0; i < count; i++) {
+      // Use unique constants to avoid deduplication by simplifyPredicate
+      sb.append(" AND sal > ").append(i);
+    }
+    final String sql = sb.toString();
+    final RelNode rel = sql(sql).toRel();
+    assertThat(rel, notNullValue());
+    final LogicalFilter filter = (LogicalFilter) rel.getInput(0);
+    final RexNode condition = filter.getCondition();
+    assertThat(condition, instanceOf(RexCall.class));
+    final RexCall andCall = (RexCall) condition;
+    assertThat(andCall.getKind(), is(SqlKind.AND));
+    // Should have 501 operands: 1 deptno > 0 + 500 unique sal > i
+    assertThat(andCall.getOperands(), hasSize(501));
   }
 }

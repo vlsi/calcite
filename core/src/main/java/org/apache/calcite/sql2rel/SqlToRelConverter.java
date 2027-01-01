@@ -31,6 +31,7 @@ import org.apache.calcite.plan.ViewExpanders;
 import org.apache.calcite.prepare.Prepare;
 import org.apache.calcite.prepare.RelOptTableImpl;
 import org.apache.calcite.rel.BiRel;
+import org.apache.calcite.rel.CorrelationIdRenamer;
 import org.apache.calcite.rel.RelCollation;
 import org.apache.calcite.rel.RelCollationTraitDef;
 import org.apache.calcite.rel.RelCollations;
@@ -45,6 +46,7 @@ import org.apache.calcite.rel.SingleRel;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Collect;
+import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.CorrelationId;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
@@ -132,6 +134,9 @@ import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlOrderBy;
+import org.apache.calcite.sql.SqlPipeCall;
+import org.apache.calcite.sql.SqlPipeInput;
+import org.apache.calcite.sql.SqlPipeQuery;
 import org.apache.calcite.sql.SqlPivot;
 import org.apache.calcite.sql.SqlSampleSpec;
 import org.apache.calcite.sql.SqlSelect;
@@ -161,10 +166,12 @@ import org.apache.calcite.sql.util.SqlVisitor;
 import org.apache.calcite.sql.validate.AggregatingSelectScope;
 import org.apache.calcite.sql.validate.CollectNamespace;
 import org.apache.calcite.sql.validate.DelegatingScope;
+import org.apache.calcite.sql.validate.JoinScope;
 import org.apache.calcite.sql.validate.ListScope;
 import org.apache.calcite.sql.validate.MatchRecognizeScope;
 import org.apache.calcite.sql.validate.MeasureScope;
 import org.apache.calcite.sql.validate.ParameterScope;
+import org.apache.calcite.sql.validate.PipeNamespace;
 import org.apache.calcite.sql.validate.SelectScope;
 import org.apache.calcite.sql.validate.SqlLambdaScope;
 import org.apache.calcite.sql.validate.SqlMonotonicity;
@@ -195,8 +202,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.lang.reflect.Type;
@@ -407,7 +414,7 @@ public class SqlToRelConverter {
 
   @SuppressWarnings("unchecked")
   private <T extends SqlValidatorNamespace> @Nullable T getNamespaceOrNull(SqlNode node) {
-    return (@Nullable T) validator().getNamespace(node);
+    return (T) validator().getNamespace(node);
   }
 
   /** Returns the RelOptCluster in use. */
@@ -552,12 +559,19 @@ public class SqlToRelConverter {
    * If sub-query is correlated and decorrelation is enabled, performs
    * decorrelation.
    *
+   * <p>Does not decorrelate a plan that contains a sub-query. The
+   * decorrelators must not see a mixture of {@code RexSubQuery} expressions
+   * and {@code Correlate} nodes. A program that removes the sub-queries first,
+   * such as {@link org.apache.calcite.tools.Programs#standard()}, decorrelates
+   * such a plan later.
+   *
    * @param query   Query
    * @param rootRel Root relational expression
    * @return New root relational expression after decorrelation
    */
   public RelNode decorrelate(SqlNode query, RelNode rootRel) {
-    if (!config.isDecorrelationEnabled()) {
+    if (!config.isDecorrelationEnabled()
+        || RelOptUtil.containsSubQuery(rootRel)) {
       return rootRel;
     }
     final RelNode result = decorrelateQuery(rootRel);
@@ -639,7 +653,8 @@ public class SqlToRelConverter {
       query = validator().validate(query);
     }
 
-    RelNode result = convertQueryRecursive(query, top, null).rel;
+    final RelRoot root = convertQueryRecursive(query, top, null);
+    RelNode result = root.rel;
     if (top) {
       if (unwrapMeasures) {
         result = unwrapMeasures(result);
@@ -648,12 +663,9 @@ public class SqlToRelConverter {
         result = new LogicalDelta(cluster, result.getTraitSet(), result);
       }
     }
-    RelCollation collation = RelCollations.EMPTY;
-    if (!query.isA(SqlKind.DML)) {
-      if (isOrdered(query)) {
-        collation = requiredCollation(result);
-      }
-    }
+    final RelCollation collation = query.isA(SqlKind.DML)
+        ? RelCollations.EMPTY
+        : collation(query, root, top);
     checkConvertedType(query, result, top && unwrapMeasures);
 
     if (SQL2REL_LOGGER.isDebugEnabled()) {
@@ -706,8 +718,25 @@ public class SqlToRelConverter {
   }
 
   private static boolean isStream(SqlNode query) {
+    if (query instanceof SqlPipeCall) {
+      // A pipeline is a stream if the query it starts from is one. If that is
+      // a WITH, look at its body.
+      SqlNode input = ((SqlPipeCall) query).getQuery();
+      while (input instanceof SqlWith) {
+        input = ((SqlWith) input).body;
+      }
+      return isStream(input);
+    }
     return query instanceof SqlSelect
         && ((SqlSelect) query).isKeywordPresent(SqlSelectKeyword.STREAM);
+  }
+
+  /** Returns whether {@code scope} is the scope of a pipe operator's
+   * surrogate SELECT, whose children are the tables of the operator's input
+   * (see {@link Blackboard#setPipeInput}). */
+  private static boolean readsPipeInput(@Nullable SqlValidatorScope scope) {
+    return scope instanceof SelectScope
+        && ((SelectScope) scope).getNode().getFrom() instanceof SqlPipeInput;
   }
 
   public static boolean isOrdered(SqlNode query) {
@@ -719,9 +748,26 @@ public class SqlToRelConverter {
       return isOrdered(((SqlWith) query).body);
     case ORDER_BY:
       return !((SqlOrderBy) query).orderList.isEmpty();
+    case PIPE_CALL:
+      // Each pipe operator keeps its input's order.
+      return isOrdered(((SqlPipeCall) query).getQuery());
     default:
       return false;
     }
+  }
+
+  /** Returns the order of the rows of {@code query}, which has been converted
+   * to {@code root}; empty if it is not ordered or its sort was removed. */
+  private RelCollation collation(SqlNode query, RelRoot root, boolean top) {
+    if (!isOrdered(query) || removeSortInSubQuery(top)) {
+      return RelCollations.EMPTY;
+    }
+    // For SELECT, we need to call requiredCollation to track down its
+    // Sort. In other cases (e.g. WITH, pipe syntax) we can use the
+    // root.collation that was built during conversion.
+    return query.getKind() == SqlKind.SELECT
+        ? requiredCollation(root.rel)
+        : root.collation;
   }
 
   private static RelCollation requiredCollation(RelNode r) {
@@ -831,12 +877,12 @@ public class SqlToRelConverter {
     }
 
     if (select.isDistinctOn()) {
-      convertOrder(select, bb, collation, orderExprList, null, null);
-    } else {
-      convertOrder(
-          select, bb, collation, orderExprList, select.getOffset(),
-          select.getFetch());
+      convertDistinctOn(bb, select, collationList);
     }
+
+    convertOrder(
+        select, bb, collation, orderExprList, select.getOffset(),
+        select.getFetch());
 
     if (select.hasHints()) {
       final List<RelHint> hints = SqlUtil.getRelHint(hintStrategies, select.getHints());
@@ -856,20 +902,6 @@ public class SqlToRelConverter {
               }), true);
     } else {
       bb.setRoot(bb.root(), true);
-    }
-
-    if (select.isDistinctOn()) {
-      convertDistinctOn(bb, select, collationList);
-      final @Nullable RexNode offsetExpr = select.getOffset() == null
-          ? null : convertExpression(select.getOffset());
-      final @Nullable RexNode fetchExpr = select.getFetch() == null
-          ? null : convertExpression(select.getFetch());
-      if (offsetExpr != null || fetchExpr != null) {
-        bb.setRoot(
-            LogicalSort.create(bb.root(), RelCollations.EMPTY,
-                offsetExpr, fetchExpr),
-            false);
-      }
     }
   }
 
@@ -1020,9 +1052,10 @@ public class SqlToRelConverter {
       bottomNames.add(rel.getRowType().getFieldNames().get(i));
     }
 
+    final Project bottomProject = castNonNull(project);
     bb.setRoot(
-        LogicalProject.create(castNonNull(project).getInput(), project.getHints(),
-            bottomExprs, bottomNames, project.getVariablesSet()), false);
+        LogicalProject.create(bottomProject.getInput(), bottomProject.getHints(),
+            bottomExprs, bottomNames, bottomProject.getVariablesSet()), false);
 
     final ImmutableBitSet aggGroupSet = ImmutableBitSet.range(groupSet.cardinality());
     bb.setRoot(
@@ -1045,7 +1078,7 @@ public class SqlToRelConverter {
       if (idx >= 0) {
         topExprs.add(rexBuilder.makeInputRef(aggregate, idx));
       } else {
-        topExprs.add(castNonNull(project).getProjects().get(i).accept(shuttle));
+        topExprs.add(bottomProject.getProjects().get(i).accept(shuttle));
       }
     }
     bb.setRoot(
@@ -1154,6 +1187,8 @@ public class SqlToRelConverter {
             || (offset instanceof SqlLiteral
                 && Objects.equals(((SqlLiteral) offset).bigDecimalValue(), BigDecimal.ZERO)))
           && fetch == null) {
+        // DISTINCT ON may have added ORDER BY expressions; remove them
+        removeOrderExprs(bb, orderExprList);
         return;
       }
     }
@@ -1165,6 +1200,12 @@ public class SqlToRelConverter {
             fetch == null ? null : convertExpression(fetch)),
         false);
 
+    removeOrderExprs(bb, orderExprList);
+  }
+
+  /** Removes the expressions that were added to the project list only to
+   * sort the result. */
+  private void removeOrderExprs(Blackboard bb, List<SqlNode> orderExprList) {
     // If extra expressions were added to the project list for sorting,
     // add another project to remove them. But make the collation empty, because
     // we can't represent the real collation.
@@ -1372,6 +1413,17 @@ public class SqlToRelConverter {
     }
   }
 
+  /** Returns a copy of a Correlate that declares a new id. The uses of its
+   * variable in its right input get the new id. */
+  private Correlate withNewCorrelationId(Correlate correlate) {
+    final CorrelationId newId = cluster.createCorrel();
+    final RelNode right =
+        CorrelationIdRenamer.renameFreeIds(correlate.getRight(),
+            ImmutableMap.of(correlate.getCorrelationId(), newId));
+    return correlate.copy(correlate.getTraitSet(), correlate.getLeft(), right,
+        newId, correlate.getRequiredColumns(), correlate.getJoinType());
+  }
+
   private void substituteSubQuery(Blackboard bb, SubQuery subQuery) {
     if (subQuery.expr != null) {
       // Already done.
@@ -1517,10 +1569,15 @@ public class SqlToRelConverter {
                         false, false, ImmutableList.of(), args,
                         -1, null, RelCollations.EMPTY, longType, null)));
         // seek may reference the outer query; createJoin then returns
-        // a Correlate that binds the variable.
-        final RelNode join =
+        // a Correlate that binds the variable. The join with converted.r
+        // below declares the same variable, so this Correlate declares a
+        // new id.
+        final RelNode countJoin =
             createJoin(bb, bb.root(), aggregate, rexBuilder.makeLiteral(true),
                 JoinRelType.INNER);
+        final RelNode join = countJoin instanceof Correlate
+            ? withNewCorrelationId((Correlate) countJoin)
+            : countJoin;
         // As in Blackboard.register, keep the group by mapping for the new root
         final Map<Integer, Integer> projection =
             bb.mapRootRelToFieldProjection.get(bb.root());
@@ -2539,8 +2596,21 @@ public class SqlToRelConverter {
     // the inner lambda can resolve references to outer lambda parameters.
     // e.g., in x -> EXISTS(arr, y -> x + y = 4), the inner lambda's blackboard
     // needs access to "X" from the outer lambda's nameToNodeMap.
+    // The index of a reference is a de Bruijn index (see RexLambdaRef), thus
+    // in the body of this lambda, the index of a parameter of an enclosing
+    // lambda grows by the number of parameters of this lambda.
+    final int parameterCount = call.getParameters().size();
     if (bb.nameToNodeMap != null) {
-      nameToNodeMap.putAll(bb.nameToNodeMap);
+      for (Map.Entry<String, RexNode> entry : bb.nameToNodeMap.entrySet()) {
+        RexNode value = entry.getValue();
+        if (value instanceof RexLambdaRef) {
+          final RexLambdaRef ref = (RexLambdaRef) value;
+          value =
+              new RexLambdaRef(ref.getIndex() + parameterCount, ref.getName(),
+                  ref.getType());
+        }
+        nameToNodeMap.put(entry.getKey(), value);
+      }
     }
     final List<RexLambdaRef> parameters = new ArrayList<>(scope.getParameterTypes().size());
     final Map<String, RelDataType> parameterTypes = scope.getParameterTypes();
@@ -2556,7 +2626,11 @@ public class SqlToRelConverter {
     }
 
     final Blackboard lambdaBb = createBlackboard(scope, nameToNodeMap, false);
-    lambdaBb.setRoot(castNonNull(bb.inputs));
+    lambdaBb.setRoot(castNonNull(bb.inputs), bb.root, false);
+    lambdaBb.inputScope = bb.inputScope;
+    // In an aggregate query, a GROUP BY expression in the lambda reads the
+    // Aggregate result
+    lambdaBb.agg = bb.agg;
     replaceSubQueries(lambdaBb, call.getExpression(), RelOptUtil.Logic.TRUE_FALSE_UNKNOWN);
     final RexNode expr = lambdaBb.convertExpression(call.getExpression());
     return rexBuilder.makeLambdaCall(expr, parameters);
@@ -2566,7 +2640,7 @@ public class SqlToRelConverter {
     SqlCall call = (SqlCall) node;
     bb.getValidator().deriveType(bb.scope, call);
     SqlCall aggCall = call.operand(0);
-    @Nullable SqlNode filter = null;
+    SqlNode filter = null;
     if (aggCall.getKind() == SqlKind.FILTER) {
       filter = aggCall.operand(1);
       aggCall = aggCall.operand(0);
@@ -2586,7 +2660,7 @@ public class SqlToRelConverter {
     // (used by inverse distribution functions such as PERCENTILE_CONT/DISC) is
     // carried as the window's ORDER BY. Oracle forbids ORDER BY inside the OVER
     // clause for these functions, so the window's own order list is empty here.
-    @Nullable SqlNodeList groupOrderList = null;
+    SqlNodeList groupOrderList = null;
     if (aggCall.getKind() == SqlKind.WITHIN_GROUP) {
       groupOrderList = aggCall.operand(1);
       aggCall = aggCall.operand(0);
@@ -2884,8 +2958,31 @@ public class SqlToRelConverter {
     case INTERSECT:
     case EXCEPT:
     case UNION:
+    case FROM_QUERY:
+    case PIPE_CALL:
       final RelNode rel = convertQueryRecursive(from, false, null).project();
       bb.setRoot(rel, true);
+      return;
+
+    case PIPE_INPUT:
+      // If the "bb.top" flag is set, it means we are converting a pipe
+      // operator call at the top of the statement; therefore, we need to
+      // also convert the input with the top flag set. (This causes it to
+      // retain its ordering, which would otherwise be dropped for a
+      // subquery.)
+      final boolean keepOrder = bb.top;
+      SqlNode pipeInput = ((SqlPipeInput) from).getInput();
+      while (pipeInput instanceof SqlWith) {
+        pipeInput = ((SqlWith) pipeInput).body;
+      }
+      final RelRoot pipeInputRoot =
+          convertQueryRecursive(pipeInput, keepOrder, null);
+      if (keepOrder) {
+        bb.setPipeInput(pipeInputRoot.rel,
+            collation(pipeInput, pipeInputRoot, true));
+      } else {
+        bb.setPipeInput(pipeInputRoot.project(), RelCollations.EMPTY);
+      }
       return;
 
     case VALUES:
@@ -3511,6 +3608,22 @@ public class SqlToRelConverter {
     return node;
   }
 
+  /** Returns the number of fields before a namespace in the FROM list of a
+   * scope, or -1 if the namespace is not in the list. */
+  private static int fieldOffset(SqlValidatorScope scope,
+      SqlValidatorNamespace namespace) {
+    int offset = 0;
+    if (scope instanceof ListScope) {
+      for (SqlValidatorNamespace child : ((ListScope) scope).getChildren()) {
+        if (child == namespace) {
+          return offset;
+        }
+        offset += child.getRowType().getFieldCount();
+      }
+    }
+    return -1;
+  }
+
   private @Nullable CorrelationUse getCorrelationUse(Blackboard bb, final RelNode r0) {
     final Set<CorrelationId> correlatedVariables =
         RelOptUtil.getVariablesUsed(r0);
@@ -3519,8 +3632,13 @@ public class SqlToRelConverter {
     }
     final ImmutableBitSet.Builder requiredColumns = ImmutableBitSet.builder();
     final List<CorrelationId> correlNames = new ArrayList<>();
-    // Mapping from (correlId, originalFieldIndex) to projectedFieldIndex for aggregation
+    // Mapping from (correlId, originalFieldIndex) to the new field index: the
+    // projected index for aggregation, or the index relative to the join inputs
     final Map<Pair<CorrelationId, Integer>, Integer> fieldMapping = new HashMap<>();
+    // Offset in the FROM list of the first input of the join that defines the
+    // variable, and the row type of the variable, which spans the FROM list
+    int offset = 0;
+    RelDataType correlRowType = null;
 
     for (CorrelationId correlName : correlatedVariables) {
       DeferredLookup lookup =
@@ -3544,6 +3662,19 @@ public class SqlToRelConverter {
 
       if (!correlInCurrentScope) {
         continue;
+      }
+
+      if (bb.scope instanceof JoinScope) {
+        // The variable belongs to the join whose inputs contain the item it
+        // references. These inputs need not start the FROM list, as
+        // "b CROSS JOIN LATERAL (... b.x ...)" in "FROM a, b CROSS JOIN ...".
+        final List<SqlValidatorNamespace> joinChildren =
+            ((JoinScope) bb.scope).getChildren();
+        if (joinChildren.stream().noneMatch(ns -> ns == resolve.namespace)) {
+          continue;
+        }
+        offset = fieldOffset(ancestorScope, joinChildren.get(0));
+        Litmus.THROW.check(offset >= 0, "join input is not in the FROM list");
       }
 
       int namespaceOffset = 0;
@@ -3591,10 +3722,17 @@ public class SqlToRelConverter {
           throw new AssertionError("Identifier '" + lookup.originalRelName
               + "." + originalFieldName + "' is not a group expr");
         }
-      }
+      } // end for correlName
 
-      requiredColumns.set(pos);
+      requiredColumns.set(pos - offset);
       correlNames.add(correlName);
+      // Each reference to the FROM list has its own variable, and all of them
+      // have the row type of the FROM list; they are merged below
+      final RelDataType type = topLevelFieldAccess.getReferenceExpr().getType();
+      Litmus.THROW.check(correlRowType == null || correlRowType.equals(type),
+          "variables of one FROM list have different row types: {} and {}",
+          correlRowType, type);
+      correlRowType = type;
     }
 
     if (correlNames.isEmpty()) {
@@ -3613,13 +3751,36 @@ public class SqlToRelConverter {
       leaves.put(r, r.getRowType().getFieldCount());
     }
 
-    // If there are field mappings (due to aggregation), rewrite the RelNode tree
-    // to update correlation variable row type and field indices
+    // A join scope never has an aggregate root
+    Litmus.THROW.check(fieldMapping.isEmpty() || offset == 0,
+        "aggregate root in a join scope");
+    RelDataType newCorrelRowType = null;
     if (!fieldMapping.isEmpty()) {
+      newCorrelRowType = bb.root().getRowType();
+    } else if (offset > 0) {
+      final List<RelDataTypeField> fields =
+          requireNonNull(correlRowType, "correlRowType").getFieldList();
+      for (int i = offset; i < fields.size(); i++) {
+        fieldMapping.put(Pair.of(correlNames.get(0), i), i - offset);
+      }
+      newCorrelRowType =
+          typeFactory.createStructType(fields.subList(offset, fields.size()));
+    } else if (readsPipeInput(bb.scope)) {
+      // The rel of a pipe operator's input may have trailing columns for
+      // sort keys (see convertFrom), which the correlation variable lacks.
+      // Change the type of the variable to the rel's row type.
+      newCorrelRowType = bb.root().getRowType();
+      for (int i = 0; i < newCorrelRowType.getFieldCount(); i++) {
+        fieldMapping.put(Pair.of(correlNames.get(0), i), i);
+      }
+    }
+    if (newCorrelRowType != null) {
+      // Rewrite the RelNode tree to update the row type and field indices of
+      // the correlation variable
       r =
           r.accept(
               new CorrelationFieldMappingShuttle(rexBuilder, correlNames.get(0),
-                  bb.root().getRowType(), fieldMapping));
+                  newCorrelRowType, fieldMapping));
     }
 
     return new CorrelationUse(correlNames.get(0), requiredColumns.build(), r);
@@ -3996,7 +4157,7 @@ public class SqlToRelConverter {
     requireNonNull(bb.root, "bb.root");
     List<SqlNode> groupList = first(select.getGroup(), ImmutableList.of());
     List<SqlNode> selectList = select.getSelectList();
-    @Nullable SqlNode having = select.getHaving();
+    SqlNode having = select.getHaving();
 
     final AggConverter aggConverter =
         AggConverter.create(bb,
@@ -4304,7 +4465,8 @@ public class SqlToRelConverter {
       return;
     }
 
-    if (removeSortInSubQuery(bb.top)) {
+    // DISTINCT ON needs the ORDER BY even if the sort is removed
+    if (removeSortInSubQuery(bb.top) && !select.isDistinctOn()) {
       SqlNode offset = select.getOffset();
       if ((offset == null
               || (offset instanceof SqlLiteral
@@ -4459,6 +4621,9 @@ public class SqlToRelConverter {
       return convertWith((SqlWith) query, top);
     case VALUES:
       return RelRoot.of(convertValues((SqlCall) query, targetRowType), kind);
+    case FROM_QUERY:
+    case PIPE_CALL:
+      return convertPipeQuery((SqlPipeQuery) query, top);
     default:
       throw new AssertionError("not a query: " + query);
     }
@@ -4490,6 +4655,29 @@ public class SqlToRelConverter {
         .push(right)
         .union(all, 2)
         .build();
+  }
+
+  /**
+   * Converts a query written in pipe syntax.
+   */
+  private RelRoot convertPipeQuery(SqlPipeQuery query, boolean top) {
+    // Convert the query's surrogate SELECT (see
+    // SqlPipeQuery#surrogateSelect), in the scopes that the validator gave
+    // the surrogate.
+    final PipeNamespace ns = getNamespace(query);
+    final SqlSelect select = ns.getSurrogateSelect();
+    final SqlValidatorScope selectScope = validator().getWhereScope(select);
+    final MeasureScope measureScope =
+        (MeasureScope) validator().getMeasureScope(select);
+    final Blackboard bb = createBlackboard(selectScope, null, top);
+    bb.pipeQuery = query;
+    final Blackboard measureBb = new MeasureBlackboard(measureScope, bb);
+    convertSelectImpl(bb, measureBb, select);
+    final RelDataType rowType = validator().getValidatedNodeType(query);
+    final RelRoot root = RelRoot.of(bb.root(), rowType, query.getKind());
+    return top
+        ? root.withCollation(bb.pipeCollation)
+        : RelRoot.of(root.project(), rowType, query.getKind());
   }
 
   /**
@@ -4667,7 +4855,9 @@ public class SqlToRelConverter {
     final SqlValidatorNamespace targetNs = getNamespace(call);
     SqlValidatorNamespace namespace;
     if (targetNs.isWrapperFor(SqlValidatorImpl.DmlNamespace.class)) {
-      namespace = targetNs.unwrap(SqlValidatorImpl.DmlNamespace.class);
+      namespace =
+          requireNonNull(targetNs.unwrap(SqlValidatorImpl.DmlNamespace.class),
+              "DmlNamespace");
     } else {
       namespace = targetNs.resolve();
     }
@@ -4748,7 +4938,7 @@ public class SqlToRelConverter {
     }
 
     // sourceExps should not contain nulls (see the loop above)
-    @SuppressWarnings("assignment.type.incompatible")
+    @SuppressWarnings("NullAway")
     List<RexNode> nonNullExprs = sourceExps;
 
     return relBuilder.push(source)
@@ -4794,7 +4984,7 @@ public class SqlToRelConverter {
     return NullInitializerExpressionFactory.INSTANCE;
   }
 
-  private static <T extends Object> @Nullable T unwrap(@Nullable Object o, Class<T> clazz) {
+  private static <T> @Nullable T unwrap(@Nullable Object o, Class<T> clazz) {
     if (o instanceof Wrapper) {
       return ((Wrapper) o).unwrap(clazz);
     }
@@ -5104,7 +5294,7 @@ public class SqlToRelConverter {
       }
     }
 
-    final @Nullable SqlNode measure = bb.lookupMeasure(identifier);
+    final SqlNode measure = bb.lookupMeasure(identifier);
     if (measure != null) {
       return bb.convertExpression(measure);
     }
@@ -5119,6 +5309,10 @@ public class SqlToRelConverter {
     for (String name : qualified.suffix()) {
       if (e == e0.left && e0.right != null) {
         e = e0.right.apply(e, name);
+        if (e instanceof RexInputRef) {
+          // adjust the type to account for nulls introduced by outer joins
+          e = adjustInputRef(bb, (RexInputRef) e);
+        }
       } else {
         final boolean caseSensitive = true; // name already fully-qualified
         if (identifier.isStar() && bb.scope instanceof MatchRecognizeScope) {
@@ -5346,7 +5540,10 @@ public class SqlToRelConverter {
     final SqlNodeList selectList =
         validator().expandStar(select.getSelectList(), select, false);
 
-    Iterables.concat(selectList, orderList, extraList).forEach(e ->
+    // Sub-queries in a named WINDOW clause are referenced by OVER <name>
+    // in the select list, so they must be replaced here too.
+    final SqlNodeList windowList = select.getWindowList();
+    Iterables.concat(selectList, orderList, extraList, windowList).forEach(e ->
         replaceSubQueries(bb, e, RelOptUtil.Logic.TRUE_FALSE_UNKNOWN));
 
     final List<String> fieldNames = new ArrayList<>();
@@ -5399,6 +5596,26 @@ public class SqlToRelConverter {
       fieldNames.add(deriveAlias(expr, aliases, i));
     }
 
+    // Project extra fields for the sort keys of a pipe operator's input, if
+    // its order is to be kept (see convertFrom) but the operator does not
+    // output them.
+    if (!bb.pipeInputCollation.getFieldCollations().isEmpty()) {
+      final List<RelFieldCollation> fieldCollations = new ArrayList<>();
+      for (RelFieldCollation fieldCollation
+          : bb.pipeInputCollation.getFieldCollations()) {
+        final int key = fieldCollation.getFieldIndex();
+        final RexInputRef ref = rexBuilder.makeInputRef(bb.root(), key);
+        int target = exprs.indexOf(ref);
+        if (target < 0) {
+          target = exprs.size();
+          exprs.add(ref);
+          fieldNames.add(bb.root().getRowType().getFieldNames().get(key));
+        }
+        fieldCollations.add(fieldCollation.withFieldIndex(target));
+      }
+      bb.pipeCollation = RelCollations.of(fieldCollations);
+    }
+
     final List<String> uniqueFieldNames =
         SqlValidatorUtil.uniquify(fieldNames,
             catalogReader.nameMatcher().isCaseSensitive());
@@ -5419,6 +5636,11 @@ public class SqlToRelConverter {
           .projectNamed(project1.getProjects(), uniqueFieldNames, true,
               ImmutableSet.of(p.id))
           .build();
+    } else if (bb.pipeQuery != null
+        && RexUtil.isIdentity(exprs, bb.root().getRowType())
+        && uniqueFieldNames.equals(bb.root().getRowType().getFieldNames())) {
+      // No need for an identity Project for each step of a pipeline.
+      r = bb.root();
     } else {
       r = relBuilder.push(bb.root()).projectNamed(exprs, uniqueFieldNames, true).build();
     }
@@ -5662,8 +5884,27 @@ public class SqlToRelConverter {
      * statement.
      */
     public final SqlValidatorScope scope;
+
+    /**
+     * Scope of the query that owns {@link #inputs}. It is {@link #scope},
+     * except in the blackboard of a lambda, which has the inputs of the
+     * blackboard that contains the lambda.
+     */
+    SqlValidatorScope inputScope;
     private final @Nullable Map<String, RexNode> nameToNodeMap;
     public @Nullable RelNode root;
+
+    /** Query written in pipe syntax whose surrogate SELECT this blackboard
+     * converts, or null. */
+    @Nullable SqlPipeQuery pipeQuery;
+
+    /** Order of the rows of a pipe operator's input, in the input's field
+     * numbering. */
+    RelCollation pipeInputCollation = RelCollations.EMPTY;
+
+    /** Order of the rows of the pipe operator that this blackboard converts,
+     * in the field numbering of {@link #root}. */
+    RelCollation pipeCollation = RelCollations.EMPTY;
     private @Nullable List<RelNode> inputs;
     private final Map<CorrelationId, RexFieldAccess> mapCorrelateToRex =
         new HashMap<>();
@@ -5721,6 +5962,7 @@ public class SqlToRelConverter {
     protected Blackboard(@Nullable SqlValidatorScope scope,
         @Nullable Map<String, RexNode> nameToNodeMap, boolean top) {
       this.scope = requireNonNull(scope, "scope");
+      this.inputScope = this.scope;
       this.nameToNodeMap = nameToNodeMap;
       this.top = top;
     }
@@ -5968,14 +6210,7 @@ public class SqlToRelConverter {
       // We assume that the order of the from clause items has been
       // preserved.
       final SqlValidatorScope ancestorScope = resolve.scope;
-      boolean isParent = ancestorScope != scope;
-      // When in a lambda scope, external references to tables that are part
-      // of the current blackboard's inputs should be resolved locally, not
-      // as correlation variables. The lambda blackboard inherits inputs from
-      // its parent blackboard.
-      if (isParent && scope instanceof SqlLambdaScope && inputs != null) {
-        isParent = false;
-      }
+      final boolean isParent = ancestorScope != inputScope;
       if ((inputs != null) && !isParent) {
         // For a ListScope, use the row types of the scope's children, not the
         // leaves of the inputs: the leaves can include sub-queries that were
@@ -5988,7 +6223,18 @@ public class SqlToRelConverter {
         } else {
           final LookupContext rels =
               new LookupContext(this, inputs, systemFieldList.size());
-          node = lookup(resolve.path.steps().get(0).i, rels);
+          final int i = resolve.path.steps().get(0).i;
+          if (readsPipeInput(ancestorScope)) {
+            // The scope's children are the input's tables.
+            int offset = rels.findRel(0).getValue();
+            for (int j = 0; j < i; j++) {
+              offset += ((ListScope) requireNonNull(ancestorScope, "ancestorScope"))
+                  .getChildren().get(j).getRowType().getFieldCount();
+            }
+            node = rexBuilder.makeRangeReference(rowType, offset, false);
+          } else {
+            node = lookup(i, rels);
+          }
         }
         return Pair.of(node, (e, fieldName) -> {
           final RelDataTypeField field =
@@ -6040,6 +6286,15 @@ public class SqlToRelConverter {
           });
         }
       }
+    }
+
+    /** Sets the root to the rel of a pipe operator's input. The scope's
+     * children are then the input's tables, which all read that one rel; see
+     * {@link #lookupExp}. The rel may also have trailing columns that hold
+     * sort keys of its {@code collation}. */
+    void setPipeInput(RelNode input, RelCollation collation) {
+      setRoot(input, true);
+      pipeInputCollation = collation;
     }
 
     /**
@@ -6636,6 +6891,13 @@ public class SqlToRelConverter {
           }
           return super.visitFieldAccess(fieldAccess);
         }
+
+        @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
+          final RelNode r =
+              subQuery.rel.accept(CorrelationFieldMappingShuttle.this);
+          return super.visitSubQuery(
+              r == subQuery.rel ? subQuery : subQuery.clone(r));
+        }
       });
     }
   }
@@ -6917,13 +7179,13 @@ public class SqlToRelConverter {
   /**
    * Visitor that collects all aggregate functions in a {@link SqlNode} tree.
    */
-  private static class AggregateFinder extends SqlBasicVisitor<Void> {
+  private static class AggregateFinder extends SqlBasicVisitor<@Nullable Void> {
     final List<SqlNode> list = new ArrayList<>();
     final List<SqlNode> filterList = new ArrayList<>();
     final List<SqlNode> distinctList = new ArrayList<>();
     final List<SqlNode> orderList = new ArrayList<>();
 
-    @Override public Void visit(SqlCall call) {
+    @Override public @Nullable Void visit(SqlCall call) {
       // ignore window aggregates and ranking functions (associated with OVER operator)
       if (call.getOperator().getKind() == SqlKind.OVER) {
         return null;

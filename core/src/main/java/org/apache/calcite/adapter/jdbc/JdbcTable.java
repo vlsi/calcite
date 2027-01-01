@@ -56,12 +56,13 @@ import org.apache.calcite.util.Util;
 
 import com.google.common.base.Suppliers;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -78,7 +79,6 @@ import static java.util.Objects.requireNonNull;
  */
 public class JdbcTable extends AbstractQueryableTable
     implements TranslatableTable, ScannableTable, ModifiableTable {
-  @SuppressWarnings("methodref.receiver.bound.invalid")
   private final Supplier<RelProtoDataType> protoRowTypeSupplier =
       Suppliers.memoize(this::supplyProto);
   public final JdbcSchema jdbcSchema;
@@ -102,11 +102,31 @@ public class JdbcTable extends AbstractQueryableTable
     return "JdbcTable {" + jdbcTableName + "}";
   }
 
+  @Override public boolean equals(@Nullable Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (obj == null || getClass() != obj.getClass()) {
+      return false;
+    }
+    final JdbcTable other = (JdbcTable) obj;
+    return jdbcSchema == other.jdbcSchema
+        && Objects.equals(jdbcCatalogName, other.jdbcCatalogName)
+        && Objects.equals(jdbcSchemaName, other.jdbcSchemaName)
+        && jdbcTableName.equals(other.jdbcTableName)
+        && jdbcTableType == other.jdbcTableType;
+  }
+
+  @Override public int hashCode() {
+    return Objects.hash(System.identityHashCode(jdbcSchema), jdbcCatalogName,
+        jdbcSchemaName, jdbcTableName, jdbcTableType);
+  }
+
   @Override public Schema.TableType getJdbcTableType() {
     return jdbcTableType;
   }
 
-  @Override public <C extends Object> @Nullable C unwrap(Class<C> aClass) {
+  @Override public <C> @Nullable C unwrap(Class<C> aClass) {
     if (aClass.isInstance(jdbcSchema.getDataSource())) {
       return aClass.cast(jdbcSchema.getDataSource());
     } else if (aClass.isInstance(jdbcSchema.dialect)) {

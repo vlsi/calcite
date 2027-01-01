@@ -16,6 +16,8 @@
  */
 package org.apache.calcite.sql.validate;
 
+import org.apache.calcite.annotations.Contract;
+import org.apache.calcite.annotations.RequiresNonNull;
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.linq4j.function.Functions;
 import org.apache.calcite.plan.RelOptTable;
@@ -76,8 +78,12 @@ import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlOrderBy;
 import org.apache.calcite.sql.SqlOverOperator;
+import org.apache.calcite.sql.SqlPipeCall;
+import org.apache.calcite.sql.SqlPipeInput;
+import org.apache.calcite.sql.SqlPipeQuery;
 import org.apache.calcite.sql.SqlPivot;
 import org.apache.calcite.sql.SqlSampleSpec;
+import org.apache.calcite.sql.SqlSearchClause;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSelectKeyword;
 import org.apache.calcite.sql.SqlSnapshot;
@@ -133,13 +139,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 
 import org.apiguardian.api.API;
-import org.checkerframework.checker.initialization.qual.UnknownInitialization;
-import org.checkerframework.checker.nullness.qual.KeyFor;
-import org.checkerframework.checker.nullness.qual.NonNull;
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
-import org.checkerframework.checker.nullness.qual.RequiresNonNull;
-import org.checkerframework.dataflow.qual.Pure;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.math.BigDecimal;
@@ -165,6 +165,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
@@ -302,6 +303,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
   private boolean inWindow;                        // Allow nested aggregates
 
+  private boolean validatingOverOperand;           // Validating OVER operand
+
   private final SqlValidatorImpl.ValidationErrorFunction validationErrorFunction =
       new SqlValidatorImpl.ValidationErrorFunction();
 
@@ -345,7 +348,6 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     groupFinder = new AggFinder(opTab, false, false, true, null, nameMatcher);
     aggOrOverOrGroupFinder =
         new AggFinder(opTab, true, true, true, null, nameMatcher);
-    @SuppressWarnings("argument.type.incompatible")
     TypeCoercion typeCoercion = config.typeCoercionFactory().create(typeFactory, this);
     this.typeCoercion = typeCoercion;
 
@@ -379,17 +381,14 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     return config.conformance();
   }
 
-  @Pure
   @Override public SqlValidatorCatalogReader getCatalogReader() {
     return catalogReader;
   }
 
-  @Pure
   @Override public SqlOperatorTable getOperatorTable() {
     return opTab;
   }
 
-  @Pure
   @Override public RelDataTypeFactory getTypeFactory() {
     return typeFactory;
   }
@@ -452,6 +451,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         ns = new TableConstructorNamespace(this, call, cursorScope, call);
       } else if (query.getKind() == SqlKind.WITH) {
         ns = new WithNamespace(this, (SqlWith) call, call);
+      } else if (query.isA(SqlKind.PIPE_QUERY)) {
+        // Should be registered already by registerSubQueries, along with
+        // the surrogates of its operators.
+        ns = getNamespaceOrThrow(query);
       } else {
         throw Util.unexpected(query.getKind());
       }
@@ -693,23 +696,18 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     for (String name : commonColumnNames) {
       if (matcher.matches(identifier.getSimple(), name)) {
-        final List<SqlNode> qualifiedNode = new ArrayList<>();
-        for (ScopeChild child : requireNonNull(scope, "scope").children) {
-          if (matcher.indexOf(child.namespace.getRowType().getFieldNames(), name) >= 0) {
-            final SqlIdentifier exp =
-                new SqlIdentifier(
-                    ImmutableList.of(child.name, name),
-                    identifier.getParserPosition());
-            qualifiedNode.add(exp);
-          }
-        }
-
-        assert qualifiedNode.size() == 2;
+        // Take the column from each input of this join, not from every table
+        // of the FROM clause; an input that is a NATURAL or USING join on the
+        // column gives one column, as in 'a JOIN b USING (x) JOIN c USING (x)'
+        final List<SqlNode> qualifiedNode =
+            ImmutableList.of(
+                joinInputColumn(join, true, name, identifier, scope),
+                joinInputColumn(join, false, name, identifier, scope));
 
         // COALESCE is only needed for FULL JOIN; for RIGHT JOIN use the right
         // column (always non-null), and for INNER/LEFT JOIN use the left column.
         final JoinType joinType = join.getJoinType();
-        final SqlNode colRef;
+        SqlNode colRef;
         if (joinType.generatesNullsOnLeft() && joinType.generatesNullsOnRight()) {
           colRef =
               SqlStdOperatorTable.COALESCE.createCall(
@@ -720,6 +718,25 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           colRef = qualifiedNode.get(1);
         } else {
           colRef = qualifiedNode.get(0);
+        }
+
+        // For joins other than FULL JOIN, the common column is represented by
+        // one input column. Cast it to the common type of both inputs, as in
+        // the SELECT * expansion in Permute.
+        if (!joinType.generatesNullsOnLeft()
+            || !joinType.generatesNullsOnRight()) {
+          final RelDataType leftType = deriveType(scope, qualifiedNode.get(0));
+          final RelDataType rightType = deriveType(scope, qualifiedNode.get(1));
+          final RelDataType commonType =
+              requireNonNull(
+                  SqlTypeUtil.leastRestrictiveForComparison(typeFactory, leftType,
+                      rightType),
+                  () -> "leastRestrictiveForComparison for types " + leftType
+                      + " and " + rightType);
+          final RelDataType colRefType = joinType.generatesNullsOnLeft()
+              ? rightType
+              : leftType;
+          colRef = maybeCast(colRef, colRefType, commonType);
         }
 
         // If there is an alias for the column, no need to wrap with an AS operator
@@ -741,6 +758,46 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     } else {
       return identifier;
     }
+  }
+
+  /** Returns the column {@code name} of an input of a join.
+   *
+   * @param join       Join whose left or right input has the column
+   * @param left       Whether to use the left input (true) or the right
+   *                   input (false); not the join type
+   * @param name       Column name
+   * @param identifier Identifier being expanded, for the parser position
+   * @param scope      Scope of the SELECT
+   */
+  private SqlNode joinInputColumn(SqlJoin join, boolean left, String name,
+      SqlIdentifier identifier, SelectScope scope) {
+    final SqlNode input = left ? join.getLeft() : join.getRight();
+    final SqlIdentifier id =
+        new SqlIdentifier(name, identifier.getParserPosition());
+    final List<ScopeChild> children;
+    if (input instanceof SqlJoin) {
+      // A NATURAL or USING join on the column gives one column
+      final SqlNode expanded =
+          expandExprFromJoin((SqlJoin) input, id, scope, false);
+      if (expanded != id) {
+        return expanded;
+      }
+      children = ((ListScope) getJoinScope(input)).children;
+    } else {
+      // The tables of the left input come first in the join's scope
+      final List<ScopeChild> joinChildren =
+          ((ListScope) getJoinScope(join)).children;
+      children =
+          ImmutableList.of(left ? joinChildren.get(0) : Util.last(joinChildren));
+    }
+    final SqlNameMatcher matcher = catalogReader.nameMatcher();
+    for (ScopeChild child : children) {
+      if (matcher.indexOf(child.namespace.getRowType().getFieldNames(), name) >= 0) {
+        return new SqlIdentifier(ImmutableList.of(child.name, name),
+            identifier.getParserPosition());
+      }
+    }
+    throw new AssertionError("column " + name + " not found in " + input);
   }
 
   private static void validateQualifiedCommonColumn(SqlJoin join,
@@ -1265,7 +1322,12 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     scope = new CatalogScope(scope, ImmutableList.of("CATALOG"));
     final SqlNode topNode2 = validateScopedExpression(topNode, scope);
     final RelDataType type = getValidatedNodeType(topNode2);
-    Util.discard(type);
+    if (topNode2 != topNode) {
+      // The top node was rewritten (for example "TABLE t" becomes
+      // "SELECT * FROM t"). Callers such as Prepare still hold the original
+      // node and ask for its type, so register the type for it as well.
+      setValidatedNodeType(topNode, type);
+    }
     return topNode2;
   }
 
@@ -1348,7 +1410,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
     final SqlValidatorNamespace ns = getNamespaceOrThrow(node);
     if (ns.isWrapperFor(IdentifierNamespace.class)) {
-      IdentifierNamespace idNs = ns.unwrap(IdentifierNamespace.class);
+      IdentifierNamespace idNs = requireNonNull(ns.unwrap(IdentifierNamespace.class), "idNs");
       final SqlIdentifier id = idNs.getId();
       for (int i = 0; i < id.names.size(); i++) {
         if (pos.toString().equals(
@@ -1626,39 +1688,44 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       RelDataType type = namespace.getType();
 
       if (node == top) {
-        final FilterRequirement filterRequirement =
-            namespace.getFilterRequirement();
-
-        // Either of the following two conditions result in an invalid query:
-        // 1) A top-level namespace must not return any must-filter fields.
-        // A non-top-level namespace (e.g. a subquery) may return must-filter
-        // fields; these are neutralized if the consuming query filters on them.
-        // 2) A top-level namespace must not have any remnant-must-filter fields.
-        // Remnant must filter fields are fields that are not selected and cannot
-        // be defused unless a bypass field defuses it.
-        if (!filterRequirement.filterFields.isEmpty()
-            || !filterRequirement.remnantFilterFields.isEmpty()) {
-          Stream<String> mustFilterStream =
-              filterRequirement.filterFields.stream()
-                  .mapToObj(namespace.getRowType().getFieldNames()::get);
-          Stream<String> remnantStream =
-              filterRequirement.remnantFilterFields.stream()
-                  .map(q -> q.suffix().get(0));
-
-          // Set of field names, sorted alphabetically for determinism.
-          Set<String> fieldNameSet =
-              Stream.concat(mustFilterStream, remnantStream)
-                  .collect(Collectors.toCollection(TreeSet::new));
-          throw newValidationError(node,
-              RESOURCE.mustFilterFieldsMissing(fieldNameSet.toString()));
+        // The top-level filter check applies only to namespaces that expose rows to the caller.
+        // A DML statement's target namespace does not: its must-filter fields describe how the
+        // table is read, not how it is written. The source query of a DML statement is checked
+        // separately (see validateDmlSourceFilterRequirement).
+        if (!(namespace instanceof DmlNamespace)) {
+          checkFilterRequirementSatisfied(namespace, node);
         }
-
         if (!config.embeddedQuery()) {
           type = SqlTypeUtil.fromMeasure(typeFactory, type);
         }
       }
       setValidatedNodeType(node, type);
     }
+  }
+
+  /**
+   * Checks that {@code namespace} exposes no unsatisfied must-filter
+   * obligations, and throws otherwise.
+   */
+  void checkFilterRequirementSatisfied(SqlValidatorNamespace namespace, SqlNode node) {
+    namespace.getRowType(); // ensure the source namespace has been validated
+    final FilterRequirement filterRequirement = namespace.getFilterRequirement();
+    if (filterRequirement.filterFields.isEmpty()
+        && filterRequirement.remnantFilterFields.isEmpty()) {
+      return;
+    }
+    final Stream<String> mustFilterStream =
+        filterRequirement.filterFields.stream()
+            .mapToObj(namespace.getRowType().getFieldNames()::get);
+    final Stream<String> remnantStream =
+        filterRequirement.remnantFilterFields.stream()
+            .map(q -> q.suffix().get(0));
+
+    // Set of field names, sorted alphabetically for determinism.
+    final Set<String> fieldNameSet =
+        Stream.concat(mustFilterStream, remnantStream)
+            .collect(Collectors.toCollection(TreeSet::new));
+    throw newValidationError(node, RESOURCE.mustFilterFieldsMissing(fieldNameSet.toString()));
   }
 
   @Override public SqlValidatorScope getEmptyScope() {
@@ -1893,8 +1960,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           RESOURCE.offsetFetchValueMustNotBeNegative(kind));
     }
     validateNoAggs(aggOrOverFinder, node, kind);
-    node.accept(new SqlBasicVisitor<Void>() {
-      @Override public Void visit(SqlIdentifier id) {
+    node.accept(new SqlBasicVisitor<@Nullable Void>() {
+      @Override public @Nullable Void visit(SqlIdentifier id) {
         if (makeNullaryCall(id) != null) {
           return null;
         }
@@ -1913,7 +1980,6 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
               type.getFullTypeString()));
     }
   }
-
   /**
    * Performs expression rewrites which are always used unconditionally. These
    * rewrites massage the expression tree into a standard form so that the
@@ -1925,8 +1991,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
    * @param underFrom whether node appears directly under a FROM clause
    * @return rewritten expression, or null if the original expression is null
    */
-  protected @PolyNull SqlNode performUnconditionalRewrites(
-      @PolyNull SqlNode node,
+  @Contract("!null, _ -> !null")
+  protected @Nullable SqlNode performUnconditionalRewrites(
+      @Nullable SqlNode node,
       boolean underFrom) {
     if (node == null) {
       return null;
@@ -2443,6 +2510,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       // a known type with the unknown type
       return;
     }
+    SqlValidatorUtil.validateGeographyMapKeys(this, node, type);
     nodeToTypeMap.put(node, type);
   }
 
@@ -2728,7 +2796,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       SqlNode exp,
       SelectScope scope,
       final boolean includeSystemVars) {
-    final @Nullable String alias = SqlValidatorUtil.alias(exp);
+    final String alias = SqlValidatorUtil.alias(exp);
     String uniqueAlias =
         SqlValidatorUtil.uniquify(
             alias, aliases, SqlValidatorUtil.EXPR_SUGGESTER);
@@ -2907,6 +2975,38 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
    */
   // CHECKSTYLE: OFF
   // CheckStyle thinks this method is too long
+  /**
+   * Creates a scope for a lateral table: the items to the left of it are
+   * visible, but the namespaces registered for the table itself (such as its
+   * alias) are not, because they are added after the snapshot is taken.
+   */
+  private TableScope createLateralTableScope(
+      SqlValidatorScope parentScope0,
+      @Nullable SqlValidatorScope usingScope,
+      SqlNode node) {
+    SqlValidatorScope s = usingScope;
+    while (s instanceof JoinScope) {
+      s = ((JoinScope) s).getUsingScope();
+    }
+    final SqlNode node2 = s != null ? s.getNode() : node;
+    final TableScope tableScope = new TableScope(parentScope0, node2);
+    // The items to the left of this one are visible, also those before an
+    // enclosing join, as "a" in "FROM a, LATERAL (...) CROSS JOIN b".
+    // JoinScope propagates each child to the enclosing JoinScope, so the
+    // outermost one holds all of them, in FROM-list order.
+    SqlValidatorScope outer = usingScope;
+    while (outer instanceof JoinScope
+        && ((JoinScope) outer).getUsingScope() instanceof JoinScope) {
+      outer = ((JoinScope) outer).getUsingScope();
+    }
+    if (outer instanceof ListScope) {
+      for (ScopeChild child : ((ListScope) outer).children) {
+        tableScope.addChild(child.namespace, child.name, child.nullable);
+      }
+    }
+    return tableScope;
+  }
+
   private SqlNode registerFrom(
       SqlValidatorScope parentScope0,
       SqlValidatorScope usingScope,
@@ -2967,18 +3067,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     final SqlValidatorScope parentScope;
     if (lateral) {
-      SqlValidatorScope s = usingScope;
-      while (s instanceof JoinScope) {
-        s = ((JoinScope) s).getUsingScope();
-      }
-      final SqlNode node2 = s != null ? s.getNode() : node;
-      final TableScope tableScope = new TableScope(parentScope0, node2);
-      if (usingScope instanceof ListScope) {
-        for (ScopeChild child : ((ListScope) usingScope).children) {
-          tableScope.addChild(child.namespace, child.name, child.nullable);
-        }
-      }
-      parentScope = tableScope;
+      parentScope = createLateralTableScope(parentScope0, usingScope, node);
     } else {
       parentScope = parentScope0;
     }
@@ -3159,11 +3248,11 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           extendList,
           forceNullable,
           true);
-      // Put the usingScope which is a JoinScope,
-      // in order to make visible the left items
-      // of the JOIN tree.
       sbc.setOperand(0, newOperand);
-      scopes.put(node, usingScope);
+      // Use a scope that contains only the items to the left of this one;
+      // the namespace registered for this lateral table itself (such as its
+      // alias) must not be visible when resolving its arguments.
+      scopes.put(node, createLateralTableScope(parentScope, usingScope, node));
       return sbc;
 
     case COLLECTION_TABLE:
@@ -3193,10 +3282,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           return newNode;
         }
       }
-      // Put the usingScope which can be a JoinScope
-      // or a SelectScope, in order to see the left items
-      // of the JOIN tree.
-      scopes.put(node, usingScope);
+      // The scope used to resolve the collection table's arguments must
+      // contain the items registered before it, but not the collection
+      // table's own namespace. parentScope provides exactly that.
+      scopes.put(node, parentScope);
       return newNode;
 
     case UNNEST:
@@ -3212,6 +3301,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     case VALUES:
     case WITH:
     case OTHER_FUNCTION:
+    case FROM_QUERY:
+    case PIPE_CALL:
       if (alias == null) {
         alias = SqlValidatorUtil.alias(node, nextGeneratedId++);
       }
@@ -3221,6 +3312,13 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           node,
           enclosingNode,
           alias,
+          forceNullable);
+      return newNode;
+
+    case PIPE_INPUT:
+      registerNamespace(register ? usingScope : null,
+          SqlValidatorUtil.alias(node, nextGeneratedId++),
+          new PipeInputNamespace(this, (SqlPipeInput) node, enclosingNode),
           forceNullable);
       return newNode;
 
@@ -3371,6 +3469,50 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         true);
   }
 
+  /** Returns the first call in an expression that matches a predicate,
+   * or null; does not look into sub-queries. */
+  private static @Nullable SqlCall findCallOutsideQueries(SqlNode node,
+      Predicate<SqlCall> predicate) {
+    try {
+      node.accept(new SqlBasicVisitor<@Nullable Void>() {
+        @Override public @Nullable Void visit(SqlCall call) {
+          if (predicate.test(call)) {
+            throw new Util.FoundOne(call);
+          }
+          if (call.isA(SqlKind.QUERY)) {
+            return null;
+          }
+          return super.visit(call);
+        }
+      });
+      return null;
+    } catch (Util.FoundOne e) {
+      return (SqlCall) requireNonNull(e.getNode());
+    }
+  }
+
+  /** Throws if an expression contains a sub-query, an aggregate, or a
+   * windowed aggregate, none of which a lambda body can contain.
+   *
+   * @param node      Expression in a lambda body
+   * @param errorNode Node to report, or null to report the illegal call
+   */
+  private void checkLegalInLambda(SqlNode node, @Nullable SqlNode errorNode) {
+    final SqlCall call =
+        findCallOutsideQueries(node,
+            c -> c.isA(SqlKind.QUERY)
+                || c.getKind() == SqlKind.OVER
+                || c.getOperator().isAggregator());
+    if (call != null) {
+      throw newValidationError(Util.first(errorNode, call),
+          call.isA(SqlKind.QUERY)
+              ? RESOURCE.subQueryIllegalInLambda()
+              : call.getKind() == SqlKind.OVER
+                  ? RESOURCE.windowedAggregateIllegalInLambda()
+                  : RESOURCE.aggregateIllegalInLambda());
+    }
+  }
+
   /**
    * Registers a query in a parent scope.
    *
@@ -3398,6 +3540,12 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     SqlCall call;
     List<SqlNode> operands;
     switch (node.getKind()) {
+    case FROM_QUERY:
+    case PIPE_CALL:
+      registerPipe(parentScope, usingScope, (SqlPipeQuery) node, enclosingNode,
+          alias, forceNullable);
+      break;
+
     case SELECT:
       final SqlSelect select = (SqlSelect) node;
       final SelectNamespace selectNs =
@@ -3465,6 +3613,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           SqlSelect.HAVING_OPERAND);
       registerSubQueries(selectScope2,
           SqlNonNullableAccessors.getSelectList(select));
+      registerSubQueries(selectScope2, select.getWindowList());
       final SqlNodeList orderList = select.getOrderList();
       if (orderList != null) {
         // If the query is 'SELECT DISTINCT', restrict the columns
@@ -3535,6 +3684,13 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           alias,
           lambdaNamespace,
           forceNullable);
+      // Reject sub-queries before they are registered and validated
+      final SqlCall query =
+          findCallOutsideQueries(((SqlLambda) call).getExpression(),
+              c -> c.isA(SqlKind.QUERY));
+      if (query != null) {
+        throw newValidationError(query, RESOURCE.subQueryIllegalInLambda());
+      }
       // Register sub-queries inside the body under lambdaScope, so that
       // nested lambdas can resolve outer lambda parameters.
       registerOperandSubQueries(lambdaScope, call, 1);
@@ -3725,6 +3881,51 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
   }
 
+  /**
+   * Registers a query written in pipe syntax.
+   */
+  private void registerPipe(SqlValidatorScope parentScope,
+      @Nullable SqlValidatorScope usingScope, SqlPipeQuery node,
+      SqlNode enclosingNode, @Nullable String alias, boolean forceNullable) {
+    if (node instanceof SqlPipeCall) {
+      // PipeNamespace decides, when it is validated, what this operator sees
+      // of its input.
+      final SqlNode input = ((SqlPipeCall) node).getQuery();
+      registerQuery(parentScope, null, input, input, null, false);
+    }
+    // Register the pipe query's surrogate SELECT (see
+    // SqlPipeQuery#surrogateSelect) as if it were the query. This is what lets
+    // a pipe query reuse the validation of SELECT.
+    final SqlSelect surrogate = node.surrogateSelect();
+    registerQuery(parentScope, null, surrogate, node, null, false);
+    // Associate this node with the scope created for its surrogate, so it
+    // can be found by e.g. validateInsert.
+    scopes.put(node, getSelectScope(surrogate));
+    registerNamespace(usingScope, alias,
+        new PipeNamespace(this, node, surrogate, parentScope, enclosingNode),
+        forceNullable);
+  }
+
+  /** Returns the scope children that an operator applied to {@code input}
+   * can see. At the time this is called, {@code input} has already been
+   * validated. */
+  List<ScopeChild> pipeChildren(SqlNode input) {
+    final SqlValidatorNamespace ns = getNamespaceOrThrow(input);
+    if (ns instanceof PipeNamespace) {
+      return ((PipeNamespace) ns).outChildren();
+    }
+    return singleAnonymousScopeChild(input, ns);
+  }
+
+  /** Returns a single scope child for {@code node}, under a generated alias,
+   * so that its columns are visible but the table aliases are not. */
+  List<ScopeChild> singleAnonymousScopeChild(SqlNode node,
+      SqlValidatorNamespace ns) {
+    return ImmutableList.of(
+        new ScopeChild(0, SqlValidatorUtil.alias(node, nextGeneratedId++),
+            ns, false));
+  }
+
   private void registerSetop(
       SqlValidatorScope parentScope,
       @Nullable SqlValidatorScope usingScope,
@@ -3739,7 +3940,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     // A setop is in the same scope as its parent.
     scopes.put(call, parentScope);
-    @NonNull SqlValidatorScope recursiveScope = parentScope;
+    SqlValidatorScope recursiveScope = parentScope;
     if (enclosingNode.getKind() == SqlKind.WITH_ITEM) {
       if (node.getKind() != SqlKind.UNION) {
         throw newValidationError(node, RESOURCE.recursiveWithMustHaveUnionSetOp());
@@ -3753,7 +3954,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
     for (int i = 0; i < call.getOperandList().size(); i++) {
       SqlNode operand = call.getOperandList().get(i);
-      @NonNull SqlValidatorScope scope = i == 0 ? parentScope : recursiveScope;
+      SqlValidatorScope scope = i == 0 ? parentScope : recursiveScope;
       registerQuery(
           scope,
           null,
@@ -3780,17 +3981,21 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     SqlValidatorScope scope = parentScope;
     for (int i = 0; i < with.withList.size(); i++) {
       SqlWithItem withItem = (SqlWithItem) with.withList.get(i);
+      final SqlSearchClause searchClause = withItem.searchClause;
+      if (searchClause != null && !withItem.recursive.booleanValue()) {
+        throw newValidationError(searchClause, RESOURCE.recursiveClauseRequiresRecursive("SEARCH"));
+      }
       final SqlCycleClause cycleClause = withItem.cycleClause;
       if (cycleClause != null && !withItem.recursive.booleanValue()) {
-        throw newValidationError(cycleClause, RESOURCE.cycleRequiresRecursive());
+        throw newValidationError(cycleClause, RESOURCE.recursiveClauseRequiresRecursive("CYCLE"));
       }
       SqlValidatorScope withScope =
           registerWithItem(scope, with, withItem, enclosingNode, alias, forceNullable);
-      if (withItem.cycleClause != null) {
+      if (cycleClause != null || searchClause != null) {
         // Validate and expand the user's projection before adding the generated
-        // columns. In particular, SELECT * must not pick up the path or mark.
+        // columns. In particular, SELECT * must not pick up generated columns.
         validateWithItem(withItem);
-        withItem = CycleRewriter.rewrite(this, scope, withItem);
+        withItem = RecursiveWithRewriter.rewrite(this, scope, withItem);
         with.withList.set(i, withItem);
         withScope = registerWithItem(scope, with, withItem, enclosingNode, alias, forceNullable);
       }
@@ -4097,7 +4302,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       return requireNonNull(timeFrame,
           () -> "time frame for " + qualifier.getUnit());
     }
-    final @Nullable TimeFrame timeFrame =
+    final TimeFrame timeFrame =
         timeFrameSet.getOpt(qualifier.timeFrameName);
     if (timeFrame != null) {
       return timeFrame;
@@ -4220,8 +4425,11 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
   protected void validateUnnest(SqlCall call, SqlValidatorScope scope,
       RelDataType targetRowType) {
+    // Expand the operands in the scope that the UnnestNamespace validates
+    // them in. It holds only the FROM items to the left of the UNNEST.
+    final SqlValidatorScope operandScope = getScopeOrThrow(call);
     for (int i = 0; i < call.operandCount(); i++) {
-      SqlNode expandedItem = expand(call.operand(i), scope);
+      SqlNode expandedItem = expand(call.operand(i), operandScope);
       call.setOperand(i, expandedItem);
     }
     validateQuery(call, scope, targetRowType);
@@ -4632,7 +4840,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     // Namespace is either a select namespace or a wrapper around one.
     final SelectNamespace ns =
-        getNamespaceOrThrow(select).unwrap(SelectNamespace.class);
+        requireNonNull(
+            getNamespaceOrThrow(select).unwrap(SelectNamespace.class),
+            () -> "SelectNamespace for " + select);
 
     // Its rowtype is null, meaning it hasn't been validated yet.
     // This is important, because we need to take the targetRowType into
@@ -4670,7 +4880,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       //noinspection RedundantTypeArguments
       names = names.stream()
           .<@Nullable String>map(s -> s == null ? null : s.toUpperCase(Locale.ROOT))
-          .collect(Collectors.toList());
+          .collect(Collectors.<@Nullable String>toList());
     }
     final int duplicateAliasOrdinal = Util.firstDuplicate(names);
     if (duplicateAliasOrdinal >= 0) {
@@ -4705,6 +4915,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     // window name in the WINDOW clause etc.
     final RelDataType rowType =
         validateSelectList(selectItems, select, targetRowType);
+    if (select.isDistinct() && !select.isDistinctOn()) {
+      SqlValidatorUtil.validateGeographyHashKey(this,
+          requireNonNull(select.getModifierNode(SqlSelectKeyword.DISTINCT)), rowType, "DISTINCT");
+    }
     ns.setType(rowType);
     validateHavingClause(select);
 
@@ -4732,8 +4946,16 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
    */
   private static void forEachQualified(SqlNode node, SqlValidatorScope scope,
       Consumer<SqlQualified> consumer) {
-    node.accept(new SqlBasicVisitor<Void>() {
-      @Override public Void visit(SqlIdentifier id) {
+    node.accept(new SqlBasicVisitor<@Nullable Void>() {
+      @Override public @Nullable Void visit(SqlCall call) {
+        // Do not descend into sub-queries, whose identifiers belong to their
+        // own scope; the outer scope cannot resolve them
+        if (call.getKind().belongsTo(SqlKind.QUERY)) {
+          return null;
+        }
+        return super.visit(call);
+      }
+      @Override public @Nullable Void visit(SqlIdentifier id) {
         final SqlQualified qualified = scope.fullyQualify(id);
         consumer.accept(qualified);
         return null;
@@ -4741,32 +4963,18 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     });
   }
 
-  /** Removes all entries from {@code qualifieds} and
-   * {@code remnantMustFilterFields} if {@code node} is a bypassField. */
-  private static void purgeForBypassFields(SqlNode node, SqlValidatorScope scope,
-      Set<SqlQualified> qualifieds, Set<SqlQualified> bypassQualifieds,
-      Set<SqlQualified> remnantMustFilterFields) {
-    node.accept(new SqlBasicVisitor<Void>() {
-      @Override public Void visit(SqlIdentifier id) {
-        final SqlQualified qualified = scope.fullyQualify(id);
-        if (bypassQualifieds.contains(qualified)) {
-          // Clear all the must-filter qualifieds from the same table identifier
-          Collection<SqlQualified> sameIdentifier =
-              qualifieds.stream()
-                  .filter(q -> qualifiedMatchesIdentifier(q, qualified))
-                  .collect(Collectors.toList());
-          sameIdentifier.forEach(qualifieds::remove);
-
-          // Clear all the remnant must-filter qualifieds from the same table identifier
-          Collection<SqlQualified> sameIdentifier_ =
-              remnantMustFilterFields.stream()
-                  .filter(q -> qualifiedMatchesIdentifier(q, qualified))
-                  .collect(Collectors.toList());
-          sameIdentifier_.forEach(remnantMustFilterFields::remove);
-        }
-        return null;
-      }
-    });
+  /** Returns the must-filter requirement of the input of the pipe operator
+   * whose surrogate's namespace is {@code ns}; null if it is not such a
+   * namespace. */
+  private @Nullable FilterRequirement pipeInputRequirement(
+      SelectNamespace ns) {
+    // A surrogate is registered with its pipe operator as enclosing node.
+    final SqlNode node = ns.getEnclosingNode();
+    if (!(node instanceof SqlPipeCall)) {
+      return null;
+    }
+    return getNamespaceOrThrow(((SqlPipeCall) node).getQuery())
+        .getFilterRequirement();
   }
 
   private static void toQualifieds(ImmutableBitSet fields,
@@ -4777,10 +4985,6 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
             SqlQualified.create(fromScope, 1, child.namespace,
                 new SqlIdentifier(ImmutableList.of(child.name, fieldNames.get(i)),
                     SqlParserPos.ZERO))));
-  }
-
-  private static boolean qualifiedMatchesIdentifier(SqlQualified q1, SqlQualified q2) {
-    return q1.identifier.names.get(0).equals(q2.identifier.names.get(0));
   }
 
   private void checkRollUpInSelectList(SqlSelect select) {
@@ -4854,10 +5058,12 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     return res;
   }
 
-  private void checkRollUp(@Nullable SqlNode grandParent, @Nullable SqlNode parent,
+  protected void checkRollUp(@Nullable SqlNode grandParent, @Nullable SqlNode parent,
       @Nullable SqlNode current, SqlValidatorScope scope, @Nullable String contextClause) {
     current = stripAs(current);
-    if (current instanceof SqlCall && !(current instanceof SqlSelect)) {
+    if (current instanceof SqlCall
+        && !(current instanceof SqlSelect)
+        && !current.isA(SqlKind.PIPE_QUERY)) {
       // Validate OVER separately
       checkRollUpInWindow(getWindowInOver(current), scope);
       current = stripOver(current);
@@ -4879,7 +5085,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       } else if (stripDot.getKind() == SqlKind.LAMBDA) {
         // do not need to check lambda
       } else {
-        List<? extends @Nullable SqlNode> children =
+        List<? extends SqlNode> children =
             ((SqlCall) stripDot).getOperandList();
         for (SqlNode child : children) {
           checkRollUp(parent, current, child, scope, contextClause);
@@ -5015,6 +5221,16 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       default:
         break;
       }
+    } else if (query.isA(SqlKind.PIPE_QUERY)) {
+      if (query instanceof SqlPipeCall) {
+        // A pipeline is a stream if and only if the query it starts from is.
+        validateModality(((SqlPipeCall) query).getQuery());
+      }
+      // The query's own clauses are its surrogate's, so they follow the
+      // rules for the clauses of a SELECT on a stream.
+      validateModality(
+          ((PipeNamespace) getNamespaceOrThrow(query)).getSurrogateSelect(), modality,
+          true);
     } else if (query.getKind() == SqlKind.WITH) {
      // The modality of WITH clause depends on its body
      // For example:
@@ -5044,8 +5260,11 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       return select.getModifierNode(SqlSelectKeyword.STREAM) != null
           ? SqlModality.STREAM
           : SqlModality.RELATION;
-    } else if (query.getKind() == SqlKind.VALUES) {
+    } else if (query.getKind() == SqlKind.VALUES
+        || query.getKind() == SqlKind.FROM_QUERY) {
       return SqlModality.RELATION;
+    } else if (query instanceof SqlPipeCall) {
+      return deduceModality(((SqlPipeCall) query).getQuery());
     } else if (query.getKind() == SqlKind.WITH) {
       return deduceModality(((SqlWith) query).body);
     } else {
@@ -5246,6 +5465,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         qualifyNode);
 
     qualifyNode.validate(this, qualifyScope);
+    validateSubQueriesFilterRequirement(qualifyNode);
 
     final RelDataType type = deriveType(qualifyScope, qualifyNode);
     if (!SqlTypeUtil.inBooleanFamily(type)) {
@@ -5309,87 +5529,135 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
   protected void validateMustFilterRequirements(SqlSelect select, SelectNamespace ns) {
     ns.filterRequirement = FilterRequirement.EMPTY;
+    // The input's tables in a surrogate's scope report the requirements they
+    // started with; the input's own requirement says what remains.
+    final FilterRequirement inputRequirement =
+        pipeInputRequirement(ns);
     if (select.getFrom() != null) {
       final SelectScope fromScope = (SelectScope) getFromScope(select);
-      final BitSet projectedNonFilteredBypassField = new BitSet();
-      final Set<SqlQualified> qualifieds = new LinkedHashSet<>();
-      final Set<SqlQualified> bypassQualifieds = new LinkedHashSet<>();
-      final Set<SqlQualified> remnantQualifieds = new LinkedHashSet<>();
-      for (ScopeChild child : fromScope.children) {
-        final List<String> fieldNames =
-            child.namespace.getRowType().getFieldNames();
-        final FilterRequirement filterRequirement =
-            child.namespace.getFilterRequirement();
-        toQualifieds(filterRequirement.filterFields, qualifieds, fromScope,
-            child, fieldNames);
-        toQualifieds(filterRequirement.bypassFields, bypassQualifieds,
-            fromScope, child, fieldNames);
-        remnantQualifieds.addAll(filterRequirement.remnantFilterFields);
+      // Requirements of each table instance read by this query, in terms of
+      // the columns of the FROM items through which they are read
+      final List<PendingFilterGroup> groups = new ArrayList<>();
+      if (inputRequirement == null) {
+        for (ScopeChild child : fromScope.children) {
+          final List<String> fieldNames = child.namespace.getRowType().getFieldNames();
+          for (FilterRequirement.Group childGroup : child.namespace.getFilterRequirement().groups) {
+            final PendingFilterGroup group = new PendingFilterGroup(childGroup.remnantFilterFields);
+            toQualifieds(childGroup.filterFields, group.qualifieds, fromScope, child, fieldNames);
+            toQualifieds(childGroup.bypassFields, group.bypassQualifieds, fromScope, child,
+                fieldNames);
+            groups.add(group);
+          }
+        }
+      } else {
+        // Each group of the input's requirement belongs to one table instance.
+        // The children's columns are the input's columns, in order (see
+        // PipeNamespace#outChildren), so each child's fields start at offset.
+        for (FilterRequirement.Group inputGroup : inputRequirement.groups) {
+          final PendingFilterGroup group = new PendingFilterGroup(inputGroup.remnantFilterFields);
+          int offset = 0;
+          for (ScopeChild child : fromScope.children) {
+            final List<String> fieldNames = child.namespace.getRowType().getFieldNames();
+            final int end = offset + fieldNames.size();
+            toQualifieds(inputGroup.filterFields.get(offset, end).shift(-offset),
+                group.qualifieds, fromScope, child, fieldNames);
+            toQualifieds(inputGroup.bypassFields.get(offset, end).shift(-offset),
+                group.bypassQualifieds, fromScope, child, fieldNames);
+            offset = end;
+          }
+          groups.add(group);
+        }
       }
-      if (!qualifieds.isEmpty() || !bypassQualifieds.isEmpty()) {
+      if (!groups.isEmpty()) {
+        // A filter on a must-filter field satisfies it. A filter on a bypass
+        // field defuses all the requirements of the table instance it belongs
+        // to, but not those of other table instances, even if they are read
+        // through the same FROM item.
+        final Consumer<SqlQualified> filter = qualified -> {
+          groups.forEach(group -> group.qualifieds.remove(qualified));
+          groups.removeIf(group -> group.bypassQualifieds.contains(qualified));
+        };
         if (select.getWhere() != null) {
-          forEachQualified(select.getWhere(), getWhereScope(select),
-              qualifieds::remove);
-          purgeForBypassFields(select.getWhere(), getWhereScope(select),
-              qualifieds, bypassQualifieds, remnantQualifieds);
+          forEachQualified(select.getWhere(), getWhereScope(select), filter);
         }
         if (select.getHaving() != null) {
-          forEachQualified(select.getHaving(), getHavingScope(select),
-              qualifieds::remove);
-          purgeForBypassFields(select.getHaving(), getHavingScope(select),
-              qualifieds, bypassQualifieds, remnantQualifieds);
+          forEachQualified(select.getHaving(), getHavingScope(select), filter);
         }
 
-        // Each of the must-filter fields identified must be returned as a
-        // SELECT item, which is then flagged as must-filter.
-        final BitSet mustFilterFields = new BitSet();
-        // Each of the bypass fields identified must be returned as a
-        // SELECT item, which is then flagged as a bypass field for the consumer.
-        final BitSet mustFilterBypassFields = new BitSet();
         final List<SqlNode> expandedSelectItems =
-            requireNonNull(fromScope.getExpandedSelectList(),
-                "expandedSelectList");
-        forEach(expandedSelectItems, (selectItem, i) -> {
-          selectItem = stripAs(selectItem);
-          if (selectItem instanceof SqlIdentifier) {
-            SqlQualified qualified =
-                fromScope.fullyQualify((SqlIdentifier) selectItem);
-            if (qualifieds.remove(qualified)) {
+            requireNonNull(fromScope.getExpandedSelectList(), "expandedSelectList");
+        final List<@Nullable SqlQualified> selectQualifieds =
+            Util.transform(expandedSelectItems, selectItem -> {
+              selectItem = stripAs(selectItem);
+              return selectItem instanceof SqlIdentifier
+                  ? fromScope.fullyQualify((SqlIdentifier) selectItem)
+                  : null;
+            });
+        final List<FilterRequirement.Group> filterGroups = new ArrayList<>();
+        final Set<String> missingFields = new TreeSet<>();
+        for (PendingFilterGroup group : groups) {
+          // Each of the must-filter fields identified must be returned as a
+          // SELECT item, which is then flagged as must-filter.
+          final BitSet mustFilterFields = new BitSet();
+          // Each of the bypass fields identified must be returned as a
+          // SELECT item, which is then flagged as a bypass field for the
+          // consumer.
+          final BitSet mustFilterBypassFields = new BitSet();
+          forEach(selectQualifieds, (qualified, i) -> {
+            if (qualified == null) {
+              return;
+            }
+            if (group.qualifieds.remove(qualified)) {
               // SELECT item #i referenced a must-filter column that was not
               // filtered in the WHERE or HAVING. It becomes a must-filter
               // column for our consumer.
               mustFilterFields.set(i);
             }
-            if (bypassQualifieds.remove(qualified)) {
+            if (group.bypassQualifieds.remove(qualified)) {
               // SELECT item #i referenced a bypass column that was not filtered
               // in the WHERE or HAVING. It becomes a bypass column for our
               // consumer.
               mustFilterBypassFields.set(i);
-              projectedNonFilteredBypassField.set(0);
             }
-          }
-        });
+          });
 
-        // If there are must-filter fields that are not in the SELECT clause and
-        // there were no bypass-fields on this table, this is an error.
-        if (!qualifieds.isEmpty() && !projectedNonFilteredBypassField.get(0)) {
-          throw newValidationError(select,
-              RESOURCE.mustFilterFieldsMissing(
-                  qualifieds.stream()
-                      .map(q -> q.suffix().get(0))
-                      .collect(Collectors.toCollection(TreeSet::new))
-                      .toString()));
+          // If there are must-filter fields that are not in the SELECT clause
+          // and there were no bypass-fields on this table, this is an error.
+          if (!group.qualifieds.isEmpty() && mustFilterBypassFields.isEmpty()) {
+            group.qualifieds.forEach(q -> missingFields.add(q.suffix().get(0)));
+          }
+          // Remaining must-filter fields can be defused by a bypass-field,
+          // so we pass this to the consumer.
+          final Set<SqlQualified> remnantMustFilterFields =
+              new LinkedHashSet<>(group.remnantQualifieds);
+          remnantMustFilterFields.addAll(group.qualifieds);
+          filterGroups.add(
+              new FilterRequirement.Group(
+                  ImmutableBitSet.fromBitSet(mustFilterFields),
+                  ImmutableBitSet.fromBitSet(mustFilterBypassFields),
+                  remnantMustFilterFields));
         }
-        // Remaining must-filter fields can be defused by a bypass-field,
-        // so we pass this to the consumer.
-        ImmutableSet<SqlQualified> remnantMustFilterFields =
-            Stream.of(remnantQualifieds, qualifieds)
-                .flatMap(Set::stream).collect(ImmutableSet.toImmutableSet());
-        ns.filterRequirement =
-            new FilterRequirement(ImmutableBitSet.fromBitSet(mustFilterFields),
-                ImmutableBitSet.fromBitSet(mustFilterBypassFields),
-                remnantMustFilterFields);
+        if (!missingFields.isEmpty()) {
+          throw newValidationError(select,
+              RESOURCE.mustFilterFieldsMissing(missingFields.toString()));
+        }
+        ns.filterRequirement = new FilterRequirement(filterGroups);
       }
+    }
+  }
+
+  /** Filter requirements of a table instance read by a SELECT, in terms of
+   * the columns of the FROM items, while they are being defused. */
+  private static class PendingFilterGroup {
+    /** Must-filter fields that have not been filtered yet. */
+    final Set<SqlQualified> qualifieds = new LinkedHashSet<>();
+    /** Bypass fields that can defuse this group's requirements. */
+    final Set<SqlQualified> bypassQualifieds = new LinkedHashSet<>();
+    /** Must-filter fields that can only be defused by a bypass field. */
+    final Set<SqlQualified> remnantQualifieds;
+
+    PendingFilterGroup(Set<SqlQualified> remnantQualifieds) {
+      this.remnantQualifieds = remnantQualifieds;
     }
   }
 
@@ -5622,17 +5890,11 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       SqlValidatorScope groupByScope) {
     switch (groupByItem.getKind()) {
     case GROUP_BY_DISTINCT:
-      SqlCall call = (SqlCall) groupByItem;
-      for (SqlNode operand : call.getOperandList()) {
-        validateGroupByExpr(operand, groupByScope);
-      }
-      break;
     case GROUPING_SETS:
     case ROLLUP:
     case CUBE:
-      call = (SqlCall) groupByItem;
-      for (SqlNode operand : call.getOperandList()) {
-        validateExpr(operand, groupByScope);
+      for (SqlNode operand : ((SqlCall) groupByItem).getOperandList()) {
+        validateGroupByExpr(operand, groupByScope);
       }
       break;
     default:
@@ -5660,6 +5922,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     final SqlValidatorScope orderScope = getOrderScope(select);
     validateExpr(orderItem, orderScope);
+    final SqlNode key = SqlUtil.stripOrderModifiers(orderItem);
+    SqlValidatorUtil.validateGeographyOrderKey(this, key,
+        deriveType(orderScope, expandOrderExpr(select, key)));
   }
 
   @Override public SqlNode expandOrderExpr(SqlSelect select, SqlNode orderExpr) {
@@ -5728,22 +5993,6 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     inferUnknownTypes(unknownType, groupScope, groupList);
     for (SqlNode groupItem : expandedList) {
       validateGroupByItem(select, groupItem);
-    }
-
-    // Nodes in the GROUP BY clause are expressions except if they are calls
-    // to the GROUPING SETS, ROLLUP or CUBE operators; these operators are not
-    // expressions, because they do not have a type.
-    for (SqlNode node : groupList) {
-      switch (node.getKind()) {
-      case GROUP_BY_DISTINCT:
-      case GROUPING_SETS:
-      case ROLLUP:
-      case CUBE:
-        node.validate(this, groupScope);
-        break;
-      default:
-        node.validateExpr(this, groupScope);
-      }
     }
 
     // Derive the type of each GROUP BY item. We don't need the type, but
@@ -5932,9 +6181,13 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       break;
     default:
       if (groupItem instanceof SqlNodeList) {
+        for (SqlNode item : (SqlNodeList) groupItem) {
+          validateGroupItem(groupScope, aggregatingScope, item);
+        }
         break;
       }
       final RelDataType type = deriveType(groupScope, groupItem);
+      SqlValidatorUtil.validateGeographyHashKey(this, groupItem, type, "GROUP BY");
       setValidatedNodeType(groupItem, type);
     }
   }
@@ -5973,6 +6226,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     if (!isReturnBooleanType(type)) {
       throw newValidationError(condition, RESOURCE.condMustBeBoolean(clause));
     }
+
+    // Sub-queries used as expressions cannot forward must-filter
+    // requirements to the enclosing query; enforce them here (fail-closed).
+    validateSubQueriesFilterRequirement(condition);
   }
 
   private static boolean isReturnBooleanType(RelDataType relDataType) {
@@ -6015,6 +6272,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     if (!SqlTypeUtil.inBooleanFamily(type)) {
       throw newValidationError(having, RESOURCE.havingMustBeBoolean());
     }
+
+    // Sub-queries used as expressions cannot forward must-filter
+    // requirements to the enclosing query; enforce them here (fail-closed).
+    validateSubQueriesFilterRequirement(having);
   }
 
   /** Validates that SELECT items do not qualify common columns
@@ -6210,7 +6471,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
     // Unwrap AS.
     SqlNode expr = selectItem;
-    @Nullable SqlIdentifier alias = null;
+    SqlIdentifier alias = null;
     if (SqlUtil.isCallTo(selectItem, SqlStdOperatorTable.AS)) {
       SqlCall asCall = (SqlCall) selectItem;
       expr = asCall.operand(0);
@@ -6371,8 +6632,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     // ok[0] is cleared if any identifier is not an outer reference;
     // ok[1] is set once at least one outer column is found.
     final boolean[] ok = {true, false};
-    node.accept(new SqlBasicVisitor<Void>() {
-      @Override public Void visit(SqlIdentifier id) {
+    node.accept(new SqlBasicVisitor<@Nullable Void>() {
+      @Override public @Nullable Void visit(SqlIdentifier id) {
         if (!isOuterReference(currentScope, id)) {
           ok[0] = false;
           return null;
@@ -6396,8 +6657,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
    */
   private static boolean containsSubQuery(SqlNode node) {
     final boolean[] found = {false};
-    node.accept(new SqlBasicVisitor<Void>() {
-      @Override public Void visit(SqlCall call) {
+    node.accept(new SqlBasicVisitor<@Nullable Void>() {
+      @Override public @Nullable Void visit(SqlCall call) {
         if (call.getKind().belongsTo(SqlKind.QUERY)) {
           found[0] = true;
           return null;
@@ -6460,6 +6721,30 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     // Perform any validation specific to the scope. For example, an
     // aggregating scope requires that expressions are valid aggregations.
     scope.validateExpr(expr);
+
+    // Sub-queries used as expressions cannot forward must-filter
+    // requirements to the enclosing query; enforce them here (fail-closed).
+    validateSubQueriesFilterRequirement(expr);
+  }
+
+  /** Validates that the sub-queries inside an expression have no pending
+   * "must-filter" obligations.
+   *
+   * @param expr Expression, possibly containing sub-queries
+   */
+  void validateSubQueriesFilterRequirement(SqlNode expr) {
+    expr.accept(new SqlBasicVisitor<@Nullable Void>() {
+      @Override public @Nullable Void visit(SqlCall call) {
+        if (call.getKind().belongsTo(SqlKind.QUERY)) {
+          final SqlValidatorNamespace ns = getNamespace(call);
+          if (ns != null) {
+            checkFilterRequirementSatisfied(ns, call);
+            return null;
+          }
+        }
+        return super.visit(call);
+      }
+    });
   }
 
   /**
@@ -6562,6 +6847,12 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     return typeFactory.createStructType(fields);
   }
 
+  /** Throws if {@code source}, the read side of a DML statement, has
+   * outstanding filter requirements. */
+  private void validateDmlSourceFilterRequirement(SqlNode source) {
+    checkFilterRequirementSatisfied(getNamespaceOrThrow(source), source);
+  }
+
   @Override public void validateInsert(SqlInsert insert) {
     final SqlValidatorNamespace targetNamespace = getNamespaceOrThrow(insert);
     validateNamespace(targetNamespace, unknownType);
@@ -6591,6 +6882,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       requireNonNull(scope, "scope");
       validateQuery(source, scope, targetRowType);
     }
+
+    validateDmlSourceFilterRequirement(source);
 
     // REVIEW jvs 4-Dec-2008: In FRG-365, this namespace row type is
     // discarding the type inferred by inferUnknownTypes (which was invoked
@@ -6670,8 +6963,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       @SuppressWarnings("RedundantCast")
       final ImmutableBitSet constrainedColumns =
           ImmutableBitSet.of((Iterable<Integer>) projectMap.keySet());
-      @SuppressWarnings("assignment.type.incompatible")
-      List<@KeyFor({"tableIndexToTargetField", "projectMap"}) Integer> constrainedTargetColumns =
+      List<Integer> constrainedTargetColumns =
           targetColumns.intersect(constrainedColumns).asList();
 
       // Validate insert values against the view constraint.
@@ -6688,7 +6980,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
                   RESOURCE.viewConstraintNotSatisfied(colName,
                       Util.last(validatorTable.getQualifiedName())));
           RelOptUtil.validateValueAgainstConstraint(sourceValue,
-              projectMap.get(colIndex), validationError);
+              castNonNull(projectMap.get(colIndex)), validationError);
         }
       }
     }
@@ -6979,6 +7271,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
   @Override public void validateDelete(SqlDelete call) {
     final SqlSelect sqlSelect = SqlNonNullableAccessors.getSourceSelect(call);
     validateSelect(sqlSelect, unknownType);
+    validateDmlSourceFilterRequirement(sqlSelect);
 
     final SqlValidatorNamespace targetNamespace = getNamespaceOrThrow(call);
     validateNamespace(targetNamespace, unknownType);
@@ -7004,6 +7297,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     final SqlSelect select = SqlNonNullableAccessors.getSourceSelect(call);
     validateSelect(select, targetRowType);
+    validateDmlSourceFilterRequirement(select);
 
     final RelDataType sourceRowType = getValidatedNodeType(select);
     checkTypeAssignment(scopes.get(select), table, sourceRowType, targetRowType,
@@ -7061,6 +7355,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
 
     validateSelect(sqlSelect, targetRowType);
+    validateDmlSourceFilterRequirement(sqlSelect);
 
     SqlUpdate updateCallAfterValidate = call.getUpdateCall();
     if (updateCallAfterValidate != null) {
@@ -7193,6 +7488,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
 
     for (SqlNode operand : operands) {
       operand.validate(this, scope);
+      validateSubQueriesFilterRequirement(operand);
     }
 
     // validate that all row types have the same number of columns
@@ -7398,7 +7694,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     final SqlLambdaScope scope = (SqlLambdaScope) scopes.get(lambdaExpr);
     requireNonNull(scope, "scope");
     final LambdaNamespace ns =
-        getNamespaceOrThrow(lambdaExpr).unwrap(LambdaNamespace.class);
+        requireNonNull(
+            getNamespaceOrThrow(lambdaExpr).unwrap(LambdaNamespace.class),
+            () -> "LambdaNamespace for " + lambdaExpr);
 
     // Check for duplicate lambda parameter names
     final SqlNameMatcher nameMatcher = catalogReader.nameMatcher();
@@ -7424,6 +7722,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       }
     }
 
+    // A lambda body is evaluated for each element, not for a group of rows
+    checkLegalInLambda(lambdaExpr.getExpression(), null);
+
     deriveType(scope, lambdaExpr.getExpression());
     RelDataType type = deriveTypeImpl(scope, lambdaExpr);
     setValidatedNodeType(lambdaExpr, type);
@@ -7436,7 +7737,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         (MatchRecognizeScope) getMatchRecognizeScope(matchRecognize);
 
     final MatchRecognizeNamespace ns =
-        getNamespaceOrThrow(call).unwrap(MatchRecognizeNamespace.class);
+        requireNonNull(getNamespaceOrThrow(call).unwrap(MatchRecognizeNamespace.class),
+            () -> "MatchRecognizeNamespace for " + matchRecognize);
     assert ns.rowType == null;
 
     // rows per match
@@ -7452,6 +7754,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       SqlIdentifier identifier = (SqlIdentifier) node;
       identifier.validate(this, scope);
       RelDataType type = deriveType(scope, identifier);
+      SqlValidatorUtil.validateGeographyHashKey(this, identifier, type, "PARTITION BY");
       String name = identifier.names.get(1);
       typeBuilder.add(name, type);
     }
@@ -7459,6 +7762,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     // parse ORDER BY column
     for (SqlNode node : matchRecognize.getOrderList()) {
       node.validate(this, scope);
+      SqlValidatorUtil.validateGeographyOrderKey(this, scope, node);
       SqlIdentifier identifier;
       if (node instanceof SqlBasicCall) {
         identifier = ((SqlBasicCall) node).operand(0);
@@ -7689,7 +7993,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     final PivotScope scope = (PivotScope) getJoinScope(pivot);
 
     final PivotNamespace ns =
-        getNamespaceOrThrow(pivot).unwrap(PivotNamespace.class);
+        requireNonNull(getNamespaceOrThrow(pivot).unwrap(PivotNamespace.class),
+            () -> "PivotNamespace for " + pivot);
     assert ns.rowType == null;
 
     // Given
@@ -7765,7 +8070,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     final UnpivotScope scope = (UnpivotScope) getJoinScope(unpivot);
 
     final UnpivotNamespace ns =
-        getNamespaceOrThrow(unpivot).unwrap(UnpivotNamespace.class);
+        requireNonNull(getNamespaceOrThrow(unpivot).unwrap(UnpivotNamespace.class),
+            () -> "UnpivotNamespace for " + unpivot);
     assert ns.rowType == null;
 
     // Given
@@ -7928,13 +8234,33 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
 
     for (SqlNode param : aggCall.getOperandList()) {
-      if (a.findAgg(param) != null) {
+      final SqlCall nestedAgg = a.findAgg(param);
+      if (nestedAgg != null) {
+        if (scope instanceof OrderByScope) {
+          for (SqlNode node
+              : SqlUtil.getAncestry(param, n -> n == nestedAgg, n -> false)) {
+            final SqlNode original = getOriginal(node);
+            if (original instanceof SqlIdentifier
+                && ((SqlIdentifier) original).isSimple()) {
+              throw newValidationError(getOriginal(aggCall),
+                  RESOURCE.orderByAliasNestedAgg(((SqlIdentifier) original).getSimple()));
+            }
+          }
+        }
         throw newValidationError(aggCall, RESOURCE.nestedAggIllegal());
+      }
+      if (aggCall.getOperator().getSyntax() == SqlSyntax.ORDERED_FUNCTION
+          && param instanceof SqlNodeList) {
+        for (SqlNode key : (SqlNodeList) param) {
+          SqlValidatorUtil.validateGeographyOrderKey(this, scope, key);
+        }
       }
     }
     if (filter != null) {
       if (a.findAgg(filter) != null) {
-        throw newValidationError(filter, RESOURCE.aggregateInFilterIllegal());
+        throw newValidationError(
+            scope instanceof OrderByScope ? getOriginal(filter) : filter,
+            RESOURCE.aggregateInFilterIllegal());
       }
     }
     if (distinctList != null) {
@@ -7943,6 +8269,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           throw newValidationError(aggCall,
               RESOURCE.aggregateInWithinDistinctIllegal());
         }
+        SqlValidatorUtil.validateGeographyHashKey(this, param,
+            deriveType(scope, param), "WITHIN DISTINCT");
       }
     }
     if (orderList != null) {
@@ -7951,10 +8279,25 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           throw newValidationError(aggCall,
               RESOURCE.aggregateInWithinGroupIllegal());
         }
+        SqlValidatorUtil.validateGeographyOrderKey(this, scope, param);
       }
     }
 
     final SqlAggFunction op = (SqlAggFunction) aggCall.getOperator();
+    final SqlLiteral quantifier = aggCall.getFunctionQuantifier();
+    if ((quantifier != null && quantifier.getValue() == SqlSelectKeyword.DISTINCT
+        && op.getDistinctOptionality() != Optionality.IGNORED)
+        || op == SqlStdOperatorTable.APPROX_COUNT_DISTINCT || op.getKind() == SqlKind.MODE) {
+      final SqlCall args = op.getSyntax() == SqlSyntax.ORDERED_FUNCTION
+          ? ReturnTypes.stripOrderBy(ReturnTypes.stripSeparator(aggCall))
+          : aggCall;
+      for (SqlNode param : args.getOperandList()) {
+        if (!(param instanceof SqlIdentifier) || !((SqlIdentifier) param).isStar()) {
+          SqlValidatorUtil.validateGeographyHashKey(this, param,
+              deriveType(scope, param), op.getName());
+        }
+      }
+    }
     switch (op.requiresGroupOrder()) {
     case MANDATORY:
       if (orderList == null || orderList.isEmpty()) {
@@ -7997,7 +8340,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         // Validate that the ORDER BY field is of NUMERIC type
         SqlNode node = requireNonNull(orderList.get(0));
         final RelDataType type = deriveType(scope, node);
-        final @Nullable SqlTypeFamily family = type.getSqlTypeName().getFamily();
+        final SqlTypeFamily family = type.getSqlTypeName().getFamily();
         if (family == null
             || family.allowableDifferenceTypes().isEmpty()) {
           throw newValidationError(orderList,
@@ -8044,6 +8387,22 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     operator.validateCall(call, this, scope, operandScope);
   }
 
+  @Override public boolean isWindowOperand() {
+    return validatingOverOperand;
+  }
+
+  @Override public void validateCallInWindow(
+      SqlCall call,
+      SqlValidatorScope scope) {
+    final boolean wasValidatingOverOperand = validatingOverOperand;
+    validatingOverOperand = true;
+    try {
+      validateCall(call, scope);
+    } finally {
+      validatingOverOperand = wasValidatingOverOperand;
+    }
+  }
+
   /**
    * Validates that a particular feature is enabled. By default, all features
    * are enabled; subclasses may override this method to be more
@@ -8066,7 +8425,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       final SqlUnknownLiteral unknownLiteral = (SqlUnknownLiteral) literal;
       final SqlIdentifier identifier =
           new SqlIdentifier(unknownLiteral.tag, SqlParserPos.ZERO);
-      final @Nullable RelDataType type = catalogReader.getNamedType(identifier);
+      final RelDataType type = catalogReader.getNamedType(identifier);
       final SqlTypeName typeName;
       if (type != null) {
         typeName = type.getSqlTypeName();
@@ -8151,7 +8510,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
             requireNonNull(qualified.namespace,
                 () -> "namespace for " + qualified);
         if (namespace.isWrapperFor(AliasNamespace.class)) {
-          AliasNamespace aliasNs = namespace.unwrap(AliasNamespace.class);
+          AliasNamespace aliasNs =
+              requireNonNull(namespace.unwrap(AliasNamespace.class), "aliasNs");
           SqlNode aliased = requireNonNull(aliasNs.getNode(), () ->
               "sqlNode for aliasNs " + aliasNs);
           namespace = getNamespaceOrThrow(stripAs(aliased));
@@ -8166,7 +8526,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         for (String name : qualified.suffix()) {
           if (namespace.isWrapperFor(UnnestNamespace.class)) {
             // If identifier is drawn from a repeated subrecord via unnest, add name of array field
-            UnnestNamespace unnestNamespace = namespace.unwrap(UnnestNamespace.class);
+            UnnestNamespace unnestNamespace =
+                requireNonNull(namespace.unwrap(UnnestNamespace.class), "unnestNamespace");
             final SqlQualified columnUnnestedFrom = unnestNamespace.getColumnUnnestedFrom(name);
             if (columnUnnestedFrom != null) {
               origin.addAll(columnUnnestedFrom.suffix());
@@ -8184,6 +8545,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       return null;
     } else if (sqlQuery instanceof SqlOrderBy) {
       return getFieldOrigin(((SqlOrderBy) sqlQuery).query, i);
+    } else if (sqlQuery.isA(SqlKind.PIPE_QUERY)) {
+      // A pipe query has the origins of its surrogate SELECT.
+      final PipeNamespace ns = (PipeNamespace) getNamespaceOrThrow(sqlQuery);
+      return getFieldOrigin(ns.getSurrogateSelect(), i);
     } else {
       return null;
     }
@@ -8325,43 +8690,43 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
   }
 
   /** Visitor that retrieves pattern variables defined. */
-  private static class PatternVarVisitor implements SqlVisitor<Void> {
+  private static class PatternVarVisitor implements SqlVisitor<@Nullable Void> {
     private final MatchRecognizeScope scope;
 
     PatternVarVisitor(MatchRecognizeScope scope) {
       this.scope = scope;
     }
 
-    @Override public Void visit(SqlLiteral literal) {
+    @Override public @Nullable Void visit(SqlLiteral literal) {
       return null;
     }
 
-    @Override public Void visit(SqlCall call) {
+    @Override public @Nullable Void visit(SqlCall call) {
       for (int i = 0; i < call.getOperandList().size(); i++) {
         call.getOperandList().get(i).accept(this);
       }
       return null;
     }
 
-    @Override public Void visit(SqlNodeList nodeList) {
+    @Override public @Nullable Void visit(SqlNodeList nodeList) {
       throw Util.needToImplement(nodeList);
     }
 
-    @Override public Void visit(SqlIdentifier id) {
+    @Override public @Nullable Void visit(SqlIdentifier id) {
       checkArgument(id.isSimple());
       scope.addPatternVar(id.getSimple());
       return null;
     }
 
-    @Override public Void visit(SqlDataTypeSpec type) {
+    @Override public @Nullable Void visit(SqlDataTypeSpec type) {
       throw Util.needToImplement(type);
     }
 
-    @Override public Void visit(SqlDynamicParam param) {
+    @Override public @Nullable Void visit(SqlDynamicParam param) {
       throw Util.needToImplement(param);
     }
 
-    @Override public Void visit(SqlIntervalQualifier intervalQualifier) {
+    @Override public @Nullable Void visit(SqlIntervalQualifier intervalQualifier) {
       throw Util.needToImplement(intervalQualifier);
     }
   }
@@ -8634,7 +8999,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       boolean expanded = false;
 
       // Retrieve field names stored in the operator (from ROW(v AS name, ...) syntax).
-      final @Nullable List<@Nullable String> origFieldNames =
+      final List<@Nullable String> origFieldNames =
           call.getOperator() instanceof SqlRowOperator
               ? ((SqlRowOperator) call.getOperator()).getFieldNames()
               : null;
@@ -8672,7 +9037,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           expandedOperands.add(operand);
           // Prefer the name from the original named-ROW operator; fall back to
           // whatever alias can be derived from the operand expression itself.
-          final @Nullable String name =
+          final String name =
               origFieldNames != null && origIdx < origFieldNames.size()
                   && origFieldNames.get(origIdx) != null
                   ? origFieldNames.get(origIdx)
@@ -8785,6 +9150,14 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
     }
 
     @Override public SqlNode visit(SqlIdentifier id) {
+      // A lambda parameter can have the same name as a select item
+      for (SqlValidatorScope s = getScope(); s instanceof SqlLambdaScope;
+          s = ((SqlLambdaScope) s).getParent()) {
+        if (((SqlLambdaScope) s).isParameter(id)) {
+          return id;
+        }
+      }
+
       // Aliases, e.g. 'select a as x, b from t order by x'.
       if (id.isSimple()
           && config.conformance().isSortByAlias()) {
@@ -8795,9 +9168,13 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         final SqlNameMatcher nameMatcher = catalogReader.nameMatcher();
         RelDataTypeField field = nameMatcher.field(rowType, alias);
         if (field != null) {
-          return nthSelectItem(
-              field.getIndex(),
-              id.getParserPosition());
+          final SqlNode expanded = nthSelectItem(field.getIndex(), id.getParserPosition());
+          if (getScope() instanceof SqlLambdaScope) {
+            // The select item replaces the alias in the lambda body
+            checkLegalInLambda(expanded, id);
+          }
+          setOriginal(expanded, id);
+          return expanded;
         }
       }
 
@@ -8813,8 +9190,29 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
         }
       }
 
-      // No match. Return identifier unchanged.
-      return getScope().fullyQualify(id).identifier;
+      // Otherwise, look up the name as a column
+      try {
+        return getScope().fullyQualify(id).identifier;
+      } catch (CalciteContextException e) {
+        // The lookup failed, but the name may be a function without
+        // parentheses, such as CURRENT_DATE. Expander handles these, but it
+        // skips lambda bodies.
+        if (getScope() instanceof SqlLambdaScope && makeNullaryCall(id) != null) {
+          // Keep the name. Type derivation and SqlToRelConverter turn it into
+          // a call later, as they do for lambdas in SELECT.
+          return id;
+        }
+        throw e;
+      }
+    }
+
+    /** Returns whether a lambda scope belongs to the ORDER BY clause. A lambda
+     * that an alias brought in belongs to the SELECT clause. */
+    private boolean isInOrderBy(SqlValidatorScope scope) {
+      while (scope instanceof SqlLambdaScope) {
+        scope = ((SqlLambdaScope) scope).getParent();
+      }
+      return scope == getOrderScope(select);
     }
 
     @Override protected @Nullable SqlNode visitScoped(SqlCall call) {
@@ -8823,11 +9221,30 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       if (call instanceof SqlSelect) {
         return call;
       }
+      // The validator maps the lambda node to its scope, so keep the node,
+      // replace its body, and validate the lambda again. Do not change a
+      // lambda of the SELECT clause: the SELECT clause uses the same node.
+      if (call instanceof SqlLambda) {
+        final SqlLambda lambda = (SqlLambda) call;
+        if (!isInOrderBy(getScope())) {
+          return lambda;
+        }
+        final SqlNode body = lambda.getExpression();
+        final SqlNode expandedBody =
+            requireNonNull(body.accept(this), "expandedBody");
+        if (expandedBody != body) {
+          lambda.setOperand(1, expandedBody);
+          validateLambda(lambda);
+        }
+        return lambda;
+      }
       // Only visit expression arguments. For DOT calls (e.g. 'employees[1].detail'),
       // operand[1] is a field name, not a column reference, and must not be qualified.
       CallCopyingArgHandler argHandler = new CallCopyingArgHandler(call, false);
       call.getOperator().acceptCall(this, call, true, argHandler);
-      return argHandler.result();
+      final SqlNode expanded = argHandler.result();
+      setOriginal(expanded, call);
+      return expanded;
     }
   }
 
@@ -8917,7 +9334,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       }
       SqlConformance.SelectAliasLookup selectAlias = validator.getConformance().isSelectAlias();
       // Check whether we already have an expansion for this identifier
-      @Nullable SqlNode expr = null;
+      SqlNode expr = null;
       if (expansions.containsKey(name)) {
         expr = expansions.get(name);
       } else {
@@ -9046,7 +9463,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
       SqlNode expr = null;
       int n = 0;
       for (SqlNode s : SqlNonNullableAccessors.getSelectList(select)) {
-        final @Nullable String alias = SqlValidatorUtil.alias(s);
+        final String alias = SqlValidatorUtil.alias(s);
         if (alias != null && nameMatcher.matches(alias, name)) {
           expr = s;
           n++;
@@ -9121,7 +9538,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
      * Add all possible expandable 'group by' ordinals to {@link aliasOrdinalExpandSet}.
      */
     @RequiresNonNull({"root"})
-    private void addExpandableOrdinals(@UnknownInitialization ExtendedExpander this) {
+    private void addExpandableOrdinals() {
       switch (root.getKind()) {
       case LITERAL:
         aliasOrdinalExpandSet.add(root);
@@ -9146,8 +9563,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
      *
      * @param sqlNode expression within grouping sets, rollup, cube
      */
-    private void addOrdinal2ExpandSet(@UnknownInitialization ExtendedExpander this,
-        SqlNode sqlNode) {
+    private void addOrdinal2ExpandSet(SqlNode sqlNode) {
       if (sqlNode.getKind() == SqlKind.ROW) {
         List<SqlNode> rowOperandList = ((SqlCall) sqlNode).getOperandList();
         for (SqlNode node : rowOperandList) {
@@ -9166,9 +9582,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
      */
     private boolean containsIdentifier(SqlNode sqlNode, SqlIdentifier target) {
       try {
-        SqlVisitor<Void> visitor =
-            new SqlBasicVisitor<Void>() {
-              @Override public Void visit(SqlIdentifier identifier) {
+        SqlVisitor<@Nullable Void> visitor =
+            new SqlBasicVisitor<@Nullable Void>() {
+              @Override public @Nullable Void visit(SqlIdentifier identifier) {
                 if (identifier.equalsDeep(target, Litmus.IGNORE)) {
                   throw new Util.FoundOne(target);
                 }
@@ -9631,8 +10047,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
           selectItem =
               SqlStdOperatorTable.AS.createCall(SqlParserPos.ZERO,
                   SqlStdOperatorTable.COALESCE.createCall(SqlParserPos.ZERO,
-                      maybeCast(selectItem, type, type2),
-                      maybeCast(selectItem1, type1, type2)),
+                      maybeCast(stripAs(selectItem), type, type2),
+                      maybeCast(stripAs(selectItem1), type1, type2)),
                   new SqlIdentifier(name, SqlParserPos.ZERO));
           type = typeFactory.createTypeWithNullability(type2, nullable);
         }

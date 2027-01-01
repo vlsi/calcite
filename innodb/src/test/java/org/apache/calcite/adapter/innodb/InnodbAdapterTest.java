@@ -30,9 +30,10 @@ import com.alibaba.innodb.java.reader.util.Utils;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -55,6 +56,7 @@ import static java.util.stream.Collectors.toList;
  *
  * <p>Will read InnoDB data file {@code emp.ibd} and {@code dept.ibd}.
  */
+@Tag("modelClassLoading")
 public class InnodbAdapterTest {
 
   private static final ImmutableMap<String, String> INNODB_MODEL =

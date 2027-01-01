@@ -539,6 +539,17 @@ public interface SqlConformance {
   boolean allowGeometry();
 
   /**
+   * Whether to allow the {@code GEOGRAPHY} data type.
+   *
+   * <p>Among the built-in conformance levels, true in
+   * {@link SqlConformanceEnum#BABEL} and {@link SqlConformanceEnum#LENIENT};
+   * false otherwise.
+   */
+  default boolean allowGeography() {
+    return false;
+  }
+
+  /**
    * Whether the least restrictive type of a number of CHAR types of different
    * lengths should be a VARCHAR type. And similarly BINARY to VARBINARY.
    *
@@ -771,6 +782,22 @@ public interface SqlConformance {
    * false otherwise.
    */
   default boolean isGroupingSetsStarAllowed() {
+    return false;
+  }
+
+  /**
+   * Whether SQL pipe syntax is allowed.
+   *
+   * <p>Pipe SQL is not part of the SQL standard, but is supported by some
+   * databases, notably those using GoogleSQL and Spark SQL.
+   *
+   * <p>Among the built-in conformance levels, true in
+   * {@link SqlConformanceEnum#BABEL},
+   * {@link SqlConformanceEnum#BIG_QUERY},
+   * {@link SqlConformanceEnum#LENIENT};
+   * false otherwise.
+   */
+  default boolean isPipeSyntaxAllowed() {
     return false;
   }
 }

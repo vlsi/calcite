@@ -25,6 +25,7 @@ import org.apache.calcite.rex.RexExecutor;
 import org.apache.calcite.rex.RexExecutorImpl;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexSimplify;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexVisitorImpl;
 import org.apache.calcite.runtime.PairList;
@@ -37,7 +38,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
@@ -201,6 +202,19 @@ public class RexImplicationChecker {
       break;
     }
 
+    // VisitorDataContext supplies input values but no parameter bindings.
+    // Evaluating an unbound parameter as NULL cannot prove an implication
+    // that must hold for every binding.
+    if (RexUtil.containsDynamicParam(second)) {
+      return false;
+    }
+
+    // The executor cannot evaluate a sub-query or a correlation variable
+    if (RexUtil.SubQueryFinder.find(second) != null
+        || RexUtil.containsCorrelation(second)) {
+      return false;
+    }
+
     final InputUsageFinder firstUsageFinder = new InputUsageFinder(builder);
     final InputUsageFinder secondUsageFinder = new InputUsageFinder(builder);
 
@@ -304,7 +318,7 @@ public class RexImplicationChecker {
    *
    * @return whether input usage pattern is supported
    */
-  private static boolean checkSupport(InputUsageFinder firstUsageFinder,
+  private boolean checkSupport(InputUsageFinder firstUsageFinder,
       InputUsageFinder secondUsageFinder) {
     final Map<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> firstUsageMap =
         firstUsageFinder.usageMap;
@@ -343,9 +357,8 @@ public class RexImplicationChecker {
       final SqlKind sKind2 =
           secondLen == 2 ? secondUsageList.get(1).getKey().getKind() : null;
 
-      // Note: arguments to isEquivalentOp are never null, however checker-framework's
-      // dataflow is not strong enough, so the first parameter is marked as nullable
-      //noinspection ConstantConditions
+      // The first parameter of isEquivalentOp is declared @Nullable, so that a caller can
+      // pass a kind that was not found; here both kinds are known to be present
       if (firstLen == 2 && secondLen == 2
           && fKind2 != null && sKind2 != null
           && !(isEquivalentOp(fKind, sKind) && isEquivalentOp(fKind2, sKind2))
@@ -368,10 +381,29 @@ public class RexImplicationChecker {
             && !(isEquivalentOp(fKind, fKind2) && isEquivalentOp(fKind, sKind))) {
           return false;
         }
+        // Both endpoints of [10, 30] satisfy x <> 20, but 20 does not.
+        // Require the excluded value to violate at least one bound.
+        if (sKind == SqlKind.NOT_EQUALS
+            && !certainlyExcludes(firstUsageList, secondUsageList.right(0))) {
+          return false;
+        }
       }
     }
 
     return true;
+  }
+
+  /** Returns whether {@code value} is proved to violate one of {@code bounds}.
+   * False means the value may still lie inside. */
+  private boolean certainlyExcludes(PairList<SqlOperator, @Nullable RexNode> bounds,
+      @Nullable RexNode value) {
+    if (value == null) {
+      return false;
+    }
+    final RexSimplify simplify =
+        new RexSimplify(builder, RelOptPredicateList.EMPTY, executor);
+    return bounds.anyMatch((op, bound) -> bound != null
+        && simplify.simplify(builder.makeCall(op, value, bound)).isAlwaysFalse());
   }
 
   private static boolean isSupportedUnaryOperators(SqlKind kind) {
@@ -442,7 +474,7 @@ public class RexImplicationChecker {
    * <li>key: y value: {(&gt;, 20), usageCount = 1}
    * </ul>
    */
-  private static class InputUsageFinder extends RexVisitorImpl<Void> {
+  private static class InputUsageFinder extends RexVisitorImpl<@Nullable Void> {
     final Map<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> usageMap =
         new HashMap<>();
     final RexBuilder builder;
@@ -542,7 +574,7 @@ public class RexImplicationChecker {
    *
    * @param <T1> left type
    * @param <T2> right type */
-  private static class InputRefUsage<T1, T2> {
+  private static class InputRefUsage<T1 extends @Nullable Object, T2 extends @Nullable Object> {
     private final PairList<T1, T2> usageList = PairList.of();
     private int usageCount = 0;
   }

@@ -16,6 +16,7 @@
  */
 package org.apache.calcite.rex;
 
+import org.apache.calcite.annotations.Contract;
 import org.apache.calcite.avatica.util.ByteString;
 import org.apache.calcite.avatica.util.DateTimeUtils;
 import org.apache.calcite.avatica.util.Spaces;
@@ -68,8 +69,7 @@ import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 import com.google.common.collect.TreeRangeSet;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
-import org.checkerframework.checker.nullness.qual.PolyNull;
+import org.jspecify.annotations.Nullable;
 import org.locationtech.jts.geom.Geometry;
 
 import java.math.BigDecimal;
@@ -139,7 +139,6 @@ public class RexBuilder {
    *
    * @param typeFactory Type factory
    */
-  @SuppressWarnings("method.invocation.invalid")
   public RexBuilder(RelDataTypeFactory typeFactory) {
     this.typeFactory = typeFactory;
     this.booleanTrue =
@@ -2149,6 +2148,8 @@ public class RexBuilder {
 
   private static Comparable<?> zeroValue(RelDataType type) {
     switch (type.getSqlTypeName()) {
+    case GEOGRAPHY:
+      throw new UnsupportedOperationException("GEOGRAPHY has no non-null default value");
     case CHAR:
       return new NlsString(Spaces.of(type.getPrecision()), null, null);
     case VARCHAR:
@@ -2241,6 +2242,9 @@ public class RexBuilder {
       boolean allowCast, boolean trim) {
     if (value == null) {
       return makeCast(type, constantNull);
+    }
+    if (type.getSqlTypeName() == SqlTypeName.GEOGRAPHY) {
+      throw new UnsupportedOperationException("Non-null GEOGRAPHY literals are not supported");
     }
     if (type.isNullable()) {
       final RelDataType typeNotNull =
@@ -2342,7 +2346,8 @@ public class RexBuilder {
         operands.add(
             makeLiteral(entry.getValue(), mapType.getValueType(), allowCast));
       }
-      return makeCall(SqlStdOperatorTable.MAP_VALUE_CONSTRUCTOR, operands);
+      return makeValueConstructor(type,
+          SqlStdOperatorTable.MAP_VALUE_CONSTRUCTOR, operands);
     case ARRAY:
       final ArraySqlType arrayType = (ArraySqlType) type;
       @SuppressWarnings("unchecked")
@@ -2352,7 +2357,8 @@ public class RexBuilder {
         operands.add(
             makeLiteral(entry, arrayType.getComponentType(), allowCast));
       }
-      return makeCall(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, operands);
+      return makeValueConstructor(type,
+          SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, operands);
     case MULTISET:
       final MultisetSqlType multisetType = (MultisetSqlType) type;
       operands = new ArrayList<>();
@@ -2363,7 +2369,8 @@ public class RexBuilder {
         operands.add(e);
       }
       if (allowCast) {
-        return makeCall(SqlStdOperatorTable.MULTISET_VALUE, operands);
+        return makeValueConstructor(type, SqlStdOperatorTable.MULTISET_VALUE,
+            operands);
       } else {
         return new RexLiteral((Comparable) FlatLists.of(operands), type,
             sqlTypeName);
@@ -2400,6 +2407,17 @@ public class RexBuilder {
     }
   }
 
+  /** Creates a call to the constructor of an ARRAY, MAP or MULTISET value.
+   *
+   * <p>The type of the call is derived from the operands. If there are no
+   * operands to derive it from, it is {@code type}. */
+  private RexNode makeValueConstructor(RelDataType type, SqlOperator op,
+      List<RexNode> operands) {
+    return operands.isEmpty()
+        ? makeCall(type, op, operands)
+        : makeCall(op, operands);
+  }
+
   /**
    * Creates a lambda expression.
    *
@@ -2415,7 +2433,8 @@ public class RexBuilder {
    * {@link org.apache.calcite.rex.RexLiteral#valueMatchesType}.
    *
    * <p>Returns null if and only if {@code o} is null. */
-  private @PolyNull Object clean(@PolyNull Object o, RelDataType type) {
+  @Contract("!null, _ -> !null")
+  private @Nullable Object clean(@Nullable Object o, RelDataType type) {
     if (o == null) {
       return o;
     }

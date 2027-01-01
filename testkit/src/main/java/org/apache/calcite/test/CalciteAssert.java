@@ -34,7 +34,6 @@ import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Linq4j;
 import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.materialize.Lattice;
-import org.apache.calcite.model.ModelHandler;
 import org.apache.calcite.plan.Contexts;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
@@ -59,6 +58,7 @@ import org.apache.calcite.schema.Wrapper;
 import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.schema.impl.AggregateFunctionImpl;
+import org.apache.calcite.schema.impl.ScalarFunctionImpl;
 import org.apache.calcite.schema.impl.TableFunctionImpl;
 import org.apache.calcite.schema.impl.ViewTable;
 import org.apache.calcite.schema.impl.ViewTableMacro;
@@ -103,8 +103,8 @@ import net.hydromatic.scott.data.hsqldb.ScottHsqldb;
 import net.hydromatic.steelwheels.data.hsqldb.SteelwheelsHsqldb;
 
 import org.apiguardian.api.API;
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matcher;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -133,6 +133,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 
+import static org.apache.calcite.linq4j.Nullness.castNonNull;
 import static org.apache.calcite.test.Matchers.compose;
 import static org.apache.calcite.test.Matchers.containsStringLinux;
 import static org.apache.calcite.test.Matchers.isLinux;
@@ -197,7 +198,7 @@ public class CalciteAssert {
           return this;
         }
 
-        @Override public <T> AssertThat doWithConnection(
+        @Override public <T extends @Nullable Object> AssertThat doWithConnection(
             Function<CalciteConnection, T> fn) {
           return this;
         }
@@ -374,7 +375,7 @@ public class CalciteAssert {
   static Consumer<ResultSet> consistentResult(final boolean ordered) {
     return new Consumer<ResultSet>() {
       int executeCount = 0;
-      Collection expected;
+      @Nullable Collection expected;
 
       @Override public void accept(ResultSet resultSet) {
         ++executeCount;
@@ -386,7 +387,8 @@ public class CalciteAssert {
             expected = result;
           } else {
             @SuppressWarnings("UndefinedEquals")
-            boolean matches = expected.equals(result);
+            boolean matches =
+                requireNonNull(expected, "expected").equals(result);
             if (!matches) {
               // compare strings to get better error message
               assertThat(newlineList(result), equalTo(newlineList(expected)));
@@ -602,7 +604,7 @@ public class CalciteAssert {
           updateCount = statement.executeUpdate(sql);
         }
         if (exceptionChecker != null) {
-          exceptionChecker.accept(null);
+          exceptionChecker.accept(castNonNull(null));
           return;
         }
       } catch (Exception | Error e) {
@@ -613,10 +615,10 @@ public class CalciteAssert {
         throw e;
       }
       if (resultChecker != null) {
-        resultChecker.accept(resultSet);
+        resultChecker.accept(castNonNull(resultSet));
       }
       if (updateChecker != null) {
-        updateChecker.accept(updateCount);
+        updateChecker.accept(castNonNull(updateCount));
       }
       if (resultSet != null) {
         resultSet.close();
@@ -678,7 +680,7 @@ public class CalciteAssert {
           updateCount = statement.executeUpdate(sql);
         }
         if (exceptionChecker != null) {
-          exceptionChecker.accept(null);
+          exceptionChecker.accept(castNonNull(null));
           return;
         }
       } catch (Exception | Error e) {
@@ -689,10 +691,10 @@ public class CalciteAssert {
         throw e;
       }
       if (resultChecker != null) {
-        resultChecker.accept(resultSet);
+        resultChecker.accept(castNonNull(resultSet));
       }
       if (updateChecker != null) {
-        updateChecker.accept(updateCount);
+        updateChecker.accept(castNonNull(updateCount));
       }
       if (resultSet != null) {
         resultSet.close();
@@ -785,7 +787,7 @@ public class CalciteAssert {
 
   /** Calls a non-static method via reflection. Useful for testing methods that
    * don't exist in certain versions of the JDK. */
-  static Object call(Object o, String methodName, Object... args)
+  static @Nullable Object call(Object o, String methodName, Object... args)
       throws InvocationTargetException, IllegalAccessException {
     return method(o, methodName, args).invoke(o, args);
   }
@@ -908,10 +910,10 @@ public class CalciteAssert {
       foodmart = addSchemaIfNotExists(rootSchema, SchemaSpec.JDBC_FOODMART);
       return rootSchema.add("foodmart2", new CloneSchema(foodmart));
     case GEO:
-      ModelHandler.addFunctions(rootSchema, null, emptyPath,
-          SpatialTypeFunctions.class.getName(), "*", true);
-      ModelHandler.addFunctions(rootSchema, null, emptyPath,
-          SqlSpatialTypeFunctions.class.getName(), "*", true);
+      ScalarFunctionImpl.functions(SpatialTypeFunctions.class).forEach((name, function) ->
+          rootSchema.add(name.toUpperCase(Locale.ROOT), function));
+      ScalarFunctionImpl.functions(SqlSpatialTypeFunctions.class).forEach((name, function) ->
+          rootSchema.add(name.toUpperCase(Locale.ROOT), function));
       rootSchema.add("ST_UNION",
           requireNonNull(AggregateFunctionImpl.create(UnionOperation.class)));
       rootSchema.add("ST_ACCUM",
@@ -920,15 +922,14 @@ public class CalciteAssert {
           requireNonNull(AggregateFunctionImpl.create(CollectOperation.class)));
       final SchemaPlus s =
           rootSchema.add(schema.schemaName, new AbstractSchema());
-      ModelHandler.addFunctions(s, "countries", emptyPath,
-          CountriesTableFunction.class.getName(), null, false);
+      s.add("countries", requireNonNull(TableFunctionImpl.create(CountriesTableFunction.class)));
       final String sql = "select * from table(\"countries\"(true))";
       final ViewTableMacro viewMacro =
           ViewTable.viewMacro(rootSchema, sql,
               ImmutableList.of("GEO"), emptyPath, false);
       s.add("countries", viewMacro);
-      ModelHandler.addFunctions(s, "states", emptyPath,
-          StatesTableFunction.class.getName(), "states", false);
+      s.add("states",
+          requireNonNull(TableFunctionImpl.create(StatesTableFunction.class, "states")));
       final String sql2 = "select \"name\",\n"
           + " ST_PolyFromText(\"geom\") as \"geom\"\n"
           + "from table(\"states\"(true))";
@@ -937,8 +938,8 @@ public class CalciteAssert {
               ImmutableList.of("GEO"), emptyPath, false);
       s.add("states", viewMacro2);
 
-      ModelHandler.addFunctions(s, "parks", emptyPath,
-          StatesTableFunction.class.getName(), "parks", false);
+      s.add("parks",
+          requireNonNull(TableFunctionImpl.create(StatesTableFunction.class, "parks")));
       final String sql3 = "select \"name\",\n"
           + " ST_PolyFromText(\"geom\") as \"geom\"\n"
           + "from table(\"parks\"(true))";
@@ -1062,7 +1063,7 @@ public class CalciteAssert {
               .build();
         }
 
-        @Override public <C> C unwrap(Class<C> aClass) {
+        @Override public <C> @Nullable C unwrap(Class<C> aClass) {
           if (aClass.isAssignableFrom(SqlDialect.class)
               || aClass.isAssignableFrom(DataSource.class)) {
             return salesTable.unwrap(aClass);
@@ -1078,7 +1079,7 @@ public class CalciteAssert {
               .build();
         }
 
-        @Override public <C> C unwrap(Class<C> aClass) {
+        @Override public <C> @Nullable C unwrap(Class<C> aClass) {
           if (aClass.isAssignableFrom(SqlDialect.class)
               || aClass.isAssignableFrom(DataSource.class)) {
             return salesTable.unwrap(aClass);
@@ -1146,11 +1147,11 @@ public class CalciteAssert {
    * @param actual actual value
    */
   public static void assertArrayEqual(
-      String message, Object[] expected, Object[] actual) {
+      String message, Object @Nullable [] expected, Object @Nullable [] actual) {
     assertThat(message, str(actual), is(str(expected)));
   }
 
-  private static String str(Object[] objects) {
+  private static @Nullable String str(Object @Nullable [] objects) {
     return objects == null
           ? null
           : Arrays.stream(objects).map(Object::toString)
@@ -1297,10 +1298,10 @@ public class CalciteAssert {
         final String... materializations) {
       return withMaterializations(model, builder -> {
         assert materializations.length % 2 == 0;
-        final List<Object> list = builder.list();
+        final List<@Nullable Object> list = builder.list();
         for (int i = 0; i < materializations.length; i++) {
           String table = materializations[i++];
-          final Map<String, Object> map = builder.map();
+          final Map<String, @Nullable Object> map = builder.map();
           map.put("table", table);
           if (!existing) {
             map.put("view", table + "v");
@@ -1400,14 +1401,14 @@ public class CalciteAssert {
       } catch (Throwable e) {
         throwable = e;
       }
-      exceptionChecker.accept(throwable);
+      exceptionChecker.accept(castNonNull(throwable));
       return this;
     }
 
     /** Creates a {@link org.apache.calcite.jdbc.CalciteConnection}
      * and executes a callback. */
-    public <T> AssertThat doWithConnection(Function<CalciteConnection, T> fn)
-        throws Exception {
+    public <T extends @Nullable Object> AssertThat doWithConnection(
+        Function<CalciteConnection, T> fn) throws Exception {
       try (Connection connection = connectionFactory.createConnection()) {
         T t = fn.apply((CalciteConnection) connection);
         Util.discard(t);
@@ -1522,7 +1523,8 @@ public class CalciteAssert {
       return returns(
           checkResult(expected,
               new ResultSetFormatter() {
-                @Override protected String adjustValue(String s) {
+                @Override protected @Nullable String adjustValue(
+                    @Nullable String s) {
                   if (s != null) {
                     if (s.contains(".")) {
                       while (s.endsWith("0")) {
@@ -2151,7 +2153,7 @@ public class CalciteAssert {
       return this;
     }
 
-    protected String adjustValue(String string) {
+    protected @Nullable String adjustValue(@Nullable String string) {
       if (string != null) {
         string = TestUtil.correctRoundedFloat(string);
       }

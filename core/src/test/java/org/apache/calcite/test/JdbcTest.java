@@ -16,6 +16,7 @@
  */
 package org.apache.calcite.test;
 
+import org.apache.calcite.DataContext;
 import org.apache.calcite.DataContexts;
 import org.apache.calcite.adapter.clone.CloneSchema;
 import org.apache.calcite.adapter.enumerable.EnumerableRules;
@@ -41,23 +42,31 @@ import org.apache.calcite.jdbc.CalciteConnection;
 import org.apache.calcite.jdbc.CalcitePrepare;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.jdbc.Driver;
+import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Enumerator;
 import org.apache.calcite.linq4j.Linq4j;
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.linq4j.QueryProvider;
 import org.apache.calcite.linq4j.Queryable;
 import org.apache.calcite.plan.RelOptPlanner;
+import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.prepare.CalcitePrepareImpl;
 import org.apache.calcite.prepare.Prepare;
+import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
+import org.apache.calcite.rel.rules.AggregateExtractProjectRule;
 import org.apache.calcite.rel.rules.CoreRules;
+import org.apache.calcite.rel.rules.MeasureRules;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelProtoDataType;
 import org.apache.calcite.runtime.FlatLists;
+import org.apache.calcite.runtime.GeographyValue;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.runtime.SqlFunctions;
+import org.apache.calcite.schema.GeographyTable;
+import org.apache.calcite.schema.ScannableTable;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaFactory;
 import org.apache.calcite.schema.SchemaPlus;
@@ -91,6 +100,9 @@ import org.apache.calcite.test.schemata.foodmart.FoodmartSchema;
 import org.apache.calcite.test.schemata.hr.Department;
 import org.apache.calcite.test.schemata.hr.Employee;
 import org.apache.calcite.test.schemata.hr.HrSchema;
+import org.apache.calcite.tools.FrameworkConfig;
+import org.apache.calcite.tools.Frameworks;
+import org.apache.calcite.tools.Planner;
 import org.apache.calcite.tools.Program;
 import org.apache.calcite.tools.Programs;
 import org.apache.calcite.util.Bug;
@@ -106,17 +118,19 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.Multimap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.hamcrest.Matcher;
 import org.hamcrest.comparator.ComparatorMatcherBuilder;
 import org.hamcrest.number.OrderingComparison;
 import org.hsqldb.jdbcDriver;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.locationtech.jts.io.WKTReader;
 
 import java.io.File;
 import java.io.IOException;
@@ -151,7 +165,6 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.sql.DataSource;
@@ -161,6 +174,7 @@ import static org.apache.calcite.test.CalciteAssert.checkResult;
 import static org.apache.calcite.test.Matchers.isLinux;
 import static org.apache.calcite.util.Static.RESOURCE;
 
+import static org.hamcrest.CoreMatchers.anyOf;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -281,7 +295,7 @@ public class JdbcTest {
       return this;
     }
 
-    @Override public <T extends Object> @Nullable T unwrap(Class<T> clazz) {
+    @Override public <T> @Nullable T unwrap(Class<T> clazz) {
       if (schema instanceof Wrapper) {
         return ((Wrapper) schema).unwrap(clazz);
       }
@@ -361,6 +375,7 @@ public class JdbcTest {
   }
 
   /** Tests a modifiable view. */
+  @Tag("modelClassLoading")
   @Test void testModelWithModifiableView() throws Exception {
     final List<Employee> employees = new ArrayList<>();
     employees.add(new Employee(135, 10, "Simon", 56.7f, null));
@@ -440,6 +455,7 @@ public class JdbcTest {
   }
 
   /** Tests a few cases where modifiable views are invalid. */
+  @Tag("modelClassLoading")
   @Test void testModelWithInvalidModifiableView() {
     final List<Employee> employees = new ArrayList<>();
     employees.add(new Employee(135, 10, "Simon", 56.7f, null));
@@ -642,6 +658,7 @@ public class JdbcTest {
   }
 
   /** Tests a table macro with named and optional parameters. */
+  @Tag("modelClassLoading")
   @Test void testTableMacroWithNamedParameters() {
     // View(String r optional, String s, int t optional)
     final CalciteAssert.AssertThat with =
@@ -678,24 +695,28 @@ public class JdbcTest {
 
   /** Tests a JDBC connection that provides a model that contains a table
    * macro. */
+  @Tag("modelClassLoading")
   @Test void testTableMacroInModel() {
     checkTableMacroInModel(Smalls.TableMacroFunction.class);
   }
 
   /** Tests a JDBC connection that provides a model that contains a table
    * macro defined as a static method. */
+  @Tag("modelClassLoading")
   @Test void testStaticTableMacroInModel() {
     checkTableMacroInModel(Smalls.StaticTableMacroFunction.class);
   }
 
   /** Tests a JDBC connection that provides a model that contains a table
    * function. */
+  @Tag("modelClassLoading")
   @Test void testTableFunctionInModel() {
     checkTableFunctionInModel(Smalls.MyTableFunction.class);
   }
 
   /** Tests a JDBC connection that provides a model that contains a table
    * function defined as a static method. */
+  @Tag("modelClassLoading")
   @Test void testStaticTableFunctionInModel() {
     checkTableFunctionInModel(Smalls.TestStaticTableFunction.class);
   }
@@ -1066,36 +1087,6 @@ public class JdbcTest {
     assertThat(resultSetMetaData.getColumnName(6), is("PK_NAME"));
     resultSet.close();
     connection.close();
-  }
-
-  /** Unit test for
-   * {@link LikePattern#likeToRegex(org.apache.calcite.avatica.Meta.Pat)}. */
-  @Test void testLikeToRegex() {
-    checkLikeToRegex(true, "%", "abc");
-    checkLikeToRegex(true, "abc", "abc");
-    checkLikeToRegex(false, "abc", "abcd"); // trailing char fails match
-    checkLikeToRegex(false, "abc", "0abc"); // leading char fails match
-    checkLikeToRegex(false, "abc", "aBc"); // case-sensitive match
-    checkLikeToRegex(true, "a[b]c", "a[b]c"); // nothing special about brackets
-    checkLikeToRegex(true, "a$c", "a$c"); // nothing special about dollar
-    checkLikeToRegex(false, "a$", "a"); // nothing special about dollar
-    checkLikeToRegex(true, "a%c", "ac");
-    checkLikeToRegex(true, "a%c", "abbbc");
-    checkLikeToRegex(false, "a%c", "acccd");
-
-    // escape using back-slash
-    checkLikeToRegex(true, "a\\%c", "a%c");
-    checkLikeToRegex(false, "a\\%c", "abc");
-    checkLikeToRegex(false, "a\\%c", "a\\%c");
-
-    // multiple wild-cards
-    checkLikeToRegex(true, "a%c%d", "abcdaaad");
-    checkLikeToRegex(false, "a%c%d", "abcdc");
-  }
-
-  private void checkLikeToRegex(boolean b, String pattern, String abc) {
-    final Pattern regex = LikePattern.likeToRegex(pattern);
-    assertTrue(b == regex.matcher(abc).matches());
   }
 
   /** Tests driver's implementation of {@link DatabaseMetaData#getColumns},
@@ -1836,6 +1827,69 @@ public class JdbcTest {
         .returns("C0=5.5; C1=5; C2=1.4; C3=1; C4=0; C5=0\n");
   }
 
+  /** Installs {@link TypeCoercionTest.WideningTypeCoercion} via
+   * {@link Hook#STRING_TO_QUERY} for use in boundary tests for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7827">[CALCITE-7827]</a>. */
+  private static Consumer<Pair<FrameworkConfig, Holder<CalcitePrepare.Query>>>
+      wideningHook() {
+    return pair -> {
+      final String sql = requireNonNull(pair.right.get().sql);
+      final FrameworkConfig config =
+          Frameworks.newConfigBuilder(pair.left)
+              .sqlValidatorConfig(pair.left.getSqlValidatorConfig()
+                  .withTypeCoercionFactory(TypeCoercionTest.WideningTypeCoercion::new))
+              .build();
+      final Planner planner = Frameworks.getPlanner(config);
+      try {
+        final RelRoot root = planner.rel(planner.validate(planner.parse(sql)));
+        pair.right.set(CalcitePrepare.Query.of(root.project()));
+      } catch (Exception e) {
+        throw TestUtil.rethrow(e);
+      }
+    };
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7827">[CALCITE-7827]
+   * Document precision loss in DECIMAL/REAL comparisons and how to widen them to DOUBLE</a>.
+   *
+   * <p>Default behavior: DECIMAL(18, 3) compared with REAL narrows to REAL
+   * (24-bit mantissa, about 7 decimal digits). {@code CAST(140737488355328 AS
+   * REAL)} is exactly 2^47. REAL's ULP at 2^47 is 2^(47-23) = 2^24 ≈ 16.7
+   * million, so the .016 fractional part is completely lost; both values
+   * narrow to 2^47 in REAL and the join incorrectly returns 1 row.
+   * Compare {@link #testDecimalRealComparisonWidenedToDoubleDistinguishesValues}, which
+   * runs the same SQL with {@link TypeCoercionTest.WideningTypeCoercion}
+   * and returns 0 rows. */
+  @Test void testDecimalRealComparisonDefaultNarrowsToReal() {
+    CalciteAssert.that()
+        .query("SELECT *\n"
+            + "FROM (VALUES (CAST(140737488355328.016 AS DECIMAL(18, 3)))) AS d(k)\n"
+            + "JOIN (VALUES (CAST(140737488355328 AS REAL))) AS f(k) ON d.k = f.k")
+        .returnsCount(1);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7827">[CALCITE-7827]
+   * Document precision loss in DECIMAL/REAL comparisons and how to widen them to DOUBLE</a>.
+   *
+   * <p>With {@link TypeCoercionTest.WideningTypeCoercion}, DECIMAL(18, 3)
+   * compared with REAL widens to DOUBLE. {@code CAST(140737488355328 AS REAL)}
+   * is exactly 2^47 (a power of two, exactly representable as REAL). DOUBLE
+   * has a 53-bit mantissa; the unit in the last place (ULP) at 2^47 is
+   * 2^(47-52) = 0.03125. The fractional part .016 exceeds half a ULP
+   * (0.015625), so the DECIMAL value rounds to the next DOUBLE above 2^47. The
+   * widened join correctly returns 0 rows. */
+  @Test void testDecimalRealComparisonWidenedToDoubleDistinguishesValues() {
+    final String sql = "SELECT *\n"
+        + "FROM (VALUES (CAST(140737488355328.016 AS DECIMAL(18, 3)))) AS d(k)\n"
+        + "JOIN (VALUES (CAST(140737488355328 AS REAL))) AS f(k) ON d.k = f.k";
+    CalciteAssert.that()
+        .withHook(Hook.STRING_TO_QUERY, wideningHook())
+        .query(sql)
+        .returnsCount(0);
+  }
+
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-387">[CALCITE-387]
    * CompileException when cast TRUE to nullable boolean</a>. */
@@ -2017,6 +2071,27 @@ public class JdbcTest {
           planner.removeRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
         })
         .returnsUnordered(returns);
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7912">[CALCITE-7912]
+   * Prune UNION ALL branches that cannot affect an enclosing aggregate</a>.
+   *
+   * <p>WITHIN DISTINCT must not be affected by the rule: the result is 120,
+   * with or without it (an earlier version of the rule returned 620). */
+  @Test void testAggregateUnionNullBranchWithinDistinct() {
+    final String sql = "select sum(d2) within distinct (deptno) from (\n"
+        + "  select deptno, deptno * 2 as d2 from emp\n"
+        + "  union all\n"
+        + "  select deptno, cast(null as integer) from dept) as v";
+    final CalciteAssert.AssertThat that =
+        CalciteAssert.that().with(CalciteAssert.Config.SCOTT);
+    that.query(sql)
+        .returns("EXPR$0=120\n");
+    that.query(sql)
+        .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner ->
+            planner.addRule(CoreRules.AGGREGATE_UNION_NULL_BRANCH))
+        .returns("EXPR$0=120\n");
   }
 
   /** Test case for
@@ -2321,6 +2396,7 @@ public class JdbcTest {
   }
 
   /** Tests accessing a column in a JDBC source whose type is ARRAY. */
+  @Tag("modelClassLoading")
   @Test void testArray() throws Exception {
     final String url = MultiJdbcSchemaJoinTest.TempDb.INSTANCE.getUrl();
     Connection baseConnection = DriverManager.getConnection(url);
@@ -2509,6 +2585,55 @@ public class JdbcTest {
             "empid=100; deptno=10; name=Bill; salary=10000.0; commission=1000; deptno0=10; name0=Sales; employees=[{100, 10, Bill, 10000.0, 1000}, {150, 10, Sebastian, 7000.0, null}]; location={-122, 38}",
             "empid=110; deptno=10; name=Theodore; salary=11500.0; commission=250; deptno0=10; name0=Sales; employees=[{100, 10, Bill, 10000.0, 1000}, {150, 10, Sebastian, 7000.0, null}]; location={-122, 38}",
             "empid=150; deptno=10; name=Sebastian; salary=7000.0; commission=null; deptno0=10; name0=Sales; employees=[{100, 10, Bill, 10000.0, 1000}, {150, 10, Sebastian, 7000.0, null}]; location={-122, 38}");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7967">[CALCITE-7967]
+   * Remove sub-queries before decorrelation</a>. Covers correlated sub-queries
+   * in both Filter and Project, with both decorrelators and expansion settings. */
+  @Test void testLateralSubQueryRemovalBeforeDecorrelation() {
+    forEachExpand(() -> {
+      for (boolean topDown : new boolean[] {false, true}) {
+        final CalciteAssert.AssertThat with = CalciteAssert.that()
+            .with(CalciteAssert.Config.SCOTT)
+            .with(CalciteConnectionProperty.TOPDOWN_GENERAL_DECORRELATION_ENABLED, topDown);
+        with.query("select d.deptno, x.m\n"
+            + "from dept d,\n"
+            + "  lateral (select t.m\n"
+            + "    from (select max(sal) as m from emp e where e.deptno = d.deptno) t\n"
+            + "    where exists (select 1 from emp e2\n"
+            + "                  where e2.sal = t.m and e2.job = 'ANALYST')) x")
+            .returnsUnordered("DEPTNO=20; M=3000.00");
+        with.query("select d.deptno, x.m, x.analyst\n"
+            + "from dept d,\n"
+            + "  lateral (select t.m,\n"
+            + "      exists (select 1 from emp e2\n"
+            + "              where e2.sal = t.m and e2.job = 'ANALYST') as analyst\n"
+            + "    from (select max(sal) as m from emp e where e.deptno = d.deptno) t) x")
+            .returnsUnordered("DEPTNO=10; M=5000.00; ANALYST=false",
+                "DEPTNO=20; M=3000.00; ANALYST=true",
+                "DEPTNO=30; M=2850.00; ANALYST=false",
+                "DEPTNO=40; M=null; ANALYST=false");
+      }
+    });
+  }
+
+  @Test void testLateralWithoutDecorrelation() {
+    forEachExpand(() -> {
+      for (boolean topDown : new boolean[] {false, true}) {
+        CalciteAssert.hr()
+            .with(CalciteConnectionProperty.FORCE_DECORRELATE, false)
+            .with(CalciteConnectionProperty.TOPDOWN_GENERAL_DECORRELATION_ENABLED, topDown)
+            .query("select e.\"empid\", d.\"name\"\n"
+                + "from \"hr\".\"emps\" e,\n"
+                + "  lateral (select \"name\" from \"hr\".\"depts\"\n"
+                + "    where e.\"deptno\" = \"depts\".\"deptno\") d")
+            .explainContains("EnumerableCorrelate")
+            .returnsUnordered("empid=100; name=Sales",
+                "empid=110; name=Sales",
+                "empid=150; name=Sales");
+      }
+    });
   }
 
   /** Test case for
@@ -2955,6 +3080,75 @@ public class JdbcTest {
         .returns("desc=SameName\n");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7880">[CALCITE-7880]
+   * Unqualified common column of JOIN USING has the left column's type,
+   * so arithmetic on it can overflow</a>. */
+  @ParameterizedTest
+  @MethodSource("joinUsingMixedNumericTypes")
+  void testJoinUsingMixedNumericCommonColumn(String join, String leftType,
+      String rightType) {
+    // Each input has one row with key 2147483647, so every join matches that
+    // pair. The common type is BIGINT and adding 1 must give 2147483648.
+    // SELECT * below checks the common type independently of the unqualified
+    // reference. sql/join.iq also checks the arithmetic using the qualified
+    // BIGINT input, which does not use common-column expansion.
+    final String from = " from (values (cast(2147483647 as " + leftType + "))) as l(k) "
+        + join + " (values (cast(2147483647 as " + rightType + "))) as r(k)"
+        + (join.startsWith("natural") ? "" : " using (k)");
+    final String nullability = join.contains("full") ? "" : " NOT NULL";
+    CalciteAssert.that()
+        .query("select k + 1 as x" + from)
+        .returns("X=2147483648\n")
+        .typeIs("[X BIGINT" + nullability + "]");
+    CalciteAssert.that()
+        .query("select *" + from)
+        .typeIs("[K BIGINT" + nullability + "]");
+    // A qualified reference still denotes the original input column.
+    CalciteAssert.that()
+        .query("select l.k" + from)
+        .typeIs("[K " + leftType.toUpperCase(Locale.ROOT)
+            + (join.contains("right") || join.contains("full") ? "" : " NOT NULL")
+            + "]");
+  }
+
+  private static Stream<Arguments> joinUsingMixedNumericTypes() {
+    return Stream.of("join", "left join", "right join", "full join",
+        "natural join", "natural left join", "natural right join", "natural full join")
+        .flatMap(
+            join -> Stream.of(arguments(join, "integer", "bigint"),
+            arguments(join, "bigint", "integer")));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7880">[CALCITE-7880]
+   * Unqualified common column of JOIN USING has the left column's type,
+   * so arithmetic on it can overflow</a>. */
+  @ParameterizedTest
+  @MethodSource("joinUsingMixedNumericNulls")
+  void testJoinUsingMixedNumericCommonColumnWithNulls(String join, String leftType,
+      String rightType, String[] expected) {
+    // Only key 2147483647 matches; NULL never matches NULL. LEFT also retains
+    // 2147483646 and NULL, while RIGHT retains 2147483645 and NULL. Adding 1
+    // to each retained key gives the expected rows listed by the method source.
+    final String sql = "select k + 1 as x from (values "
+        + "(cast(2147483647 as " + leftType + ")), (2147483646), (null)) as l(k) "
+        + join + " (values (cast(2147483647 as " + rightType
+        + ")), (2147483645), (null)) as r(k) using (k)";
+    CalciteAssert.that()
+        .query(sql)
+        .returnsUnordered(expected)
+        .typeIs("[X BIGINT]");
+  }
+
+  private static Stream<Arguments> joinUsingMixedNumericNulls() {
+    return Stream.of(
+        arguments("left join", "integer", "bigint",
+            new String[] {"X=2147483648", "X=2147483647", "X=null"}),
+        arguments("right join", "bigint", "integer",
+            new String[] {"X=2147483648", "X=2147483646", "X=null"}));
+  }
+
   @Test void testValuesMinus() {
     CalciteAssert.that()
         .query("values (-2-1)")
@@ -3227,6 +3421,230 @@ public class JdbcTest {
         .returns("c0=1997; m0=85452\n");
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7970">[CALCITE-7970]
+   * AggregateReduceFunctionsRule produces incorrect results for DISTINCT
+   * variance and standard deviation</a>. */
+  @Test void testDistinctVarianceReduction() {
+    final String sql = "select var_pop(distinct x) as vp, var_samp(distinct x) as vs,\n"
+        + " var_samp(distinct x) filter (where x > 0) as positive_vs,\n"
+        + " sum(x) as s, count(*) as n\n"
+        + "from (values (cast(-1 as double)), (1), (1), (null)) as t(x)";
+    // Try reduction first to exercise the rule order that used to lose a square.
+    final Program program =
+        Programs.hep(ImmutableList.of(CoreRules.AGGREGATE_REDUCE_FUNCTIONS),
+            true, DefaultRelMetadataProvider.INSTANCE);
+    CalciteAssert.that()
+        .query(sql)
+        .withHook(Hook.PROGRAM, Hook.propertyJ(Programs.sequence(program, Programs.standard())))
+        .returns("VP=1.0; VS=2.0; POSITIVE_VS=null; S=1.0; N=4\n");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7976">[CALCITE-7976]
+   * AggregateReduceFunctionsRule produces incorrect results for DISTINCT
+   * covariance and regression functions</a>. */
+  @Test void testDistinctCovarianceReduction() {
+    // DISTINCT applies to the (x, y) pairs, so the duplicate (2, 3) counts once.
+    // Result validated with DuckDB 2.0, and with PostgreSQL 14 up to rounding
+    // (CP=0.7499999999999999, CS=0.9999999999999999).
+    final String sql = "select covar_pop(distinct x, y) as cp,\n"
+        + " covar_samp(distinct x, y) as cs,\n"
+        + " regr_sxx(distinct x, y) as sxx, regr_syy(distinct x, y) as syy\n"
+        + "from (values (cast(0 as double), cast(0 as double)),\n"
+        + " (0, 1), (2, 1), (2, 3), (2, 3)) as t(x, y)";
+    final Program program =
+        Programs.hep(ImmutableList.of(CoreRules.AGGREGATE_REDUCE_FUNCTIONS),
+            true, DefaultRelMetadataProvider.INSTANCE);
+    CalciteAssert.that()
+        .query(sql)
+        .withHook(Hook.PROGRAM, Hook.propertyJ(Programs.sequence(program, Programs.standard())))
+        .returns("CP=0.75; CS=1.0; SXX=4.75; SYY=4.0\n");
+  }
+
+  /** Runs a query on the scott schema; a Hep program applies {@code rules}
+   * before the standard program, so that the rules see the plan that
+   * SqlToRelConverter produces. */
+  private static CalciteAssert.AssertQuery queryAfterHepRules(String sql,
+      RelOptRule... rules) {
+    final Program program =
+        Programs.hep(ImmutableList.copyOf(rules), true,
+            DefaultRelMetadataProvider.INSTANCE);
+    return CalciteAssert.that()
+        .with(CalciteAssert.Config.SCOTT)
+        .query(sql)
+        .withHook(Hook.PROGRAM,
+            Hook.propertyJ(Programs.sequence(program, Programs.standard())));
+  }
+
+  /** AggregateFilterToCaseRule drops the WITHIN GROUP sort order.
+   * Result validated with PostgreSQL 14, using
+   * STRING_AGG(ename, ',' ORDER BY ename DESC) FILTER (WHERE sal > 1000). */
+  @Test void testAggregateFilterToCaseKeepsSortOrder() {
+    final String sql = "select deptno,\n"
+        + " listagg(ename) within group (order by ename desc)\n"
+        + "   filter (where sal > 1000) as l\n"
+        + "from emp group by deptno order by deptno";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_FILTER_TO_CASE)
+        .returns("DEPTNO=10; L=MILLER,KING,CLARK\n"
+            + "DEPTNO=20; L=SCOTT,JONES,FORD,ADAMS\n"
+            + "DEPTNO=30; L=WARD,TURNER,MARTIN,BLAKE,ALLEN\n");
+  }
+
+  /** AggregateExtractProjectRule removes the WITHIN GROUP sort key SAL from
+   * the new Project, because SAL is not an argument.
+   * Result validated with PostgreSQL 14, using
+   * STRING_AGG(ename, ',' ORDER BY sal, ename). */
+  @Test void testAggregateExtractProjectKeepsSortKey() {
+    final String sql = "select deptno,\n"
+        + " listagg(ename) within group (order by sal, ename) as l\n"
+        + "from emp group by deptno order by deptno";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_PROJECT_MERGE,
+        AggregateExtractProjectRule.SCAN)
+        .returns("DEPTNO=10; L=MILLER,CLARK,KING\n"
+            + "DEPTNO=20; L=SMITH,ADAMS,JONES,FORD,SCOTT\n"
+            + "DEPTNO=30; L=JAMES,MARTIN,WARD,TURNER,ALLEN,BLAKE\n");
+  }
+
+  /** AggregateExtractProjectRule removes the WITHIN DISTINCT key ENAME from
+   * the new Project, and fails to map it.
+   * ENAME is unique, so the result is SUM(sal).
+   * Result validated with PostgreSQL 14, using SUM(sal). */
+  @Test void testAggregateExtractProjectKeepsWithinDistinctKey() {
+    final String sql = "select deptno, sum(sal) within distinct (ename) as s\n"
+        + "from emp group by deptno order by deptno";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_PROJECT_MERGE,
+        AggregateExtractProjectRule.SCAN)
+        .returns("DEPTNO=10; S=8750.00\n"
+            + "DEPTNO=20; S=10875.00\n"
+            + "DEPTNO=30; S=9400.00\n");
+  }
+
+  /** AggregateFilterTransposeRule rolls up COUNT WITHIN DISTINCT as if it
+   * were a plain COUNT.
+   * Result validated with PostgreSQL 14, using COUNT(DISTINCT job). */
+  @Test void testAggregateFilterTransposeWithinDistinct() {
+    final String sql = "select deptno, count(*) within distinct (job) as c\n"
+        + "from emp where mgr > 7000 group by deptno order by deptno";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_PROJECT_MERGE,
+        CoreRules.AGGREGATE_FILTER_TRANSPOSE)
+        .returns("DEPTNO=10; C=2\n"
+            + "DEPTNO=20; C=3\n"
+            + "DEPTNO=30; C=3\n");
+  }
+
+  /** AggregateUnionTransposeRule splits SUM WITHIN DISTINCT across the
+   * inputs of a UNION ALL, and keeps the WITHIN DISTINCT keys of the old
+   * input in the top Aggregate.
+   * Departments 10 and 20 each contribute every employee once.
+   * Result validated with PostgreSQL 14, using SUM(sal) over the distinct
+   * (ename, sal) pairs. */
+  @Test void testAggregateUnionTransposeWithinDistinct() {
+    final String sql = "select sum(sal) within distinct (ename) as s\n"
+        + "from (select ename, sal from emp where deptno = 10\n"
+        + "  union all\n"
+        + "  select ename, sal from emp where deptno <= 20)";
+    queryAfterHepRules(sql, CoreRules.PROJECT_SET_OP_TRANSPOSE,
+        CoreRules.PROJECT_MERGE, CoreRules.AGGREGATE_UNION_TRANSPOSE)
+        .returns("S=19625.00\n");
+  }
+
+  /** AggregateJoinTransposeRule splits SUM WITHIN DISTINCT across the inputs
+   * of a join, and keeps the WITHIN DISTINCT keys of the old input.
+   * Result validated with PostgreSQL 14, using SUM(DISTINCT d.deptno). */
+  @Test void testAggregateJoinTransposeWithinDistinct() {
+    final String sql = "select d.dname,\n"
+        + " sum(d.deptno) within distinct (d.deptno) as s\n"
+        + "from dept d join emp e on d.deptno = e.deptno\n"
+        + "group by d.dname order by d.dname";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_PROJECT_MERGE,
+        CoreRules.AGGREGATE_JOIN_TRANSPOSE_EXTENDED)
+        .returns("DNAME=ACCOUNTING; S=10\n"
+            + "DNAME=RESEARCH; S=20\n"
+            + "DNAME=SALES; S=30\n");
+  }
+
+  /** AggregateJoinTransposeRule pushes BIT_XOR below a join, but it does not
+   * count the rows of the other input that join to each row.
+   * The XOR of a value with itself is 0, thus this count changes the result.
+   * Department 30 has 6 employees. Each EMPNO occurs 6 times, thus the
+   * correct BIT_XOR is 0. Departments 10 and 20 have an odd number of
+   * employees, thus their results do not change.
+   * Result validated with PostgreSQL 14. */
+  @Test void testAggregateJoinTransposeBitXor() {
+    final String sql = "select e.deptno, bit_xor(e.empno) as x\n"
+        + "from emp e join emp f on e.deptno = f.deptno\n"
+        + "group by e.deptno order by e.deptno";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_PROJECT_MERGE,
+        CoreRules.AGGREGATE_JOIN_TRANSPOSE_EXTENDED)
+        .returns("DEPTNO=10; X=7687\n"
+            + "DEPTNO=20; X=7985\n"
+            + "DEPTNO=30; X=0\n");
+  }
+
+  /** AggregateExpandDistinctAggregatesRule, in the configuration that uses a
+   * join, splits SUM WITHIN DISTINCT into a bottom and a top Aggregate, and
+   * keeps the WITHIN DISTINCT keys of the old input in the top Aggregate.
+   * Result validated with PostgreSQL 14, using COUNT(DISTINCT mgr) and the
+   * sum of CHAR_LENGTH(job) over the distinct jobs of each department. */
+  @Test void testAggregateExpandDistinctToJoinWithinDistinct() {
+    final String sql = "select deptno, count(distinct mgr) as c,\n"
+        + " sum(char_length(job)) within distinct (job) as s\n"
+        + "from emp group by deptno order by deptno";
+    queryAfterHepRules(sql,
+        CoreRules.AGGREGATE_EXPAND_DISTINCT_AGGREGATES_TO_JOIN)
+        .returns("DEPTNO=10; C=2; S=21\n"
+            + "DEPTNO=20; C=4; S=19\n"
+            + "DEPTNO=30; C=2; S=20\n");
+  }
+
+  /** AggregateExpandDistinctAggregatesRule keeps the WITHIN DISTINCT keys of
+   * the old input when it rewrites a DISTINCT call next to COUNT(*), in both
+   * configurations: with grouping sets and with a join.
+   * ENAME is unique, so the result is SUM(DISTINCT sal).
+   * Result validated with PostgreSQL 14, using SUM(DISTINCT sal). */
+  @Test void testAggregateExpandDistinctDistinctWithinDistinct() {
+    final String sql = "select deptno, count(*) as c,\n"
+        + " sum(distinct sal) within distinct (ename) as s\n"
+        + "from emp group by deptno order by deptno";
+    final String expected = "DEPTNO=10; C=3; S=8750.00\n"
+        + "DEPTNO=20; C=5; S=7875.00\n"
+        + "DEPTNO=30; C=6; S=8150.00\n";
+    queryAfterHepRules(sql, CoreRules.AGGREGATE_EXPAND_DISTINCT_AGGREGATES)
+        .returns(expected);
+    queryAfterHepRules(sql,
+        CoreRules.AGGREGATE_EXPAND_DISTINCT_AGGREGATES_TO_JOIN)
+        .returns(expected);
+  }
+
+  /** MeasureRules.AGGREGATE drops the FILTER of AGGREGATE(c), so each job
+   * gets the count of all its employees. The default programs use
+   * MeasureRules.AGGREGATE2, which keeps the FILTER.
+   * Result validated with PostgreSQL 14, using
+   * COUNT(*) FILTER (WHERE deptno = 20). */
+  @Test void testMeasureAggregateRuleKeepsFilter() {
+    final String sql = "select job,\n"
+        + " aggregate(c) filter (where deptno = 20) as c2\n"
+        + "from (select *, count(*) as measure c from emp)\n"
+        + "group by job order by job";
+    final Program program =
+        Programs.hep(
+            ImmutableList.of(MeasureRules.AGGREGATE, CoreRules.PROJECT_MERGE,
+                MeasureRules.PROJECT),
+            true, DefaultRelMetadataProvider.INSTANCE);
+    CalciteAssert.that()
+        .with(CalciteAssert.Config.SCOTT)
+        .with(CalciteConnectionProperty.FUN, "calcite")
+        .query(sql)
+        .withHook(Hook.PROGRAM,
+            Hook.propertyJ(Programs.sequence(program, Programs.standard())))
+        .returns("JOB=ANALYST; C2=2\n"
+            + "JOB=CLERK; C2=2\n"
+            + "JOB=MANAGER; C2=1\n"
+            + "JOB=PRESIDENT; C2=0\n"
+            + "JOB=SALESMAN; C2=0\n");
+  }
+
   @Test void testAggregateFilter() {
     final String s = "select \"the_month\",\n"
         + " count(*) as \"c\",\n"
@@ -3391,6 +3809,67 @@ public class JdbcTest {
         .returns("store_id=1; grocery_sqft=17475\n"
             + "store_id=2; grocery_sqft=22271\n"
             + "store_id=0; grocery_sqft=null\n");
+  }
+
+  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7744">[CALCITE-7744]</a>
+   * ORDER BY agg(col) on a query where an alias shadows col produces an invalid
+   * plan containing an aggregate call in a Project. */
+  @Test void testOrderByAggregateAliasShadowingRejected() {
+    CalciteAssert.that()
+        .with(CalciteAssert.Config.SCOTT)
+        .query("SELECT max(sal) AS sal, deptno, job "
+            + "FROM emp GROUP BY deptno, job ORDER BY max(sal)")
+        .throws_("Aggregate expressions cannot be nested: 'SAL' is a "
+            + "SELECT-list alias for an aggregate expression");
+  }
+
+  static Stream<Arguments> orderByAliasQueries() {
+    return Stream.of(
+        arguments("select deptno in (select deptno from dept) as b from emp order by b",
+            String.join("", Collections.nCopies(14, "B=true\n"))),
+        arguments("select exists (select 1 from dept d where d.deptno = e.deptno) as b "
+                + "from emp e order by b",
+            String.join("", Collections.nCopies(14, "B=true\n"))),
+        arguments("select sal > all (select sal from emp) as b from emp order by b",
+            String.join("", Collections.nCopies(14, "B=false\n"))),
+        arguments("select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3 + 1",
+            String.join("", Collections.nCopies(3, "D1=11; D3=13\n"))
+                + String.join("", Collections.nCopies(5, "D1=21; D3=23\n"))
+                + String.join("", Collections.nCopies(6, "D1=31; D3=33\n"))));
+  }
+
+  @ParameterizedTest
+  @MethodSource("orderByAliasQueries")
+  void testOrderByAliasExecutesValidatedExpressions(String query, String expected) {
+    CalciteAssert.that()
+        .with(CalciteAssert.Config.SCOTT)
+        .query(query)
+        .returns(expected);
+  }
+
+  @Test void testOrderByAliasExecutesBoundParameter() {
+    CalciteAssert.that()
+        .with(CalciteAssert.Config.SCOTT)
+        .query("select sal + ? as x from emp order by x + 1")
+        .consumesPreparedStatement(p -> p.setInt(1, 1))
+        .returns2("X=801\nX=951\nX=1101\nX=1251\nX=1251\nX=1301\nX=1501\n"
+            + "X=1601\nX=2451\nX=2851\nX=2976\nX=3001\nX=3001\nX=5001\n");
+  }
+
+  @Test void testOrderByAliasExecutesCurrentDate() throws SQLException {
+    try (Connection connection = CalciteAssert.that()
+        .with(CalciteAssert.Config.SCOTT).connect();
+        Statement statement = connection.createStatement();
+        ResultSet resultSet =
+            statement.executeQuery("select current_date as d, empno from emp order by d")) {
+      assertThat(resultSet.getMetaData().getColumnType(1), is(Types.DATE));
+      int count = 0;
+      while (resultSet.next()) {
+        assertNotNull(resultSet.getDate(1));
+        ++count;
+      }
+      assertThat(count, is(14));
+    }
   }
 
   /** Tests ORDER BY ... DESC. Nulls come first (they come last for ASC). */
@@ -3865,6 +4344,21 @@ public class JdbcTest {
     with.query(values + "order by x offset "
         + "cast(9223372036854775808 as decimal(20, 0)) + 1 rows")
         .returns("");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7608">[CALCITE-7608]
+   * Enhance Uncollect to support pass-through fields</a>. Uses both decorrelators. */
+  @Test void testUncollectPassthroughOverReflectiveScan() {
+    final String sql = "select *\n"
+        + "from \"hr\".\"depts\" d, unnest(d.\"employees\") as e";
+    for (boolean topDown : new boolean[] {false, true}) {
+      // The "employees" arrays of the 3 departments hold 3 employees in total
+      CalciteAssert.hr()
+          .with(CalciteConnectionProperty.TOPDOWN_GENERAL_DECORRELATION_ENABLED, topDown)
+          .query(sql)
+          .returnsCount(3);
+    }
   }
 
   /** Tests ORDER BY ... OFFSET ... FETCH. */
@@ -5547,6 +6041,7 @@ public class JdbcTest {
         "deptno=40; E={200, 20, Eric, 8000.0, 500}");
   }
 
+  @Tag("modelClassLoading")
   @Test void testVarcharEquals() {
     CalciteAssert.model(FoodmartSchema.FOODMART_MODEL)
         .query("select \"lname\" from \"customer\" where \"lname\" = 'Nowmer'")
@@ -5571,6 +6066,7 @@ public class JdbcTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1153">[CALCITE-1153]
    * Invalid CAST when push JOIN down to Oracle</a>. */
+  @Tag("modelClassLoading")
   @Test void testJoinMismatchedVarchar() {
     final String sql = "select count(*) as c\n"
         + "from \"customer\" as c\n"
@@ -5580,6 +6076,7 @@ public class JdbcTest {
         .returns("C=607\n");
   }
 
+  @Tag("modelClassLoading")
   @Test void testIntersectMismatchedVarchar() {
     final String sql = "select count(*) as c from (\n"
         + "  select \"lname\" from \"customer\" as c\n"
@@ -5650,6 +6147,7 @@ public class JdbcTest {
         .returnsCount(0);
   }
 
+  @Tag("modelClassLoading")
   @Test void testTrim() {
     CalciteAssert.model(FoodmartSchema.FOODMART_MODEL)
         .query("select trim(\"lname\") as \"lname\" "
@@ -5714,7 +6212,7 @@ public class JdbcTest {
         + " from \"hr\".\"depts\"\n"
         + " where e.\"deptno\"=\"depts\".\"deptno\") on true";
     final String explain = ""
-        + "EnumerableCalc(expr#0..6=[{inputs}], proj#0..4=[{exprs}], I=[$t6])\n"
+        + "EnumerableCalc(expr#0..6=[{inputs}], proj#0..4=[{exprs}], $f1=[$t6])\n"
         + "  EnumerableMergeJoin(condition=[=($1, $5)], joinType=[left])\n"
         + "    EnumerableSort(sort0=[$1], dir0=[ASC])\n"
         + "      EnumerableTableScan(table=[[hr, emps]])\n"
@@ -6591,6 +7089,7 @@ public class JdbcTest {
 
   /** Tests a JDBC connection that provides a model (a single schema based on
    * a JDBC database). */
+  @Tag("modelClassLoading")
   @Test void testModel() {
     CalciteAssert.model(FoodmartSchema.FOODMART_MODEL)
         .query("select count(*) as c from \"foodmart\".\"time_by_day\"")
@@ -6603,6 +7102,7 @@ public class JdbcTest {
    * <p>Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-160">[CALCITE-160]
    * Allow comments in schema definitions</a>. */
+  @Tag("modelClassLoading")
   @Test void testModelWithComment() {
     final String model =
         FoodmartSchema.FOODMART_MODEL.replace("schemas:", "/* comment */ schemas:");
@@ -6637,6 +7137,7 @@ public class JdbcTest {
 
   /** Tests a JDBC connection that provides a model that contains custom
    * tables. */
+  @Tag("modelClassLoading")
   @Test void testModelCustomTable() {
     CalciteAssert.model("{\n"
         + "  version: '1.0',\n"
@@ -6664,18 +7165,21 @@ public class JdbcTest {
 
   /** Tests a JDBC connection that provides a model that contains custom
    * tables. */
+  @Tag("modelClassLoading")
   @Test void testModelCustomTable2() {
     testRangeTable("object");
   }
 
   /** Tests a JDBC connection that provides a model that contains custom
    * tables. */
+  @Tag("modelClassLoading")
   @Test void testModelCustomTableArrayRowSingleColumn() {
     testRangeTable("array");
   }
 
   /** Tests a JDBC connection that provides a model that contains custom
    * tables. */
+  @Tag("modelClassLoading")
   @Test void testModelCustomTableIntegerRowSingleColumn() {
     testRangeTable("integer");
   }
@@ -6708,6 +7212,7 @@ public class JdbcTest {
 
   /** Tests a JDBC connection that provides a model that contains a custom
    * schema. */
+  @Tag("modelClassLoading")
   @Test void testModelCustomSchema() throws Exception {
     final CalciteAssert.AssertThat that =
         CalciteAssert.model("{\n"
@@ -6747,6 +7252,7 @@ public class JdbcTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1360">[CALCITE-1360]
    * Custom schema in file in current directory</a>. */
+  @Tag("modelClassLoading")
   @Test void testCustomSchemaInFileInPwd() throws SQLException {
     checkCustomSchemaInFileInPwd("custom-schema-model.json");
     switch (File.pathSeparatorChar) {
@@ -6800,6 +7306,7 @@ public class JdbcTest {
    * <p>Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1259">[CALCITE-1259]
    * Allow connecting to a single schema without writing a model</a>. */
+  @Tag("modelClassLoading")
   @Test void testCustomSchemaDirectConnection() throws Exception {
     final String url = "jdbc:calcite:"
         + "schemaFactory=" + MySchemaFactory.class.getName()
@@ -6829,17 +7336,20 @@ public class JdbcTest {
   }
 
   /** Connects to a JDBC schema without writing a model. */
+  @Tag("modelClassLoading")
   @Test void testJdbcSchemaDirectConnection() throws Exception {
     checkJdbcSchemaDirectConnection(
         "schemaFactory=org.apache.calcite.adapter.jdbc.JdbcSchema$Factory");
     checkJdbcSchemaDirectConnection("schemaType=JDBC");
   }
 
+  @Tag("modelClassLoading")
   @Test void testJdbcSchemaDirectConnectionInitWrapsRuntimeException() {
     final SQLException e = assertThrows(SQLException.class, () ->
         DriverManager.getConnection(
             "jdbc:calcite:schemaType=JDBC;schema.jdbcUrl=jdbc:invalid:"));
     assertThat(e.getCause(), instanceOf(RuntimeException.class));
+    assertThat(TestUtil.printStackTrace(e), containsString("jdbc:invalid:"));
   }
 
   private void checkJdbcSchemaDirectConnection(String s) throws SQLException {
@@ -6869,6 +7379,7 @@ public class JdbcTest {
   }
 
   /** Connects to a map schema without writing a model. */
+  @Tag("modelClassLoading")
   @Test void testMapSchemaDirectConnection() throws Exception {
     checkMapSchemaDirectConnection("schemaType=MAP");
     checkMapSchemaDirectConnection(
@@ -6888,6 +7399,7 @@ public class JdbcTest {
   }
 
   /** Tests that an immutable schema in a model cannot contain a view. */
+  @Tag("modelClassLoading")
   @Test void testModelImmutableSchemaCannotContainView() {
     CalciteAssert.model("{\n"
         + "  version: '1.0',\n"
@@ -6954,6 +7466,7 @@ public class JdbcTest {
   }
 
   /** Tests a JDBC connection that provides a model that contains a view. */
+  @Tag("modelClassLoading")
   @Test void testModelView() throws Exception {
     final CalciteAssert.AssertThat with =
         modelWithView("select * from \"EMPLOYEES\" where \"deptno\" = 10",
@@ -7138,6 +7651,7 @@ public class JdbcTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-4323">[CALCITE-4323]
    * View with ORDER BY throws AssertionError during view expansion</a>. */
+  @Tag("modelClassLoading")
   @Test void testSortedView() {
     final String viewSql = "select * from \"EMPLOYEES\" order by \"deptno\"";
     final CalciteAssert.AssertThat with = modelWithView(viewSql, null);
@@ -7214,6 +7728,7 @@ public class JdbcTest {
                 + "    LogicalTableScan(table=[[adhoc, EMPLOYEES]])\n\n"));
   }
 
+  @Tag("modelClassLoading")
   @Test void testCustomRemoveSortInView() {
     final String viewSql = "select * from \"EMPLOYEES\" order by \"deptno\"";
     final CalciteAssert.AssertThat with = modelWithView(viewSql, null);
@@ -7308,6 +7823,7 @@ public class JdbcTest {
   }
 
   /** Tests a view with ORDER BY and LIMIT clauses. */
+  @Tag("modelClassLoading")
   @Test void testOrderByView() {
     final CalciteAssert.AssertThat with =
         modelWithView("select * from \"EMPLOYEES\" where \"deptno\" = 10 "
@@ -7332,6 +7848,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-1900">[CALCITE-1900]
    * Improve error message for cyclic views</a>.
    * Previously got a {@link StackOverflowError}. */
+  @Tag("modelClassLoading")
   @Test void testSelfReferentialView() {
     final CalciteAssert.AssertThat with =
         modelWithView("select * from \"V\"", null);
@@ -8309,6 +8826,200 @@ public class JdbcTest {
         .throws_("No match found for function signature NVL(<NUMERIC>, <NUMERIC>)");
   }
 
+  @Test void testGeographyRuntimeBoundary() throws SQLException {
+    try (Connection connection =
+             DriverManager.getConnection("jdbc:calcite:conformance=LENIENT;fun=spatial");
+         Statement statement = connection.createStatement()) {
+      try (ResultSet result = statement.executeQuery("select cast(null as geography) as g")) {
+        assertTrue(result.next());
+        assertThat(result.getObject(1), nullValue());
+        assertThat(result.getMetaData().getColumnType(1), is(Types.OTHER));
+        assertThat(result.getMetaData().getColumnTypeName(1), is("GEOGRAPHY"));
+      }
+      final String geometryArea =
+          "select ST_Area(ST_GeomFromText('POLYGON ((0 0, 2 0, 2 2, 0 0))'))";
+      try (ResultSet result = statement.executeQuery(geometryArea)) {
+        assertTrue(result.next());
+        assertThat(result.getDouble(1), is(2.0));
+      }
+      final String geographyArea = "select ST_Area(cast(null as geography))";
+      final SQLException area =
+          assertThrows(SQLException.class, () -> statement.executeQuery(geographyArea));
+      assertThat(area.getMessage(), containsString("ST_AREA(<GEOGRAPHY>)"));
+      final String textCast = "select cast('POINT (1 2)' as geography)";
+      final SQLException text =
+          assertThrows(SQLException.class, () -> statement.executeQuery(textCast));
+      assertThat(text.getMessage(), containsString("Cast function cannot convert"));
+      final String bytesCast = "select cast(X'0102' as geography)";
+      final SQLException bytes =
+          assertThrows(SQLException.class, () -> statement.executeQuery(bytesCast));
+      assertThat(bytes.getMessage(), containsString("Cast function cannot convert"));
+    }
+  }
+
+  @Test void testGeographyAccessors() throws Exception {
+    final Object[][] cases = {
+        {"POINT (1 2)", false, "POINT"},
+        {"POINT EMPTY", true, "POINT"},
+        {"LINESTRING (0 0, 1 1)", false, "LINESTRING"},
+        {"LINESTRING EMPTY", true, "LINESTRING"},
+        {"POLYGON ((0 0, 0 1, 1 0, 0 0))", false, "POLYGON"},
+        {"POLYGON EMPTY", true, "POLYGON"},
+        {"MULTIPOINT ((1 2), (2 3))", false, "MULTIPOINT"},
+        {"MULTIPOINT EMPTY", true, "MULTIPOINT"},
+        {"MULTIPOINT (EMPTY)", true, "MULTIPOINT"},
+        {"MULTILINESTRING ((0 0, 1 1))", false, "MULTILINESTRING"},
+        {"MULTILINESTRING EMPTY", true, "MULTILINESTRING"},
+        {"MULTILINESTRING (EMPTY)", true, "MULTILINESTRING"},
+        {"MULTIPOLYGON (((0 0, 0 1, 1 0, 0 0)))", false, "MULTIPOLYGON"},
+        {"MULTIPOLYGON EMPTY", true, "MULTIPOLYGON"},
+        {"MULTIPOLYGON (EMPTY)", true, "MULTIPOLYGON"},
+        {"GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))", false, "GEOMETRYCOLLECTION"},
+        {"GEOMETRYCOLLECTION EMPTY", true, "GEOMETRYCOLLECTION"},
+        {"GEOMETRYCOLLECTION (POINT EMPTY, POLYGON EMPTY)", true, "GEOMETRYCOLLECTION"},
+        {null, null, null}
+    };
+    final WKTReader reader = new WKTReader();
+    final List<Object[]> rows = new ArrayList<>();
+    for (Object[] test : cases) {
+      final String wkt = (String) test[0];
+      rows.add(new Object[] {rows.size(),
+          wkt == null ? null : new GeographyValue(reader.read(wkt))});
+    }
+    for (boolean bindable : new boolean[] {false, true}) {
+      try (Hook.Closeable ignored = Hook.ENABLE_BINDABLE.addThread(Hook.propertyJ(bindable));
+           Connection connection =
+               DriverManager.getConnection("jdbc:calcite:conformance=LENIENT;fun=spatial");
+           Statement statement = connection.createStatement()) {
+        connection.unwrap(CalciteConnection.class).getRootSchema()
+            .add("GEOGRAPHIES", new GeographyAccessorTable(rows));
+        final String sql =
+            "select id, st_isempty(g), st_geometrytype(g) from geographies order by id";
+        try (ResultSet result = statement.executeQuery(sql)) {
+          for (int i = 0; i < cases.length; i++) {
+            assertTrue(result.next());
+            assertThat(result.getInt(1), is(i));
+            assertThat(result.getObject(2), is(cases[i][1]));
+            assertThat(result.getString(3), is(cases[i][2]));
+          }
+          assertFalse(result.next());
+        }
+        final String typedNull = "select st_isempty(cast(null as geography)),"
+            + " st_geometrytype(cast(null as geography)), st_isempty(null), st_geometrytype(null)";
+        try (ResultSet result = statement.executeQuery(typedNull)) {
+          assertTrue(result.next());
+          assertThat(result.getObject(1), nullValue());
+          assertThat(result.getString(2), nullValue());
+          assertThat(result.getObject(3), nullValue());
+          assertThat(result.getString(4), nullValue());
+        }
+        final String geometry = "select st_isempty('POINT EMPTY'),"
+            + " st_geometrytype(st_geomfromtext('LINESTRING EMPTY'))";
+        try (ResultSet result = statement.executeQuery(geometry)) {
+          assertTrue(result.next());
+          assertThat(result.getObject(1), is(true));
+          assertThat(result.getString(2), is("LINESTRING"));
+        }
+      }
+    }
+  }
+
+  @Test void testGeographyTableRuntimeBoundary() throws Exception {
+    final WKTReader reader = new WKTReader();
+    final List<Object[]> rows =
+        ImmutableList.of(new Object[] {1, new GeographyValue(reader.read("POINT (1 2)"))},
+        new Object[] {2, new GeographyValue(reader.read("POINT (3 4)"))},
+        new Object[] {3, null});
+    for (boolean bindable : new boolean[] {false, true}) {
+      try (Hook.Closeable ignored = Hook.ENABLE_BINDABLE.addThread(Hook.propertyJ(bindable));
+           Connection connection =
+               DriverManager.getConnection("jdbc:calcite:conformance=LENIENT;fun=spatial,spark");
+           Statement statement = connection.createStatement()) {
+        connection.unwrap(CalciteConnection.class).getRootSchema()
+            .add("GEOGRAPHIES", new GeographyAccessorTable(rows));
+        final String pair = " from geographies l cross join geographies r"
+            + " where l.id = 1 and r.id = 2";
+        for (String operator : ImmutableList.of("=", "is distinct from", "is not distinct from")) {
+          final String sql = "select l.g " + operator + " r.g" + pair;
+          final SQLException error =
+              assertThrows(SQLException.class, () -> statement.executeQuery(sql));
+          assertThat(TestUtil.printStackTrace(error),
+              containsString("Local GEOGRAPHY comparison is not supported"));
+        }
+        final String join = "select l.id from geographies l join geographies r"
+            + " on l.g = r.g where l.id = 1 and r.id = 2";
+        final SQLException joinError =
+            assertThrows(SQLException.class, () -> statement.executeQuery(join));
+        assertThat(TestUtil.printStackTrace(joinError),
+            anyOf(containsString("Local GEOGRAPHY comparison is not supported"),
+                containsString("Local GEOGRAPHY join keys are not supported")));
+        for (String expression : ImmutableList.of("array_distinct(array[l.g, r.g])",
+            "array_intersect(array[l.g], array[r.g])")) {
+          final String sql = "select " + expression + pair;
+          final SQLException error =
+              assertThrows(SQLException.class, () -> statement.executeQuery(sql));
+          assertThat(TestUtil.printStackTrace(error),
+              containsString("on collections containing GEOGRAPHY requires GEOGRAPHY equality"));
+        }
+        try (ResultSet result =
+            statement.executeQuery("select id, g is null, st_isempty(g)"
+                + " from geographies order by id")) {
+          for (int i = 1; i <= 3; i++) {
+            assertTrue(result.next());
+            assertThat(result.getInt(1), is(i));
+            assertThat(result.getBoolean(2), is(i == 3));
+            assertThat(result.getObject(3), is(i == 3 ? null : Boolean.FALSE));
+          }
+          assertFalse(result.next());
+        }
+      }
+    }
+  }
+
+  /** Supplies opaque values in a column whose declared SQL type is GEOGRAPHY. */
+  private static class GeographyAccessorTable extends AbstractTable implements GeographyTable {
+    private final List<Object[]> rows;
+
+    GeographyAccessorTable(List<Object[]> rows) {
+      this.rows = rows;
+    }
+
+    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
+      return typeFactory.builder().add("ID", SqlTypeName.INTEGER)
+          .add("G", SqlTypeName.GEOGRAPHY).nullable(true).build();
+    }
+
+    @Override public Enumerable<Object[]> scan(DataContext root) {
+      return Linq4j.asEnumerable(rows);
+    }
+  }
+
+  @Test void testGeographyLocalScanRejected() throws SQLException {
+    for (boolean bindable : new boolean[] {false, true}) {
+      try (Hook.Closeable ignored = Hook.ENABLE_BINDABLE.addThread(Hook.propertyJ(bindable));
+           Connection connection = DriverManager.getConnection("jdbc:calcite:conformance=LENIENT");
+           Statement statement = connection.createStatement()) {
+        connection.unwrap(CalciteConnection.class).getRootSchema()
+            .add("PLACES", new GeographyScanTable());
+        final SQLException e =
+            assertThrows(SQLException.class, () -> statement.executeQuery("select g from places"));
+        assertThat(TestUtil.printStackTrace(e),
+            containsString("Local GEOGRAPHY table scans are not supported"));
+      }
+    }
+  }
+
+  /** Table that detects attempts to read a local GEOGRAPHY value. */
+  private static class GeographyScanTable extends AbstractTable implements ScannableTable {
+    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
+      return typeFactory.builder().add("G", SqlTypeName.GEOGRAPHY).build();
+    }
+
+    @Override public Enumerable<Object[]> scan(DataContext root) {
+      throw new AssertionError("A local GEOGRAPHY scan must be rejected before reading rows");
+    }
+  }
+
   /** Unit test for LATERAL CROSS JOIN to table function. */
   @Test void testLateralJoin() {
     final String sql = "SELECT *\n"
@@ -8769,6 +9480,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-596">[CALCITE-596]
    * JDBC adapter incorrectly reads null values as 0</a>.
    */
+  @Tag("modelClassLoading")
   @Test void testPrimitiveColumnsWithNullValues() throws Exception {
     String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
     Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
@@ -8829,6 +9541,7 @@ public class JdbcTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-2054">[CALCITE-2054]
    * Error while validating UPDATE with dynamic parameter in SET clause</a>.
    */
+  @Tag("modelClassLoading")
   @Test void testUpdateBind() throws Exception {
     String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
     try (Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
@@ -8896,6 +9609,7 @@ public class JdbcTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-730">[CALCITE-730]
    * ClassCastException in table from CloneSchema</a>. */
+  @Tag("modelClassLoading")
   @Test void testNullableNumericColumnInCloneSchema() {
     CalciteAssert.model("{\n"
         + "  version: '1.0',\n"
@@ -9389,6 +10103,7 @@ public class JdbcTest {
    * Dynamic parameters ("?") pushed to underlying JDBC schema, causing
    * error</a>.
    */
+  @Tag("modelClassLoading")
   @Test void testQueryWithParameter() throws Exception {
     String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
     try (Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
@@ -9507,6 +10222,7 @@ public class JdbcTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-6032">[CALCITE-6032]
    * NullPointerException in Reldecorrelator for a Multi level correlated subquery</a>. */
+  @Tag("modelClassLoading")
   @Test void testMultiLevelDecorrelation() throws Exception {
     String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
     Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
@@ -9879,6 +10595,74 @@ public class JdbcTest {
           p.setString(1, value);
         })
         .returnsUnordered("EMPID=aa");
+  }
+
+  /** Tests top-level explicit tables ("TABLE t"), which are equivalent to
+   * "SELECT * FROM t". */
+  @Test void testTopLevelExplicitTable() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("table dept")
+        .returnsUnordered(
+            "DEPTNO=10; DNAME=ACCOUNTING; LOC=NEW YORK",
+            "DEPTNO=20; DNAME=RESEARCH; LOC=DALLAS",
+            "DEPTNO=30; DNAME=SALES; LOC=CHICAGO",
+            "DEPTNO=40; DNAME=OPERATIONS; LOC=BOSTON");
+  }
+
+  @Test void testTopLevelExplicitTableOrderBy() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("table dept order by deptno desc")
+        .returnsOrdered(
+            "DEPTNO=40; DNAME=OPERATIONS; LOC=BOSTON",
+            "DEPTNO=30; DNAME=SALES; LOC=CHICAGO",
+            "DEPTNO=20; DNAME=RESEARCH; LOC=DALLAS",
+            "DEPTNO=10; DNAME=ACCOUNTING; LOC=NEW YORK");
+  }
+
+  @Test void testTopLevelExplicitTableOrderByOffsetFetch() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("table dept order by deptno desc\n"
+            + "offset 1 rows fetch next 2 rows only")
+        .returnsOrdered(
+            "DEPTNO=30; DNAME=SALES; LOC=CHICAGO",
+            "DEPTNO=20; DNAME=RESEARCH; LOC=DALLAS");
+  }
+
+  @Test void testTopLevelExplicitTableQualified() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("table dept")
+        .returnsCount(4);
+  }
+
+  /** Control: already worked before the fix. */
+  @Test void testExplicitTableInFrom() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("select * from (table dept)")
+        .returnsCount(4);
+  }
+
+  @Test void testTopLevelExplicitTableUnion() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("table dept union all table dept")
+        .returnsCount(8);
+  }
+
+  @Test void testTopLevelExplicitTableInWith() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("with t as (select * from dept) table t")
+        .returnsCount(4);
+  }
+
+  @Test void testExplainTopLevelExplicitTable() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("explain plan for table dept")
+        .returnsCount(1);
+  }
+
+  @Test void testTopLevelExplicitTableNotFound() {
+    CalciteAssert.that().with(CalciteAssert.Config.SCOTT)
+        .query("table nonexistent")
+        .throws_("Object 'NONEXISTENT' not found");
   }
 
   private static String sums(int n, boolean c) {

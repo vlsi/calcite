@@ -129,7 +129,7 @@ import org.apache.calcite.sql.SqlJsonValueEmptyOrErrorBehavior;
 
 import com.google.common.collect.ImmutableMap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -340,11 +340,12 @@ public enum BuiltInMethod {
   @SuppressWarnings("deprecation")
   PAIR_LIST_COPY_OF(PairList.Helper.class, "copyOf", Object.class, Object.class,
       Object[].class),
-  FLAT_ZIP(SqlFunctions.class, "flatZip", int[].class, boolean.class,
-      FlatProductInputType[].class, boolean.class),
+  FLAT_UNCOLLECT(SqlFunctions.class, "flatUncollect", int[].class, int[].class,
+      int[].class, FlatProductInputType[].class, boolean.class, int.class,
+      boolean.class),
+  // Calcite no longer uses FLAT_LIST.
   FLAT_LIST(SqlFunctions.class, "flatList"),
-  FLAT_LIST_OUTER(SqlFunctions.class, "flatListOuter"),
-  LIST_N(FlatLists.class, "copyOf", Comparable[].class),
+  LIST_N(FlatLists.class, "comparableCopyOf", Object[].class),
   LIST1(FlatLists.class, "ofSingle", Object.class),
   LIST2(FlatLists.class, "of", Object.class, Object.class),
   LIST3(FlatLists.class, "of", Object.class, Object.class, Object.class),
@@ -1081,6 +1082,6 @@ public enum BuiltInMethod {
   }
 
   public String getMethodName() {
-    return castNonNull(method).getName();
+    return method.getName();
   }
 }

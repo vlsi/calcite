@@ -31,7 +31,10 @@ import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.plan.hep.HepRelVertex;
 import org.apache.calcite.rel.BiRel;
+import org.apache.calcite.rel.CorrelateInvariantChecker;
+import org.apache.calcite.rel.CorrelationIdRenamer;
 import org.apache.calcite.rel.RelCollation;
+import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelHomogeneousShuttle;
 import org.apache.calcite.rel.RelNode;
@@ -111,8 +114,8 @@ import com.google.common.collect.MultimapBuilder;
 import com.google.common.collect.Sets;
 import com.google.common.collect.SortedSetMultimap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.math.BigDecimal;
@@ -170,7 +173,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
    *  Each entry maps a CorrelationId to the Frame where its correlated variables originate. */
   protected final Deque<Pair<CorrelationId, Frame>> frameStack = new ArrayDeque<>();
 
-  @SuppressWarnings("method.invocation.invalid")
+  @SuppressWarnings("NullAway")
   protected final ReflectUtil.MethodDispatcher<@Nullable Frame> dispatcher =
       ReflectUtil.<RelNode, @Nullable Frame>createMethodDispatcher(
           Frame.class, getVisitor(), "decorrelateRel",
@@ -249,19 +252,22 @@ public class RelDecorrelator implements ReflectiveVisitor {
   public static RelNode decorrelateQuery(RelNode rootRel,
       RelBuilder relBuilder, @Nullable RuleSet decorrelationRules,
       @Nullable RuleSet preDecorrelateRules) {
-    final CorelMap corelMap = new CorelMapBuilder().build(rootRel);
+    // Make sure each correlateId is used only once in the plan
+    final RelNode plan = CorrelationIdRenamer.makeIdsUnique(rootRel);
+    CorrelateInvariantChecker.isValid(plan, Litmus.THROW);
+    final CorelMap corelMap = new CorelMapBuilder().build(plan);
     if (!corelMap.hasCorrelation()) {
-      return rootRel;
+      return plan;
     }
 
-    final RelOptCluster cluster = rootRel.getCluster();
+    final RelOptCluster cluster = plan.getCluster();
     final RelDecorrelator decorrelator =
         new RelDecorrelator(corelMap,
             cluster.getPlanner().getContext(), relBuilder);
 
     RelNode newRootRel = decorrelationRules == null
-        ? decorrelator.removeCorrelationViaRule(rootRel)
-        : decorrelator.removeCorrelationViaRule(rootRel, decorrelationRules);
+        ? decorrelator.removeCorrelationViaRule(plan)
+        : decorrelator.removeCorrelationViaRule(plan, decorrelationRules);
 
     if (SQL2REL_LOGGER.isDebugEnabled()) {
       SQL2REL_LOGGER.debug(
@@ -273,9 +279,9 @@ public class RelDecorrelator implements ReflectiveVisitor {
       newRootRel = decorrelator.decorrelate(newRootRel, preDecorrelateRules);
     }
     Litmus.THROW.check(
-        rootRel.getRowType().equalsSansFieldNames(newRootRel.getRowType()),
+        plan.getRowType().equalsSansFieldNames(newRootRel.getRowType()),
         "Decorrelation produced a relation with a different type; before: "
-            + rootRel.getRowType() + " after: " + newRootRel.getRowType());
+            + plan.getRowType() + " after: " + newRootRel.getRowType());
 
     if (SQL2REL_LOGGER.isDebugEnabled()) {
       SQL2REL_LOGGER.debug(
@@ -285,6 +291,8 @@ public class RelDecorrelator implements ReflectiveVisitor {
 
     // Re-propagate the hints.
     newRootRel = RelOptUtil.propagateRelHints(newRootRel, true);
+    // TODO: check invariant here
+    // CorrelateInvariantChecker.isValid(newRootRel, Litmus.THROW);
     return newRootRel;
   }
 
@@ -355,7 +363,17 @@ public class RelDecorrelator implements ReflectiveVisitor {
           + RelOptUtil.toString(root));
     }
     root = root.accept(new CorrelateProjectExtractor(f));
-    // Necessary to update cm (CorrelMap) since CorrelateProjectExtractor above may modify the plan
+    // Decorrelation does not support Uncollect; merge each Correlate over an
+    // Uncollect into an Uncollect with pass-through fields
+    root =
+        applyHepProgram(root,
+            HepProgram.builder()
+                .addRuleInstance(
+                    CoreRules.CORRELATE_UNCOLLECT_MERGE.config
+                        .withRelBuilderFactory(f)
+                        .toRule())
+                .build());
+    // Necessary to update cm (CorrelMap) since the rewrites above may modify the plan
     this.cm = new CorelMapBuilder().build(root);
     if (SQL2REL_LOGGER.isDebugEnabled()) {
       SQL2REL_LOGGER.debug("Plan after extracting correlated computations:\n"
@@ -576,18 +594,26 @@ public class RelDecorrelator implements ReflectiveVisitor {
     // Its output does not change the input ordering, so there's no
     // need to call propagateExpr.
 
-    if (isCorVarDefined && !canDecorrelateOffsetFetch(rel)) {
+    // A correlation defined above this Sort changes the limit only when the
+    // Sort or its input uses a correlation variable. Otherwise every outer
+    // value sees the same rows, so keep the Sort. A non-literal fetch can be
+    // kept too: it cannot be rewritten to ROW_NUMBER.
+    final boolean limitPerCorrelationValue =
+        isCorVarDefined && !RelOptUtil.getVariablesUsed(rel).isEmpty();
+
+    if (limitPerCorrelationValue && !canDecorrelateOffsetFetch(rel)) {
       return null;
     }
 
     final RelNode oldInput = rel.getInput();
-    final Frame frame = getInvoke(oldInput, isCorVarDefined, rel, true);
+    final Frame frame =
+        getInvoke(oldInput, limitPerCorrelationValue, rel, parentPropagatesNullValues);
     if (frame == null) {
       // If input has not been rewritten, do not rewrite this rel.
       return null;
     }
 
-    if (isCorVarDefined && (rel.fetch != null || rel.offset != null)) {
+    if (limitPerCorrelationValue && (rel.fetch != null || rel.offset != null)) {
       if (rel.offset == null && rel.fetch instanceof RexLiteral) {
         final RexLiteral fetchLiteral = (RexLiteral) requireNonNull(rel.fetch, "fetch");
         final BigDecimal fetch = fetchLiteral.getValueAs(BigDecimal.class);
@@ -636,6 +662,42 @@ public class RelDecorrelator implements ReflectiveVisitor {
     return register(rel, newSort, frame.oldToNewOutputs, frame.corDefOutputs);
   }
 
+  /** Returns whether an aggregate call gives the same result for no rows
+   * and for one row of NULL values. */
+  private static boolean isCallSameForNoRowsAndNullRow(AggregateCall aggCall) {
+    final SqlAggFunction function = aggCall.getAggregation();
+    switch (function.getKind()) {
+    case SUM:
+    case SUM0:
+    case MIN:
+    case MAX:
+    case AVG:
+    case ANY_VALUE:
+    case SINGLE_VALUE:
+      // Built-in functions that give NULL (SUM0 gives 0) for both
+      return true;
+    case OTHER_FUNCTION:
+      // A user-defined function that skips NULL inputs skips the row of
+      // NULL values, so it sees no rows in both cases
+      return !aggCall.getArgList().isEmpty() && function.skipsNullInputs();
+    default:
+      // Other built-in functions can give different results. COUNT(*)
+      // gives 0 for no rows and 1 for a row. ARRAY_AGG gives an empty array
+      // for no rows, and NULL or [NULL] for a row, depending on whether it
+      // keeps NULL values.
+      return false;
+    }
+  }
+
+  /** Returns whether an Aggregate gives the same result for no input rows
+   * and for one input row of NULL values. An Aggregate with GROUP BY keys
+   * does not: it gives no group for no rows, but one group for a row. */
+  static boolean isSameForNoRowsAndNullRow(Aggregate aggregate) {
+    return aggregate.getGroupSet().isEmpty()
+        && aggregate.getAggCallList().stream()
+            .allMatch(RelDecorrelator::isCallSameForNoRowsAndNullRow);
+  }
+
   public @Nullable Frame decorrelateRel(LogicalAggregate rel, boolean isCorVarDefined,
       boolean parentPropagatesNullValues) {
     return decorrelateRel((Aggregate) rel, isCorVarDefined, parentPropagatesNullValues);
@@ -656,7 +718,17 @@ public class RelDecorrelator implements ReflectiveVisitor {
     assert !cm.mapRefRelToCorRef.containsKey(rel);
 
     final RelNode oldInput = rel.getInput();
-    final Frame frame = getInvoke(oldInput, isCorVarDefined, rel, parentPropagatesNullValues);
+    // This Aggregate is the parent of its input. The input can give no row
+    // in place of a row of NULL values only if this Aggregate gives the
+    // same result for both. Example, for an outer table t:
+    //   SELECT COUNT(*) FROM (SELECT COUNT(*) FROM s
+    //     WHERE s.k = t.k GROUP BY ROLLUP(s.a))
+    // For a row of t that matches no row of s, the () group of ROLLUP
+    // gives one row, so the result is 1, not 0.
+    final boolean aggregatePropagatesNullValues = parentPropagatesNullValues
+        && isSameForNoRowsAndNullRow(rel);
+    final Frame frame =
+        getInvoke(oldInput, isCorVarDefined, rel, aggregatePropagatesNullValues);
     if (frame == null) {
       // If input has not been rewritten, do not rewrite this rel.
       return null;
@@ -680,10 +752,22 @@ public class RelDecorrelator implements ReflectiveVisitor {
     int newPos = 0;
 
     final List<Integer> groupKeyIndices = rel.getGroupSet().asList();
+    // If decorrelation adds no correlation key, keep the constant keys:
+    // GROUP BY TRUE gives no row for an empty input, but GROUP BY ()
+    // gives one row.
+    // Also keep them if there are grouping sets: if 'a' is removed from
+    // GROUPING SETS (('a'), ()), the two sets become equal.
+    final boolean hasGroupingSets =
+        rel.getGroupType() != Aggregate.Group.SIMPLE;
+    final boolean keepConstantKeys =
+        frame.corDefOutputs.isEmpty() || hasGroupingSets;
     final NavigableMap<Integer, RexLiteral> omittedConstants = new TreeMap<>();
+    // Maps each group key field of the old input to its new position
+    final Map<Integer, Integer> newKeyPositions = new HashMap<>();
     for (int i = 0; i < oldGroupKeyCount; i++) {
       final int idx = groupKeyIndices.get(i);
-      final RexLiteral constant = projectedLiteral(newInput, idx);
+      final RexLiteral constant =
+          keepConstantKeys ? null : projectedLiteral(newInput, idx);
       if (constant != null) {
         // Exclude constants. Aggregate({true}) occurs because Aggregate({})
         // would generate 1 row even when applied to an empty table.
@@ -693,6 +777,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
 
       // add mapping of group keys.
       outputMap.put(i, newPos);
+      newKeyPositions.put(idx, newPos);
       int newInputPos = requireNonNull(frame.oldToNewOutputs.get(idx));
       RexInputRef.add2(projects, newInputPos, newInputOutput);
       mapNewInputToProjOutputs.put(newInputPos, newPos);
@@ -710,10 +795,12 @@ public class RelDecorrelator implements ReflectiveVisitor {
         // Verify if the CorDef position was already added to the mapNewInputToProjOutputs
         // during the previous group key processing
         final Integer pos = mapNewInputToProjOutputs.get(entry.getValue());
-        if (pos == null) {
+        // With grouping sets, a group key column is NULL in the groups that
+        // do not contain it, so it cannot also hold the correlation value.
+        if (pos == null || hasGroupingSets) {
           RexInputRef.add2(projects, entry.getValue(), newInputOutput);
           corDefOutputs.put(entry.getKey(), newPos);
-          mapNewInputToProjOutputs.put(entry.getValue(), newPos);
+          mapNewInputToProjOutputs.putIfAbsent(entry.getValue(), newPos);
           newPos++;
         } else {
           corDefOutputs.put(entry.getKey(), pos);
@@ -768,12 +855,20 @@ public class RelDecorrelator implements ReflectiveVisitor {
     if (rel.getGroupType() == Aggregate.Group.SIMPLE) {
       newGroupSets = null;
     } else {
-      final ImmutableBitSet addedGroupSet =
-          ImmutableBitSet.range(oldGroupKeyCount, newGroupKeyCount);
+      // Move each grouping set to the new key positions, and add the
+      // correlation keys to it, so that each group is computed per outer row
+      final ImmutableBitSet correlationKeys =
+          ImmutableBitSet.of(corDefOutputs.values());
       newGroupSets =
           ImmutableBitSet.ORDERING.immutableSortedCopy(
               Util.transform(rel.getGroupSets(),
-                  bitSet -> bitSet.union(addedGroupSet)));
+                  bitSet -> bitSet.permute(newKeyPositions)
+                      .union(correlationKeys)));
+      // Two grouping sets that become equal would give one group, not two
+      Litmus.THROW.check(
+          ImmutableSet.copyOf(newGroupSets).size() == rel.getGroupSets().size(),
+          "Decorrelation merges grouping sets {} into {}",
+          rel.getGroupSets(), newGroupSets);
     }
 
     int oldInputOutputFieldCount = rel.getGroupSet().cardinality();
@@ -808,8 +903,12 @@ public class RelDecorrelator implements ReflectiveVisitor {
         }
       }
       newAggCalls.add(
-          oldAggCall.adaptTo(newProject, aggArgs, filterArg,
-              rel.hasEmptyGroup(), newHasEmptyGroup));
+          oldAggCall
+              .withDistinctKeys(oldAggCall.distinctKeys == null ? null
+                  : oldAggCall.distinctKeys.permute(combinedMap))
+              .withCollation(RelCollations.permute(oldAggCall.collation, combinedMap))
+              .adaptTo(newProject, aggArgs, filterArg,
+                  rel.hasEmptyGroup(), newHasEmptyGroup));
 
       // The old to new output position mapping will be the same as that
       // of newProject, plus any aggregates that the oldAgg produces.
@@ -1134,10 +1233,10 @@ public class RelDecorrelator implements ReflectiveVisitor {
   }
 
   static boolean canDecorrelateOffsetFetch(Sort sort) {
-    final @Nullable RexLiteral offset = sort.offset == null
+    final RexLiteral offset = sort.offset == null
         ? null
         : RexUtil.reduceOffsetToLiteral(sort.getCluster(), sort.offset);
-    final @Nullable RexLiteral fetch = sort.fetch == null
+    final RexLiteral fetch = sort.fetch == null
         ? null
         : RexUtil.reduceFetchToLiteral(sort.getCluster(), sort.fetch);
     return (sort.offset == null
@@ -1153,7 +1252,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
     if (!(node instanceof RexLiteral)) {
       return false;
     }
-    final @Nullable BigDecimal value =
+    final BigDecimal value =
         ((RexLiteral) node).getValueAs(BigDecimal.class);
     return value != null
         && value.signum() >= 0
@@ -1757,21 +1856,29 @@ public class RelDecorrelator implements ReflectiveVisitor {
    * ensuring that we only map the correlation variable to a local field or
    * expression from the current relational expression (e.g., a {@link RexInputRef}),
    * rather than to another correlation variable.
+   *
+   * <p>{@code IS NOT DISTINCT FROM} establishes the same equivalence as
+   * {@code =} (it compares values null-safely), so it is also recognized.
    */
   private static void findCorrelationEquivalent(CorRef correlation, RexNode e)
       throws Util.FoundOne {
     switch (e.getKind()) {
     case EQUALS:
+    case IS_NOT_DISTINCT_FROM:
       final RexCall call = (RexCall) e;
       final List<RexNode> operands = call.getOperands();
-      if (!RexUtil.containsFieldAccess(operands.get(1))
-          && references(operands.get(0), correlation)) {
-        throw new Util.FoundOne(operands.get(1));
-      }
-      if (!RexUtil.containsFieldAccess(operands.get(0))
-          && references(operands.get(1), correlation)) {
-        throw new Util.FoundOne(operands.get(0));
-      }
+      // For IS NOT DISTINCT FROM, binding the correlation to a local operand
+      // is only sound if that operand is NOT NULL. Decorrelation leaves the
+      // original filter in place on the inner side of the join, with the
+      // correlation substituted by its binding, so the filter condition
+      // becomes the residual condition {@code IS NOT DISTINCT FROM(x, x)},
+      // which is always true (hence harmless). The null-safe comparison of
+      // the original condition is instead enforced by the join condition.
+      // If x were nullable, inner rows with x = NULL, which the original
+      // condition accepts when the correlated column is null, would be
+      // rejected by the null-rejecting join condition, changing the result.
+      findEqualityEquivalent(correlation, operands.get(0), operands.get(1),
+          e.getKind() == SqlKind.IS_NOT_DISTINCT_FROM);
       break;
     case AND:
       for (RexNode operand : ((RexCall) e).getOperands()) {
@@ -1780,6 +1887,26 @@ public class RelDecorrelator implements ReflectiveVisitor {
       break;
     default:
       break;
+    }
+  }
+
+  /** If one of {@code operand0} and {@code operand1} references the given
+   * correlation, and the other does not contain any {@link RexFieldAccess},
+   * throws the other operand as a {@link org.apache.calcite.util.Util.FoundOne}.
+   *
+   * <p>If {@code requireNotNullOperand} is true, the non-correlation operand
+   * must additionally be NOT NULL to be accepted. */
+  private static void findEqualityEquivalent(CorRef correlation, RexNode operand0,
+      RexNode operand1, boolean requireNotNullOperand) throws Util.FoundOne {
+    if (!RexUtil.containsFieldAccess(operand1)
+        && references(operand0, correlation)
+        && !(requireNotNullOperand && operand1.getType().isNullable())) {
+      throw new Util.FoundOne(operand1);
+    }
+    if (!RexUtil.containsFieldAccess(operand0)
+        && references(operand1, correlation)
+        && !(requireNotNullOperand && operand0.getType().isNullable())) {
+      throw new Util.FoundOne(operand0);
     }
   }
 
@@ -1910,8 +2037,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
 
     frameStack.push(Pair.of(rel.getCorrelationId(), leftFrame));
     final Frame rightFrame =
-        getInvoke(oldRight, true, rel,
-            rel.getJoinType() == JoinRelType.LEFT || parentPropagatesNullValues);
+        getInvoke(oldRight, true, rel, rel.getJoinType() == JoinRelType.LEFT);
     frameStack.pop();
 
     if (rightFrame == null || rightFrame.corDefOutputs.isEmpty()) {
@@ -1921,6 +2047,26 @@ public class RelDecorrelator implements ReflectiveVisitor {
     assert rel.getRequiredColumns().cardinality()
         <= rightFrame.corDefOutputs.keySet().size();
 
+    // In a LEFT correlate, the right input gives the values of the variables of
+    // enclosing correlates, and they are NULL in the rows that the join pads.
+    // Unless the parent supplies these NULLs again, get the values from the
+    // left input too; the conditions below match the copies.
+    Frame newLeftFrame = leftFrame;
+    if (rel.getJoinType().generatesNullsOnRight()
+        && !parentPropagatesNullValues) {
+      final List<CorRef> outerCorVars = new ArrayList<>();
+      for (CorRef corRef : collectExternalCorVars(oldRight)) {
+        if (!corRef.corr.equals(rel.getCorrelationId())) {
+          outerCorVars.add(corRef);
+        }
+      }
+      if (!outerCorVars.isEmpty()) {
+        newLeftFrame =
+            supplyMissingCorVars(oldLeft, leftFrame, outerCorVars,
+                new TreeMap<>());
+      }
+    }
+
     // Change correlator rel into a join.
     // Join all the correlated variables produced by this correlator rel
     // with the values generated and propagated from the right input
@@ -1928,7 +2074,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
         new TreeMap<>(rightFrame.corDefOutputs);
     final List<RexNode> conditions = new ArrayList<>();
     final List<RelDataTypeField> newLeftOutput =
-        leftFrame.r.getRowType().getFieldList();
+        newLeftFrame.r.getRowType().getFieldList();
     int newLeftFieldCount = newLeftOutput.size();
 
     final List<RelDataTypeField> newRightOutput =
@@ -1940,7 +2086,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
       if (!corDef.corr.equals(rel.getCorrelationId())) {
         continue;
       }
-      final int newLeftPos = requireNonNull(leftFrame.oldToNewOutputs.get(corDef.field));
+      final int newLeftPos = requireNonNull(newLeftFrame.oldToNewOutputs.get(corDef.field));
       final int newRightPos = rightOutput.getValue();
 
       // Using `equals` instead of `IS NOT DISTINCT FROM` is an optimization
@@ -1961,6 +2107,12 @@ public class RelDecorrelator implements ReflectiveVisitor {
       corDefOutputs.remove(corDef);
     }
 
+    // If both inputs propagate the same reference to an enclosing correlate,
+    // the two copies must have the same value.
+    conditions.addAll(
+        buildCorDefJoinConditions(newLeftFrame.corDefOutputs, corDefOutputs,
+            newLeftFrame.r, rightFrame.r, relBuilder));
+
     // Update the output position for the corVars: only pass on the cor
     // vars that are not used in the join key.
     for (Map.Entry<CorDef, Integer> entry : corDefOutputs.entrySet()) {
@@ -1969,7 +2121,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
 
     // then add any corVar from the left input. Do not need to change
     // output positions.
-    corDefOutputs.putAll(leftFrame.corDefOutputs);
+    corDefOutputs.putAll(newLeftFrame.corDefOutputs);
 
     // Create the mapping between the output of the old correlation rel
     // and the new join rel
@@ -1983,7 +2135,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
         == oldLeftFieldCount + oldRightFieldCount;
 
     // Left input positions are not changed.
-    mapOldToNewOutputs.putAll(leftFrame.oldToNewOutputs);
+    mapOldToNewOutputs.putAll(newLeftFrame.oldToNewOutputs);
 
     // Right input positions are shifted by newLeftFieldCount.
     for (int i = 0; i < oldRightFieldCount; i++) {
@@ -1993,7 +2145,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
 
     final RexNode condition =
         RexUtil.composeConjunction(relBuilder.getRexBuilder(), conditions);
-    RelNode newJoin = relBuilder.push(leftFrame.r).push(rightFrame.r)
+    RelNode newJoin = relBuilder.push(newLeftFrame.r).push(rightFrame.r)
         .join(rel.getJoinType(), condition).build();
 
     return register(rel, newJoin, mapOldToNewOutputs, corDefOutputs);
@@ -2028,8 +2180,14 @@ public class RelDecorrelator implements ReflectiveVisitor {
     final RelNode oldLeft = rel.getInput(0);
     final RelNode oldRight = rel.getInput(1);
 
-    final Frame leftFrame = getInvoke(oldLeft, isCorVarDefined, rel, parentPropagatesNullValues);
-    final Frame rightFrame = getInvoke(oldRight, isCorVarDefined, rel, parentPropagatesNullValues);
+    // Decorrelate recursively. Setting parentPropagatesNullValues lets a scalar aggregate return
+    // no row for a corVar value, rather than a row of NULLs. That is safe only for the side of a
+    // LEFT or RIGHT join that generates NULL values, since the join then supplies those NULLs.
+    // FULL does not qualify, because it must output the aggregate's row even when it has no match.
+    final Frame leftFrame =
+        getInvoke(oldLeft, isCorVarDefined, rel, rel.getJoinType() == JoinRelType.RIGHT);
+    final Frame rightFrame =
+        getInvoke(oldRight, isCorVarDefined, rel, rel.getJoinType() == JoinRelType.LEFT);
 
     if (leftFrame == null || rightFrame == null) {
       // If any input has not been rewritten, do not rewrite this rel.
@@ -2797,7 +2955,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
       // expression. They need to be added to the window partition keys so that
       // decorrelation does not widen the window computation scope.
       final List<RexFieldAccess> correlationFields = new ArrayList<>();
-      over.accept(new RexVisitorImpl<Void>(true) {
+      over.accept(new RexVisitorImpl<@Nullable Void>(true) {
         @Override public Void visitFieldAccess(RexFieldAccess fieldAccess) {
           if (cm.mapFieldAccessToCorRef.containsKey(fieldAccess)
               && !correlationFields.contains(fieldAccess)) {
@@ -3538,8 +3696,12 @@ public class RelDecorrelator implements ReflectiveVisitor {
             aggCall.filterArg < 0 ? aggCall.filterArg
                 : aggCall.filterArg + groupCount;
         newAggCalls.add(
-            aggCall.adaptTo(joinOutputProject, argList, filterArg,
-                aggregate.hasEmptyGroup(), groupCount == 0));
+            aggCall
+                .withDistinctKeys(aggCall.distinctKeys == null ? null
+                    : aggCall.distinctKeys.shift(groupCount))
+                .withCollation(RelCollations.shift(aggCall.collation, groupCount))
+                .adaptTo(joinOutputProject, argList, filterArg,
+                    aggregate.hasEmptyGroup(), groupCount == 0));
       }
 
       ImmutableBitSet groupSet =
@@ -3989,8 +4151,8 @@ public class RelDecorrelator implements ReflectiveVisitor {
       return join;
     }
 
-    private RexVisitorImpl<Void> rexVisitor(final RelNode rel) {
-      return new RexVisitorImpl<Void>(true) {
+    private RexVisitorImpl<@Nullable Void> rexVisitor(final RelNode rel) {
+      return new RexVisitorImpl<@Nullable Void>(true) {
         @Override public Void visitFieldAccess(RexFieldAccess fieldAccess) {
           final RexNode ref = fieldAccess.getReferenceExpr();
           if (ref instanceof RexCorrelVariable) {

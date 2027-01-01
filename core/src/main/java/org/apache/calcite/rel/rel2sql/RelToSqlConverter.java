@@ -19,6 +19,7 @@ package org.apache.calcite.rel.rel2sql;
 import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.linq4j.Ord;
 import org.apache.calcite.linq4j.tree.Expressions;
+import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptSamplingParameters;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelCollation;
@@ -48,8 +49,10 @@ import org.apache.calcite.rel.core.Union;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.hint.RelHint;
+import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalSort;
+import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
@@ -105,7 +108,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Ordering;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -146,7 +149,6 @@ public class RelToSqlConverter extends SqlImplementor
   /** Creates a RelToSqlConverter; if {@code preserveLiteralTypes}, literals
    * whose type is not implied by their SQL text are wrapped in CASTs;
    * see {@link SqlImplementor#toSql(RexProgram, RexLiteral, SqlDialect)}. */
-  @SuppressWarnings("argument.type.incompatible")
   public RelToSqlConverter(SqlDialect dialect, boolean preserveLiteralTypes) {
     super(dialect, preserveLiteralTypes);
     dispatcher =
@@ -225,9 +227,27 @@ public class RelToSqlConverter extends SqlImplementor
         if (selectItem.getKind() == SqlKind.AS) {
           selectItem = ((SqlCall) selectItem).operand(0);
         }
-        return selectItem.clone(id.getParserPosition());
+        return qualify(selectItem.clone(id.getParserPosition()));
       }
       return id;
+    }
+
+    /**
+     * Adds the outer table alias to unqualified identifiers, so that they cannot be captured by a
+     * same-named column of an inner relation.
+     */
+    private SqlNode qualify(SqlNode node) {
+      SqlNode result = node.accept(new SqlShuttle() {
+        @Override public SqlNode visit(SqlIdentifier id) {
+          if (id.names.size() == 1 && !id.isStar()) {
+            return new SqlIdentifier(
+                ImmutableList.of(tableAlias, id.names.get(0)),
+                id.getParserPosition());
+          }
+          return id;
+        }
+      });
+      return requireNonNull(result, "result");
     }
   }
 
@@ -544,8 +564,17 @@ public class RelToSqlConverter extends SqlImplementor
       rightLateralAs =  SqlStdOperatorTable.AS.createCall(POS, rightLateral, id);
     }
 
-    final SqlNode join =
-        new SqlJoin(POS,
+    // A LEFT correlate preserves left rows with an empty right side, which a
+    // comma join would drop; emit LEFT JOIN LATERAL ... ON TRUE for it.
+    final SqlNode join = e.getJoinType() == JoinRelType.LEFT
+        ? new SqlJoin(POS,
+            leftResult.asFrom(),
+            SqlLiteral.createBoolean(false, POS),
+            JoinType.LEFT.symbol(POS),
+            rightLateralAs,
+            JoinConditionType.ON.symbol(POS),
+            SqlLiteral.createBoolean(true, POS))
+        : new SqlJoin(POS,
             leftResult.asFrom(),
             SqlLiteral.createBoolean(false, POS),
             JoinType.COMMA.symbol(POS),
@@ -554,6 +583,7 @@ public class RelToSqlConverter extends SqlImplementor
             null);
     return result(join, leftResult, rightResult);
   }
+
   /** Visits a Filter; called by {@link #dispatch} via reflection. */
   public Result visit(Filter e) {
     final RelNode input = e.getInput();
@@ -961,7 +991,7 @@ public class RelToSqlConverter extends SqlImplementor
     if (fromJoin == null) {
       return field;
     }
-    final @Nullable SqlNode qualified = joinField(input, key, fromJoin);
+    final SqlNode qualified = joinField(input, key, fromJoin);
     return qualified != null ? qualified : field;
   }
 
@@ -970,7 +1000,7 @@ public class RelToSqlConverter extends SqlImplementor
    * tables. */
   private static @Nullable SqlNode joinField(RelNode input, int field,
       SqlNode from) {
-    final @Nullable String alias = SqlValidatorUtil.alias(from);
+    final String alias = SqlValidatorUtil.alias(from);
     if (alias != null) {
       return new SqlIdentifier(
           ImmutableList.of(alias,
@@ -1041,7 +1071,7 @@ public class RelToSqlConverter extends SqlImplementor
     if (expression.getKind() == SqlKind.COALESCE) {
       final List<SqlNode> operands = new ArrayList<>();
       for (RexNode operand : ((RexCall) expression).getOperands()) {
-        final @Nullable SqlNode sqlOperand =
+        final SqlNode sqlOperand =
             joinExpression(input, operand, from);
         if (sqlOperand == null) {
           return null;
@@ -1078,7 +1108,7 @@ public class RelToSqlConverter extends SqlImplementor
               SqlNodeList.of(pos,
                   hints.stream()
                       .map(h -> RelToSqlConverter.toSqlHint(h, pos))
-                      .collect(Collectors.toList())));
+                      .collect(Collectors.<@Nullable SqlNode>toList())));
     } else {
       node = identifier;
     }
@@ -1086,19 +1116,19 @@ public class RelToSqlConverter extends SqlImplementor
   }
 
   private static SqlHint toSqlHint(RelHint hint, SqlParserPos pos) {
-    if (hint.kvOptions != null) {
+    if (!hint.kvOptions.isEmpty()) {
       return new SqlHint(pos, new SqlIdentifier(hint.hintName, pos),
           SqlNodeList.of(pos, hint.kvOptions.entrySet().stream()
               .flatMap(
                   e -> Stream.of(new SqlIdentifier(e.getKey(), pos),
                   SqlLiteral.createCharString(e.getValue(), pos)))
-              .collect(Collectors.toList())),
+              .collect(Collectors.<@Nullable SqlNode>toList())),
           SqlHint.HintOptionFormat.KV_LIST);
-    } else if (hint.listOptions != null) {
+    } else if (!hint.listOptions.isEmpty()) {
       return new SqlHint(pos, new SqlIdentifier(hint.hintName, pos),
           SqlNodeList.of(pos, hint.listOptions.stream()
               .map(e -> SqlLiteral.createCharString(e, pos))
-              .collect(Collectors.toList())),
+              .collect(Collectors.<@Nullable SqlNode>toList())),
           SqlHint.HintOptionFormat.LITERAL_LIST);
     }
     return new SqlHint(pos, new SqlIdentifier(hint.hintName, pos),
@@ -1406,14 +1436,14 @@ public class RelToSqlConverter extends SqlImplementor
 
   private SqlNode toSqlOffset(Sort sort, Context context) {
     final RexNode offset = requireNonNull(sort.offset, "offset");
-    final @Nullable RexLiteral reduced =
+    final RexLiteral reduced =
         RexUtil.reduceOffsetToLiteral(sort.getCluster(), offset);
     return offsetFetchToSql(context, reduced == null ? offset : reduced);
   }
 
   private SqlNode toSqlFetch(Sort sort, Context context) {
     final RexNode fetch = requireNonNull(sort.fetch, "fetch");
-    final @Nullable RexLiteral reduced =
+    final RexLiteral reduced =
         RexUtil.reduceFetchToLiteral(sort.getCluster(), fetch);
     return offsetFetchToSql(context, reduced == null ? fetch : reduced);
   }
@@ -1439,10 +1469,11 @@ public class RelToSqlConverter extends SqlImplementor
     // Use the foreign catalog, schema and table names, if they exist,
     // rather than the qualified name of the shadow table in Calcite.
     final RelOptTable table = requireNonNull(e.getTable());
-    return table.maybeUnwrap(JdbcTable.class)
-        .map(JdbcTable::tableName)
-        .orElseGet(() ->
-            new SqlIdentifier(table.getQualifiedName(), SqlParserPos.ZERO));
+    return requireNonNull(
+        table.maybeUnwrap(JdbcTable.class)
+            .map(JdbcTable::tableName)
+            .orElseGet(() ->
+                new SqlIdentifier(table.getQualifiedName(), SqlParserPos.ZERO)));
   }
 
   /** Visits a TableModify; called by {@link #dispatch} via reflection. */
@@ -1674,6 +1705,15 @@ public class RelToSqlConverter extends SqlImplementor
   }
 
   public Result visit(Uncollect e) {
+    final int inputFieldCount = e.getInput().getRowType().getFieldCount();
+    if (!e.getPassthroughFieldIndices().isEmpty()
+        || e.getCollectionFieldIndices().cardinality() != inputFieldCount
+        || e.isOuter) {
+      // A generalized Uncollect needs LATERAL join syntax: rewrite it to a
+      // Correlate over a simple Uncollect (no passthrough fields).
+      RelNode rewrite = generalizedUncollectToCorrelate(e);
+      return dispatch(rewrite);
+    }
     final Result x = visitInput(e, 0);
     final SqlOperator operator =
         e.withOrdinality ? SqlStdOperatorTable.UNNEST_WITH_ORDINALITY : SqlStdOperatorTable.UNNEST;
@@ -1684,6 +1724,56 @@ public class RelToSqlConverter extends SqlImplementor
                 () -> "x.neededAlias is null, node is " + x.node));
     final SqlNode asNode = SqlStdOperatorTable.AS.createCall(POS, operands);
     return result(asNode, ImmutableList.of(Clause.FROM), e, null);
+  }
+
+  /**
+   * Rewrites a generalized {@link Uncollect} (passthrough fields, a subset of
+   * collection fields, or outer semantics) into the equivalent
+   * {@code Project(Correlate(input, Uncollect(Project($cor.c...))))}.
+   * This is the inverse of
+   * {@link org.apache.calcite.rel.rules.CoreRules#CORRELATE_UNCOLLECT_MERGE}.
+   */
+  private static RelNode generalizedUncollectToCorrelate(Uncollect e) {
+    final RelOptCluster cluster = e.getCluster();
+    final RexBuilder rexBuilder = cluster.getRexBuilder();
+    final RelNode input = e.getInput();
+    final int inputFieldCount = input.getRowType().getFieldCount();
+
+    final CorrelationId corrId = cluster.createCorrel();
+    final RexNode corr = rexBuilder.makeCorrel(input.getRowType(), corrId);
+    final List<RexNode> collectionExprs = new ArrayList<>();
+    final List<String> collectionNames = new ArrayList<>();
+    for (int i : e.getCollectionFieldIndices()) {
+      collectionExprs.add(rexBuilder.makeFieldAccess(corr, i));
+      collectionNames.add(input.getRowType().getFieldList().get(i).getName());
+    }
+    final RelNode innerProject =
+        LogicalProject.create(LogicalValues.createOneRow(cluster),
+            ImmutableList.of(), collectionExprs, collectionNames,
+            ImmutableSet.of());
+    final Uncollect plainUncollect =
+        Uncollect.create(e.getTraitSet(), innerProject, e.withOrdinality,
+            Collections.emptyList(), ImmutableBitSet.of(),
+            ImmutableBitSet.range(collectionExprs.size()), e.expandStructFields,
+            false);
+    final RelNode correlate =
+        LogicalCorrelate.create(input, plainUncollect, ImmutableList.of(),
+            corrId, e.getCollectionFieldIndices(),
+            e.isOuter ? JoinRelType.LEFT : JoinRelType.INNER);
+
+    // Keep only the passthrough fields and the unnested columns, in the
+    // generalized Uncollect's output order.
+    final List<RexNode> projects = new ArrayList<>();
+    for (int i : e.getPassthroughFieldIndices()) {
+      projects.add(rexBuilder.makeInputRef(correlate, i));
+    }
+    final int elementFieldCount =
+        e.getRowType().getFieldCount() - e.getPassthroughFieldIndices().cardinality();
+    for (int k = 0; k < elementFieldCount; k++) {
+      projects.add(rexBuilder.makeInputRef(correlate, inputFieldCount + k));
+    }
+    return LogicalProject.create(correlate, ImmutableList.of(), projects,
+        e.getRowType().getFieldNames(), ImmutableSet.of());
   }
 
   public Result visit(TableFunctionScan e) {

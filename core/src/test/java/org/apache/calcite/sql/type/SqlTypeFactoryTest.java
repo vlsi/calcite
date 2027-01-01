@@ -19,25 +19,37 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelDataTypeFieldImpl;
+import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rel.type.RelRecordType;
 import org.apache.calcite.rel.type.StructKind;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasToString;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -45,6 +57,188 @@ import static org.junit.jupiter.api.Assertions.fail;
  * Test for {@link SqlTypeFactoryImpl}.
  */
 class SqlTypeFactoryTest {
+
+  @Test void testGeographyTypeRegistration() {
+    RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataType geography = factory.createSqlType(SqlTypeName.GEOGRAPHY);
+    RelDataType geometry = factory.createSqlType(SqlTypeName.GEOMETRY);
+    RelDataType uuid = factory.createSqlType(SqlTypeName.UUID);
+
+    assertSame(SqlTypeName.GEOGRAPHY, SqlTypeName.get("GEOGRAPHY"));
+    assertSame(SqlTypeName.GEOGRAPHY, geography.getSqlTypeName());
+    assertSame(SqlTypeFamily.GEOGRAPHY, geography.getFamily());
+    assertEquals(Types.OTHER, geography.getSqlTypeName().getJdbcOrdinal());
+    assertNull(SqlTypeName.getNameForJdbcType(Types.OTHER));
+    assertNull(SqlTypeFamily.getFamilyForJdbcType(Types.OTHER));
+    assertFalse(SqlTypeName.GEOGRAPHY.allowsPrec());
+    assertFalse(SqlTypeName.GEOGRAPHY.allowsScale());
+    assertEquals(RelDataType.PRECISION_NOT_SPECIFIED, geography.getPrecision());
+    assertEquals(RelDataType.SCALE_NOT_SPECIFIED, geography.getScale());
+    assertTrue(SqlTypeFamily.GEOGRAPHY.contains(geography));
+    assertFalse(SqlTypeFamily.GEOGRAPHY.contains(geometry));
+    assertFalse(SqlTypeFamily.GEO.contains(geography));
+    assertSame(geography, SqlTypeFamily.GEOGRAPHY.getDefaultConcreteType(factory));
+    assertNotEquals(geometry, geography);
+    assertNotEquals(geometry.hashCode(), geography.hashCode());
+    assertNotSame(geometry, geography);
+    assertEquals(Types.OTHER, uuid.getSqlTypeName().getJdbcOrdinal());
+    assertNotEquals(uuid, geography);
+    assertNotSame(uuid, geography);
+  }
+
+  @Test void testGeographyTypeCopiesAndNullability() {
+    RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataTypeFactory otherFactory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataType geography = factory.createSqlType(SqlTypeName.GEOGRAPHY);
+    RelDataType nullable = factory.createTypeWithNullability(geography, true);
+
+    assertFalse(geography.isNullable());
+    assertTrue(nullable.isNullable());
+    assertSame(SqlTypeName.GEOGRAPHY, nullable.getSqlTypeName());
+    assertSame(SqlTypeFamily.GEOGRAPHY, nullable.getFamily());
+    assertSame(geography, factory.createTypeWithNullability(nullable, false));
+    assertNotEquals(geography, nullable);
+    assertEquals("GEOGRAPHY", geography.toString());
+    assertEquals("GEOGRAPHY NOT NULL", geography.getFullTypeString());
+    assertEquals("GEOGRAPHY", nullable.getFullTypeString());
+    assertEquals("GEOGRAPHY NOT NULL",
+        SqlTypeUtil.asSqlType(geography, SqlTypeUtil.NullabilityDisplay.DisplayNonNullability));
+
+    for (RelDataType type : ImmutableList.of(geography, nullable)) {
+      assertSame(type, factory.copyType(type));
+      RelDataType copy = otherFactory.copyType(type);
+      assertSame(SqlTypeName.GEOGRAPHY, copy.getSqlTypeName());
+      assertSame(SqlTypeFamily.GEOGRAPHY, copy.getFamily());
+      assertEquals(type.isNullable(), copy.isNullable());
+      assertEquals(type, copy);
+      assertEquals(type.hashCode(), copy.hashCode());
+      assertEquals(type.getFullTypeString(), copy.getFullTypeString());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testNestedGeographyTypeCopies(boolean nullable) {
+    RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataTypeFactory otherFactory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataType geography =
+        factory.createTypeWithNullability(factory.createSqlType(SqlTypeName.GEOGRAPHY), nullable);
+    RelDataType array = factory.createArrayType(geography, -1);
+    RelDataType multiset = factory.createMultisetType(geography, -1);
+    RelDataType map = factory.createMapType(factory.createSqlType(SqlTypeName.INTEGER), geography);
+    RelDataType row = factory.builder().add("g", geography).build();
+
+    assertEquals(geography, array.getComponentType());
+    assertEquals(geography, multiset.getComponentType());
+    assertEquals(geography, map.getValueType());
+    assertEquals(geography, row.getFieldList().get(0).getType());
+    assertEquals(geography, otherFactory.copyType(array).getComponentType());
+    assertEquals(geography, otherFactory.copyType(multiset).getComponentType());
+    assertEquals(geography, otherFactory.copyType(map).getValueType());
+    assertEquals(geography, otherFactory.copyType(row).getFieldList().get(0).getType());
+  }
+
+  @Test void testGeographyRejectsPrecisionAndScale() {
+    RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    assertSame(factory.createSqlType(SqlTypeName.GEOGRAPHY),
+        factory.createSqlType(SqlTypeName.GEOGRAPHY, RelDataType.PRECISION_NOT_SPECIFIED));
+    assertThrows(AssertionError.class, () -> factory.createSqlType(SqlTypeName.GEOGRAPHY, 1));
+    assertThrows(AssertionError.class, () -> factory.createSqlType(SqlTypeName.GEOGRAPHY, 1, 0));
+    assertThrows(AssertionError.class,
+        () -> factory.createSqlType(SqlTypeName.GEOGRAPHY,
+            RelDataType.PRECISION_NOT_SPECIFIED, 0));
+  }
+
+  @Test void testGeographyCommonTypes() {
+    RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataType geography = factory.createSqlType(SqlTypeName.GEOGRAPHY);
+    RelDataType nullableGeography = factory.createTypeWithNullability(geography, true);
+    RelDataType integer = factory.createSqlType(SqlTypeName.INTEGER);
+    RelDataType date = factory.createSqlType(SqlTypeName.DATE);
+    RelDataType nullType = factory.createSqlType(SqlTypeName.NULL);
+    assertEquals(geography,
+        factory.leastRestrictive(ImmutableList.of(geography, geography)));
+    assertEquals(nullableGeography,
+        factory.leastRestrictive(ImmutableList.of(geography, nullableGeography)));
+    assertEquals(nullableGeography,
+        factory.leastRestrictive(ImmutableList.of(geography, nullType)));
+    assertEquals(nullableGeography,
+        factory.leastRestrictive(ImmutableList.of(nullType, geography)));
+    for (List<RelDataType> types : ImmutableList.of(
+        ImmutableList.of(geography, integer, date),
+        ImmutableList.of(integer, geography, date),
+        ImmutableList.of(integer, date, geography))) {
+      assertNull(factory.leastRestrictive(types));
+    }
+
+    RelDataType geometry = factory.createSqlType(SqlTypeName.GEOMETRY);
+    for (Function<RelDataType, RelDataType> container
+        : ImmutableList.<Function<RelDataType, RelDataType>>of(
+            leaf -> factory.createArrayType(leaf, -1),
+            leaf -> factory.createMapType(integer, leaf),
+            leaf -> factory.builder().add("G", leaf).build(),
+            leaf -> factory.createMultisetType(leaf, -1))) {
+      RelDataType notNullLeaf = container.apply(geography);
+      RelDataType nullableLeaf = container.apply(nullableGeography);
+      RelDataType geometryLeaf = container.apply(geometry);
+      assertEquals(nullableLeaf,
+          factory.leastRestrictive(ImmutableList.of(notNullLeaf, nullableLeaf)));
+      assertNull(factory.leastRestrictive(ImmutableList.of(notNullLeaf, geometryLeaf)));
+      assertNull(factory.leastRestrictive(ImmutableList.of(geometryLeaf, notNullLeaf)));
+      assertTrue(SqlTypeUtil.canAssignFrom(notNullLeaf, nullableLeaf));
+      assertFalse(SqlTypeUtil.canAssignFrom(notNullLeaf, geometryLeaf));
+      assertFalse(SqlTypeUtil.canAssignFrom(geometryLeaf, notNullLeaf));
+    }
+
+    RelDataType record = factory.builder().add("G", geography).build();
+    RelDataType nullableField = factory.builder().add("G", nullableGeography).build();
+    RelDataType common =
+        factory.leastRestrictive(ImmutableList.of(nullType, nullableField, record));
+    assertEquals(factory.createTypeWithNullability(nullableField, true), common);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testGeographyGenericCastEligibility(boolean coerce) {
+    RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    RelDataType geography = factory.createSqlType(SqlTypeName.GEOGRAPHY);
+    for (RelDataType generic : ImmutableList.of(factory.createSqlType(SqlTypeName.ANY),
+        factory.createUnknownType(), factory.createSqlType(SqlTypeName.VARIANT))) {
+      assertTrue(SqlTypeUtil.canCastFrom(geography, generic, coerce));
+      assertTrue(SqlTypeUtil.canCastFrom(generic, geography, coerce));
+    }
+  }
+
+  @Test void testGeographyCustomCastRule() {
+    final RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+    final RelDataType geography = factory.createSqlType(SqlTypeName.GEOGRAPHY);
+    final RelDataType integer = factory.createSqlType(SqlTypeName.INTEGER);
+    final ImmutableMap.Builder<SqlTypeName, ImmutableSet<SqlTypeName>> rules =
+        ImmutableMap.builder();
+    for (SqlTypeName name : SqlTypeName.values()) {
+      rules.put(name, ImmutableSet.copyOf(SqlTypeName.values()));
+    }
+    final SqlTypeMappingRule permissive = () -> rules.build();
+    for (Function<RelDataType, RelDataType> container
+        : ImmutableList.<Function<RelDataType, RelDataType>>of(
+            leaf -> leaf,
+            leaf -> factory.createArrayType(leaf, -1),
+            leaf -> factory.createMapType(integer, leaf),
+            leaf -> factory.builder().add("V", leaf).build(),
+            leaf -> factory.createMultisetType(leaf, -1))) {
+      final RelDataType target = container.apply(geography);
+      assertTrue(SqlTypeUtil.canCastFrom(target, target, permissive));
+      assertTrue(
+          SqlTypeUtil.canCastFrom(target, factory.createSqlType(SqlTypeName.NULL),
+          permissive));
+      for (SqlTypeName name
+          : ImmutableList.of(SqlTypeName.GEOMETRY, SqlTypeName.VARCHAR, SqlTypeName.VARBINARY)) {
+        final RelDataType other = container.apply(factory.createSqlType(name));
+        assertFalse(SqlTypeUtil.canCastFrom(target, other, permissive));
+        assertFalse(SqlTypeUtil.canCastFrom(other, target, permissive));
+      }
+    }
+  }
 
   @Test void testLeastRestrictiveWithAny() {
     SqlTypeFixture f = new SqlTypeFixture();
@@ -131,6 +325,34 @@ class SqlTypeFactoryTest {
     assertThat(leastRestrictive.isNullable(), is(true));
   }
 
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-4498">[CALCITE-4498]
+   * CASE with a NULL branch and ROW branches derives a field type that is too
+   * narrow</a>. */
+  @Test void testLeastRestrictiveForStructsWithNull() {
+    SqlTypeFixture f = new SqlTypeFixture();
+    // Simulates: CASE WHEN ... THEN ROW('abc') WHEN ... THEN ROW('d') END
+    final RelDataType withoutNull =
+        f.typeFactory.leastRestrictive(
+            Lists.newArrayList(f.structOfChar10, f.structOfChar1));
+    // The field gets the wider type, CHAR(10)
+    assertThat(withoutNull.getFieldList().get(0).getType(), is(f.sqlChar10));
+    // Adding a NULL branch, in any position, only makes the result nullable
+    final RelDataType expected =
+        f.typeFactory.createTypeWithNullability(withoutNull, true);
+    final List<List<RelDataType>> typeLists =
+        ImmutableList.of(
+            ImmutableList.of(f.sqlNull, f.structOfChar10, f.structOfChar1),
+            ImmutableList.of(f.structOfChar10, f.sqlNull, f.structOfChar1),
+            ImmutableList.of(f.structOfChar10, f.structOfChar1, f.sqlNull));
+    for (List<RelDataType> types : typeLists) {
+      final RelDataType leastRestrictive = f.typeFactory.leastRestrictive(types);
+      assertThat(leastRestrictive, notNullValue());
+      assertThat(leastRestrictive.getFullTypeString(),
+          is(expected.getFullTypeString()));
+    }
+  }
+
   @Test void testLeastRestrictiveForImpossibleWithArray() {
     SqlTypeFixture f = new SqlTypeFixture();
     RelDataType leastRestrictive =
@@ -147,6 +369,23 @@ class SqlTypeFactoryTest {
             Lists.newArrayList(f.arraySqlChar10, f.arraySqlChar1));
     assertThat(leastRestrictive.getSqlTypeName(), is(SqlTypeName.ARRAY));
     assertThat(leastRestrictive.isNullable(), is(false));
+    assertThat(leastRestrictive.getComponentType().getPrecision(), is(10));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6091">[CALCITE-6091]
+   * CASE WHEN with ARRAY/MAP types and NULL ELSE branch should not truncate
+   * element type</a>. */
+  @Test void testLeastRestrictiveForArraysWithNull() {
+    SqlTypeFixture f = new SqlTypeFixture();
+    // Simulates: CASE WHEN true THEN ARRAY['abc'] WHEN false THEN ARRAY['d'] ELSE NULL END
+    // Types: ARRAY<CHAR(3)>, ARRAY<CHAR(1)>, NULL
+    RelDataType leastRestrictive =
+        f.typeFactory.leastRestrictive(
+            Lists.newArrayList(f.arraySqlChar10, f.arraySqlChar1, f.sqlNull));
+    assertThat(leastRestrictive, notNullValue());
+    assertThat(leastRestrictive.getSqlTypeName(), is(SqlTypeName.ARRAY));
+    assertThat(leastRestrictive.isNullable(), is(true));
     assertThat(leastRestrictive.getComponentType().getPrecision(), is(10));
   }
 
@@ -183,6 +422,22 @@ class SqlTypeFactoryTest {
     RelDataType leastRestrictive =
         f.typeFactory.leastRestrictive(
             Lists.newArrayList(f.mapSqlChar10Nullable, f.mapSqlChar1));
+    assertThat(leastRestrictive.getSqlTypeName(), is(SqlTypeName.MAP));
+    assertThat(leastRestrictive.isNullable(), is(true));
+    assertThat(leastRestrictive.getKeyType().getPrecision(), is(10));
+    assertThat(leastRestrictive.getValueType().getPrecision(), is(10));
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-6091">[CALCITE-6091]
+   * CASE WHEN with MAP types and NULL ELSE branch should not fail type inference</a>. */
+  @Test void testLeastRestrictiveForMapsWithNull() {
+    SqlTypeFixture f = new SqlTypeFixture();
+    // Simulates: CASE WHEN ... THEN MAP[...] WHEN ... THEN MAP[...] ELSE NULL END
+    RelDataType leastRestrictive =
+        f.typeFactory.leastRestrictive(
+            Lists.newArrayList(f.mapSqlChar10Nullable, f.mapSqlChar1, f.sqlNull));
+    assertThat(leastRestrictive, notNullValue());
     assertThat(leastRestrictive.getSqlTypeName(), is(SqlTypeName.MAP));
     assertThat(leastRestrictive.isNullable(), is(true));
     assertThat(leastRestrictive.getKeyType().getPrecision(), is(10));

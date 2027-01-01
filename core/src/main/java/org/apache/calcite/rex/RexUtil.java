@@ -63,14 +63,16 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 
 import org.apiguardian.api.API;
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -80,6 +82,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
@@ -614,7 +617,32 @@ public class RexUtil {
    * whose complexity is greater than {@code maxComplexity} in an expression. */
   public static RexNode expandSearch(RexBuilder rexBuilder,
        @Nullable RexProgram program, RexNode node, int maxComplexity) {
-    return node.accept(searchShuttle(rexBuilder, program, maxComplexity));
+    return expandSearch(rexBuilder, program, node, maxComplexity,
+        RexUnknownAs.UNKNOWN);
+  }
+
+  /** Expands calls to {@link SqlStdOperatorTable#SEARCH}
+   * whose complexity is greater than {@code maxComplexity} in an expression,
+   * treating UNKNOWN values as {@code unknownAs}.
+   *
+   * <p>When {@code unknownAs} is {@link RexUnknownAs#FALSE} (for example, in
+   * a {@code FILTER} condition) the generated expression does not contain
+   * redundant {@code IS NOT NULL} predicates, because comparisons against
+   * NULL evaluate to UNKNOWN, which is already treated as FALSE.
+   *
+   * <p>The {@code unknownAs} context applies only to SEARCH calls used as
+   * predicates (possibly below {@code AND} or {@code OR}). When the shuttle
+   * descends through {@code NOT} the context is negated, preserving the null
+   * behavior of inner SEARCH calls; in any other context (where the SEARCH
+   * result is used as a value, and FALSE and UNKNOWN are distinguishable)
+   * inner SEARCH calls are expanded faithfully, as if {@code unknownAs} were
+   * {@link RexUnknownAs#UNKNOWN}. */
+  public static RexNode expandSearch(RexBuilder rexBuilder,
+       @Nullable RexProgram program, RexNode node, int maxComplexity,
+       RexUnknownAs unknownAs) {
+    return node.accept(
+        searchShuttle(rexBuilder, program, maxComplexity,
+        unknownAs));
   }
 
   /** Creates a shuttle that expands calls to
@@ -627,7 +655,20 @@ public class RexUtil {
    * such as {@code x IN (3, 5, 7) OR x IS NULL} as a Sarg. */
   public static RexShuttle searchShuttle(RexBuilder rexBuilder,
       @Nullable RexProgram program, int maxComplexity) {
-    return new SearchExpandingShuttle(program, rexBuilder, maxComplexity);
+    return searchShuttle(rexBuilder, program, maxComplexity,
+        RexUnknownAs.UNKNOWN);
+  }
+
+  /** Creates a shuttle that expands calls to
+   * {@link SqlStdOperatorTable#SEARCH}, treating UNKNOWN values as
+   * {@code unknownAs}.
+   *
+   * @see #expandSearch(RexBuilder, RexProgram, RexNode, int, RexUnknownAs) */
+  public static RexShuttle searchShuttle(RexBuilder rexBuilder,
+      @Nullable RexProgram program, int maxComplexity,
+      RexUnknownAs unknownAs) {
+    return new SearchExpandingShuttle(program, rexBuilder, maxComplexity,
+        unknownAs);
   }
 
   public static <C extends Comparable<C>> RexNode sargRef(SqlParserPos pos, RexBuilder rexBuilder,
@@ -637,7 +678,12 @@ public class RexUtil {
     }
     final List<RexNode> orList = new ArrayList<>();
     if (sarg.nullAs == RexUnknownAs.TRUE
-        && unknownAs == RexUnknownAs.UNKNOWN) {
+        && (unknownAs != RexUnknownAs.TRUE
+            || sarg.rangeSet.isEmpty())) {
+      // If unknownAs is TRUE, the comparisons yield UNKNOWN for a NULL ref,
+      // which is treated as TRUE; 'IS NULL' would be redundant. The 'IS NULL'
+      // disjunct is still required if the range set is empty, for it is the
+      // only way to match NULL.
       orList.add(rexBuilder.makeCall(pos, SqlStdOperatorTable.IS_NULL, ref));
     }
     if (sarg.isPoints()) {
@@ -663,7 +709,9 @@ public class RexUtil {
     }
     RexNode node = composeDisjunction(rexBuilder, orList);
     if (sarg.nullAs == RexUnknownAs.FALSE
-        && unknownAs == RexUnknownAs.UNKNOWN) {
+        && unknownAs != RexUnknownAs.FALSE) {
+      // If unknownAs is FALSE, the comparison yields UNKNOWN for a NULL ref,
+      // which is treated as FALSE; 'IS NOT NULL' would be redundant.
       node =
           rexBuilder.makeCall(pos, SqlStdOperatorTable.AND,
               rexBuilder.makeCall(pos, SqlStdOperatorTable.IS_NOT_NULL, ref),
@@ -828,8 +876,8 @@ public class RexUtil {
    */
   public static boolean isDeterministic(RexNode e) {
     try {
-      RexVisitor<Void> visitor =
-          new RexVisitorImpl<Void>(true) {
+      RexVisitor<@Nullable Void> visitor =
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitCall(RexCall call) {
               if (!call.getOperator().isDeterministic()) {
                 throw Util.FoundOne.NULL;
@@ -845,11 +893,20 @@ public class RexUtil {
     }
   }
 
+  /** Returns whether repeated evaluations of an expression are known to
+   * yield the same value for a given input row. */
+  public static boolean isRepeatable(RexNode rex) {
+    return isDeterministic(rex)
+        && !containsDynamicFunction(rex)
+        && !RexOver.containsOver(rex)
+        && SubQueryFinder.find(rex) == null;
+  }
+
   /** Returns whether an expression contains a dynamic function. */
   public static boolean containsDynamicFunction(RexNode e) {
     try {
       e.accept(
-          new RexVisitorImpl<Void>(true) {
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitCall(RexCall call) {
               if (call.getOperator().isDynamicFunction()) {
                 throw Util.FoundOne.NULL;
@@ -868,7 +925,7 @@ public class RexUtil {
   public static boolean containsDynamicParam(RexNode e) {
     try {
       e.accept(
-          new RexVisitorImpl<Void>(true) {
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitDynamicParam(RexDynamicParam dynamicParam) {
               throw Util.FoundOne.NULL;
             }
@@ -989,8 +1046,8 @@ public class RexUtil {
       final SqlOperator operator,
       RexNode node) {
     try {
-      RexVisitor<Void> visitor =
-          new RexVisitorImpl<Void>(true) {
+      RexVisitor<@Nullable Void> visitor =
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitCall(RexCall call) {
               if (call.getOperator().equals(operator)) {
                 throw new Util.FoundOne(call);
@@ -1014,8 +1071,8 @@ public class RexUtil {
   public static boolean containsInputRef(
       RexNode node) {
     try {
-      RexVisitor<Void> visitor =
-          new RexVisitorImpl<Void>(true) {
+      RexVisitor<@Nullable Void> visitor =
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitInputRef(RexInputRef inputRef) {
               throw new Util.FoundOne(inputRef);
             }
@@ -1036,8 +1093,8 @@ public class RexUtil {
    */
   public static boolean containsFieldAccess(RexNode node) {
     try {
-      RexVisitor<Void> visitor =
-          new RexVisitorImpl<Void>(true) {
+      RexVisitor<@Nullable Void> visitor =
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitFieldAccess(RexFieldAccess fieldAccess) {
               throw new Util.FoundOne(fieldAccess);
             }
@@ -1286,8 +1343,8 @@ public class RexUtil {
    */
   public static @Nullable RexTableInputRef containsTableInputRef(RexNode node) {
     try {
-      RexVisitor<Void> visitor =
-          new RexVisitorImpl<Void>(true) {
+      RexVisitor<@Nullable Void> visitor =
+          new RexVisitorImpl<@Nullable Void>(true) {
             @Override public Void visitTableInputRef(RexTableInputRef inputRef) {
               throw new Util.FoundOne(inputRef);
             }
@@ -1519,15 +1576,22 @@ public class RexUtil {
 
   private static void addAnd(ImmutableList.Builder<RexNode> builder,
       Set<RexNode> digests, RexNode node) {
-    switch (node.getKind()) {
-    case AND:
-      for (RexNode operand : ((RexCall) node).getOperands()) {
-        addAnd(builder, digests, operand);
-      }
-      return;
-    default:
-      if (!node.isAlwaysTrue() && digests.add(node)) {
-        builder.add(node);
+    // Use an explicit stack to avoid StackOverflowError on deeply nested ANDs
+    // (e.g. CALCITE-5845)
+    final Deque<RexNode> stack = new ArrayDeque<>();
+    stack.push(node);
+    while (!stack.isEmpty()) {
+      final RexNode current = stack.pop();
+      if (current.getKind() == SqlKind.AND) {
+        final List<RexNode> operands = ((RexCall) current).getOperands();
+        // Push in reverse order so that the leftmost operand is processed first
+        for (int i = operands.size() - 1; i >= 0; i--) {
+          stack.push(operands.get(i));
+        }
+      } else {
+        if (!current.isAlwaysTrue() && digests.add(current)) {
+          builder.add(current);
+        }
       }
     }
   }
@@ -1744,7 +1808,7 @@ public class RexUtil {
    * @param expr    Single expression, may be null
    */
   public static void apply(
-      RexVisitor<Void> visitor,
+      RexVisitor<@Nullable Void> visitor,
       RexNode[] exprs,
       @Nullable RexNode expr) {
     for (RexNode e : exprs) {
@@ -1764,7 +1828,7 @@ public class RexUtil {
    * @param expr    Single expression, may be null
    */
   public static void apply(
-      RexVisitor<Void> visitor,
+      RexVisitor<@Nullable Void> visitor,
       List<? extends RexNode> exprs,
       @Nullable RexNode expr) {
     for (RexNode e : exprs) {
@@ -1823,20 +1887,44 @@ public class RexUtil {
    * calls to an associative operator such as AND and OR.
    */
   public static boolean isFlat(RexNode expr) {
-    if (!(expr instanceof RexCall)) {
-      return true;
+    // Use an explicit stack to avoid StackOverflowError on deeply nested
+    // expressions (e.g. CALCITE-5845)
+    final Deque<RexNode> stack = new ArrayDeque<>();
+    stack.push(expr);
+    while (!stack.isEmpty()) {
+      final RexNode current = stack.pop();
+      if (!(current instanceof RexCall)) {
+        continue;
+      }
+      final RexCall call = (RexCall) current;
+      if (!isFlat(call.getOperands(), call.getOperator())) {
+        return false;
+      }
+      for (RexNode operand : call.getOperands()) {
+        stack.push(operand);
+      }
     }
-    final RexCall call = (RexCall) expr;
-    return isFlat(call.getOperands(), call.getOperator())
-        && all(call.getOperands(), RexUtil::isFlat);
+    return true;
   }
 
   private static void flattenRecurse(
       List<RexNode> list, List<? extends RexNode> exprs, SqlOperator op) {
-    for (RexNode expr : exprs) {
+    // Use an explicit stack to avoid StackOverflowError on deeply nested
+    // associative calls (e.g. CALCITE-5845)
+    final Deque<RexNode> stack = new ArrayDeque<>();
+    // Push in reverse order so that the leftmost operand is processed first
+    for (int i = exprs.size() - 1; i >= 0; i--) {
+      stack.push(exprs.get(i));
+    }
+    while (!stack.isEmpty()) {
+      final RexNode expr = stack.pop();
       if (expr instanceof RexCall
           && ((RexCall) expr).getOperator() == op) {
-        flattenRecurse(list, ((RexCall) expr).getOperands(), op);
+        final List<RexNode> operands = ((RexCall) expr).getOperands();
+        // Push in reverse order so that the leftmost operand is processed first
+        for (int i = operands.size() - 1; i >= 0; i--) {
+          stack.push(operands.get(i));
+        }
       } else {
         list.add(expr);
       }
@@ -2687,7 +2775,7 @@ public class RexUtil {
    */
   public static Set<RelTableRef> gatherTableReferences(final List<RexNode> nodes) {
     final Set<RelTableRef> occurrences = new HashSet<>();
-    new RexVisitorImpl<Void>(true) {
+    new RexVisitorImpl<@Nullable Void>(true) {
       @Override public Void visitTableInputRef(RexTableInputRef ref) {
         occurrences.add(ref.getTableRef());
         return super.visitTableInputRef(ref);
@@ -2816,7 +2904,7 @@ public class RexUtil {
    * input row type, or a {@link RexLocalRef} with ordinal greater than that set
    * using {@link #setLimit(int)}.
    */
-  private static class ForwardRefFinder extends RexVisitorImpl<Void> {
+  private static class ForwardRefFinder extends RexVisitorImpl<@Nullable Void> {
     private int limit = -1;
     private final RelDataType inputRowType;
 
@@ -2854,7 +2942,7 @@ public class RexUtil {
   /**
    * Visitor which builds a bitmap of the inputs used by an expression.
    */
-  public static class FieldAccessFinder extends RexVisitorImpl<Void> {
+  public static class FieldAccessFinder extends RexVisitorImpl<@Nullable Void> {
     private final List<RexFieldAccess> fieldAccessList;
 
     public FieldAccessFinder() {
@@ -3334,7 +3422,7 @@ public class RexUtil {
 
   /** Visitor that throws {@link org.apache.calcite.util.Util.FoundOne} if
    * applied to an expression that contains a {@link RexCorrelVariable}. */
-  private static class CorrelationFinder extends RexVisitorImpl<Void> {
+  private static class CorrelationFinder extends RexVisitorImpl<@Nullable Void> {
     static final CorrelationFinder INSTANCE = new CorrelationFinder(null);
 
     /** Optional filter: when non-null, only correlation ids in this set
@@ -3412,7 +3500,7 @@ public class RexUtil {
   }
 
   /** Visitor that collects {@link RexSubQuery} expressions. */
-  public static class SubQueryCollector extends RexVisitorImpl<Void> {
+  public static class SubQueryCollector extends RexVisitorImpl<@Nullable Void> {
     private final List<RexSubQuery> subQueries;
 
     /** Creates a collector.
@@ -3454,7 +3542,7 @@ public class RexUtil {
 
   /** Visitor that throws {@link org.apache.calcite.util.Util.FoundOne} if
    * applied to an expression that contains a {@link RexSubQuery}. */
-  public static class SubQueryFinder extends RexVisitorImpl<Void> {
+  public static class SubQueryFinder extends RexVisitorImpl<@Nullable Void> {
     public static final SubQueryFinder INSTANCE = new SubQueryFinder();
     private final @Nullable SqlKind kind;
 
@@ -3614,7 +3702,7 @@ public class RexUtil {
 
   /** Visitor that tells whether a node matching a particular description exists
    * in a tree. */
-  public abstract static class RexFinder extends RexVisitorImpl<Void> {
+  public abstract static class RexFinder extends RexVisitorImpl<@Nullable Void> {
     RexFinder() {
       super(true);
     }
@@ -3777,12 +3865,34 @@ public class RexUtil {
     private final RexBuilder rexBuilder;
     private final @Nullable RexProgram program;
     private final int maxComplexity;
+    /** How the enclosing expression uses an UNKNOWN result of the expression
+     * that is visited: as FALSE (for example, a WHERE condition), as TRUE, or
+     * as UNKNOWN (for example, a value in a SELECT list). {@link #sargRef}
+     * uses it to omit null checks that this use makes redundant. */
+    private RexUnknownAs unknownAs;
 
     SearchExpandingShuttle(@Nullable RexProgram program, RexBuilder rexBuilder,
-        int maxComplexity) {
+        int maxComplexity, RexUnknownAs unknownAs) {
       this.program = program;
       this.rexBuilder = rexBuilder;
       this.maxComplexity = maxComplexity;
+      this.unknownAs = requireNonNull(unknownAs, "unknownAs");
+    }
+
+    /** Sets {@link #unknownAs} to {@code contextUnknownAs}, calls
+     * {@code visit}, then restores the old value of {@link #unknownAs}. */
+    private RexNode visitInContext(RexUnknownAs contextUnknownAs,
+        Supplier<RexNode> visit) {
+      if (contextUnknownAs == unknownAs) {
+        return visit.get();
+      }
+      final RexUnknownAs restoreUnknownAs = this.unknownAs;
+      this.unknownAs = contextUnknownAs;
+      try {
+        return visit.get();
+      } finally {
+        this.unknownAs = restoreUnknownAs;
+      }
     }
 
     @Override public RexNode visitCall(RexCall call) {
@@ -3804,19 +3914,43 @@ public class RexUtil {
         } else {
           return call;
         }
+      case NOT:
+        // The context flips when we descend through NOT: UNKNOWN is treated
+        // as 'unknownAs' outside NOT and as 'unknownAs.negate()' inside.
+        // This preserves the null behavior of inner SEARCH calls; for
+        // example, with $0 = NULL, in a context that treats UNKNOWN as
+        // FALSE, NOT(SEARCH($0, Sarg[[0..100]; NULL AS FALSE])) is TRUE,
+        // which requires the inner SEARCH (evaluated in a context that
+        // treats UNKNOWN as TRUE) to keep its 'IS NOT NULL' guard.
+        return visitCall(call, unknownAs.negate());
       case SEARCH:
         final RexNode ref = call.operands.get(0);
         final RexLiteral literal =
             (RexLiteral) deref(program, call.operands.get(1));
         final Sarg sarg = requireNonNull(literal.getValueAs(Sarg.class), "Sarg");
         if (maxComplexity < 0 || sarg.complexity() < maxComplexity) {
-          return sargRef(call.pos, rexBuilder, ref, sarg, literal.getType(),
-              RexUnknownAs.UNKNOWN);
+          // The operand is a value (the Sarg tests whether it is TRUE, FALSE
+          // or NULL), so expand SEARCH calls in it faithfully
+          final RexNode expandedRef =
+              visitInContext(RexUnknownAs.UNKNOWN, () -> ref.accept(this));
+          return sargRef(call.pos, rexBuilder, expandedRef, sarg,
+              literal.getType(), unknownAs);
         }
         // Sarg is complex (therefore useful); fall through
       default:
-        return super.visitCall(call);
+        // In any other call, the operand is either used as a value (e.g. a
+        // branch of a CASE, where FALSE and UNKNOWN are distinguishable) or
+        // its UNKNOWN values are collapsed (e.g. IS FALSE); the context's
+        // treatment of UNKNOWN no longer applies, so expand inner SEARCH
+        // calls faithfully.
+        return visitCall(call, RexUnknownAs.UNKNOWN);
       }
+    }
+
+    /** Visits a call, expanding SEARCH calls in its operands in a context
+     * that treats UNKNOWN as {@code contextUnknownAs}. */
+    private RexNode visitCall(RexCall call, RexUnknownAs contextUnknownAs) {
+      return visitInContext(contextUnknownAs, () -> super.visitCall(call));
     }
   }
 }

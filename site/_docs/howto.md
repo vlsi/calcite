@@ -32,7 +32,7 @@ adapters.
 ## Building from a source distribution
 
 Prerequisite is Java (JDK 8, 11, 17, 21 or 24)
-and Gradle (version 8.14.4) on your path.
+and Gradle (version 8.14.8) on your path.
 The build compiles the code with JDK 25;
 see [the JDK that compiles Calcite](#the-jdk-that-compiles-calcite).
 
@@ -90,7 +90,7 @@ so `JAVA_HOME` selects the JDK the tests run on.
 
 Gradle finds JDK 25 when it is installed in a standard location,
 or in a directory listed in `org.gradle.java.installations.paths`
-(see [toolchain auto-detection](https://docs.gradle.org/8.14.4/userguide/toolchains.html#sec:auto_detection)).
+(see [toolchain auto-detection](https://docs.gradle.org/8.14.8/userguide/toolchains.html#sec:auto_detection)).
 Otherwise, Gradle downloads it.
 The download works only when Gradle runs on Java 11 or later,
 so if you run Gradle on Java 8, install JDK 25 yourself.
@@ -102,9 +102,7 @@ Cannot find a Java installation on your machine (...) matching: {languageVersion
 
 * `-PjdkBuildVersion=N` (integer, default `25`) selects the major version of
   the JDK that compiles the code.
-  Error Prone 2.5.1 fails on JDK 25 with
-  `IllegalAccessError: class com.google.errorprone.JavacErrorDescriptionListener ... cannot access class com.sun.tools.javac.tree.JCTree$JCCompilationUnit`,
-  so run it and the Checker Framework with `-PjdkBuildVersion=11`, as CI does.
+  CI runs Error Prone and NullAway (`-PenableErrorprone`) with the default, `25`.
 * `-Porg.gradle.java.installations.auto-download=false`, also accepted in
   `gradle.properties`, makes the build fail instead of downloading a JDK.
   The error then ends with `Toolchain auto-provisioning is not enabled.`
@@ -154,11 +152,12 @@ The test suite will run by default when you build, unless you specify
 {% highlight bash %}
 $ ./gradlew assemble # build the artifacts
 $ ./gradlew build -x test # build the artifacts, verify code style, skip tests
-$ ./gradlew check # verify code style, execute tests
-$ ./gradlew test # execute tests
+$ ./gradlew check # verify code style, execute tests (including testModelClassLoading)
+$ ./gradlew test # execute tests (default empty allowlist, finalized by testModelClassLoading)
+$ ./gradlew testModelClassLoading # execute only @Tag("modelClassLoading") tests with per-module allowlists
 $ ./gradlew style # update code formatting (for auto-correctable cases) and verify style
 $ ./gradlew autostyleCheck checkstyleAll # report code style violations
-$ ./gradlew -PenableErrorprone -PjdkBuildVersion=11 classes # verify Java code with Error Prone compiler on JDK 11
+$ ./gradlew -PenableErrorprone classes jmhClasses # verify Java code with Error Prone and NullAway
 {% endhighlight %}
 
 You can use `./gradlew assemble` to build the artifacts and skip all tests and verifications.
@@ -178,6 +177,19 @@ environment, as follows.
 * `-Dcalcite.debug` prints extra debugging information to stdout.
 * `-Dcalcite.test.splunk` enables tests that run against Splunk.
   Splunk must be installed and running.
+* `./gradlew testModelClassLoading` runs tests tagged `@Tag("modelClassLoading")`
+  with a per-module `calcite.model.classes.allowed` allowlist. Default `test`
+  tasks leave `calcite.model.classes.allowed` empty so tests match the
+  production default, and are finalized by `testModelClassLoading` (so
+  `./gradlew test` runs both and `./gradlew build -x test` skips both). Tag
+  any test that loads classes from a model file with `@Tag("modelClassLoading")`
+  and register its module in `modelClassLoadingAllowlist` in `build.gradle.kts`
+  if it is not listed there. When filtering with `--tests`, run tagged tests
+  through `testModelClassLoading --tests ...`, and add `-x testModelClassLoading`
+  to `test --tests ...` to avoid running the whole tagged suite. Passing
+  `-Dcalcite.model.classes.allowed=...` overrides the per-module allowlist on
+  `testModelClassLoading`, `testSlow`, `testHepLargePlanMode`, and
+  `integTest*` tasks without changing default `test` tasks.
 * `./gradlew testSlow` runs tests that take longer to execute. For
   example, there are tests that create virtual TPC-H and TPC-DS schemas
   in-memory and run tests from those benchmarks.
@@ -192,7 +204,9 @@ By default, the build script passes the following `-D...` properties
 * `junit.jupiter.execution.timeout.default`, default: `5 m`
 * `user.language`, default: `TR`
 * `user.country`, default: `tr`
-* `calcite.**` (to enable `calcite.test.db` and others above)
+* `calcite.**` (to enable `calcite.test.db` and others above, except
+  `calcite.model.classes.allowed`, which applies only to tasks that enable
+  model class loading)
 
 ## Running integration tests
 
@@ -237,7 +251,7 @@ Note: test VM should be started before you launch integration tests. Calcite its
 
 Command line:
 
-* Executing regular unit tests (does not require external data): no change. `./gradlew test` or `./gradlew build`.
+* Executing regular unit tests (does not require external data): `./gradlew test` or `./gradlew build`.
 * Executing all tests, for all the DBs: `./gradlew test integTestAll`.
 * Executing just tests for external DBs, excluding unit tests: `./gradlew integTestAll`
 * Executing PostgreSQL JDBC tests: `./gradlew integTestPostgresql`
@@ -245,10 +259,16 @@ Command line:
 
 From within IDE:
 
-* Executing regular unit tests: no change.
-* Executing MongoDB tests: run `MongoAdapterTest.java` with `calcite.integrationTest=true` system property
-* Executing MySQL tests: run `JdbcTest` and `JdbcAdapterTest` with setting `-Dcalcite.test.db=mysql`
-* Executing PostgreSQL tests: run `JdbcTest` and `JdbcAdapterTest` with setting `-Dcalcite.test.db=postgresql`
+* Executing regular unit tests: no change for untagged tests with a direct JUnit runner.
+  If the IDE delegates to Gradle, add `-x testModelClassLoading` to avoid running the whole
+  tagged suite after each run. For tests tagged `@Tag("modelClassLoading")`, run via the
+  Gradle `testModelClassLoading` task (or pass `-Dcalcite.model.classes.allowed=...` when
+  using a direct JUnit runner).
+* Executing MongoDB tests: run `MongoAdapterTest` via `:mongodb:testModelClassLoading`
+  with `-Dcalcite.integrationTest=true` (or pass `-Dcalcite.integrationTest=true` and
+  `-Dcalcite.model.classes.allowed=org.apache.calcite.adapter.mongodb.` in a direct JUnit runner)
+* Executing MySQL tests: run `:core:integTestMysql` (or run `JdbcTest` and `JdbcAdapterTest` with `-Dcalcite.test.db=mysql` and `-Dcalcite.model.classes.allowed=org.apache.calcite.,org.hsqldb.,com.mysql.`)
+* Executing PostgreSQL tests: run `:core:integTestPostgresql` (or run `JdbcTest` and `JdbcAdapterTest` with `-Dcalcite.test.db=postgresql` and `-Dcalcite.model.classes.allowed=org.apache.calcite.,org.hsqldb.,org.postgresql.`)
 
 ### Integration tests technical details
 

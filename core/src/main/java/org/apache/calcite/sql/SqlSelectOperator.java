@@ -21,7 +21,7 @@ import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.apache.calcite.sql.util.SqlVisitor;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -119,7 +119,7 @@ public class SqlSelectOperator extends SqlOperator {
         null);
   }
 
-  @Override public <R> void acceptCall(
+  @Override public <R extends @Nullable Object> void acceptCall(
       SqlVisitor<R> visitor,
       SqlCall call,
       boolean onlyExpressions,
@@ -167,17 +167,7 @@ public class SqlSelectOperator extends SqlOperator {
     if (select.from != null) {
       // Calcite SQL requires FROM but MySQL does not.
       writer.sep("FROM");
-
-      // for FROM clause, use precedence just below join operator to make
-      // sure that an un-joined nested select will be properly
-      // parenthesized
-      final SqlWriter.Frame fromFrame =
-          writer.startList(SqlWriter.FrameTypeEnum.FROM_LIST);
-      select.from.unparse(
-          writer,
-          SqlJoin.COMMA_OPERATOR.getLeftPrec() - 1,
-          SqlJoin.COMMA_OPERATOR.getRightPrec() - 1);
-      writer.endList(fromFrame);
+      SqlUtil.unparseFromClause(writer, select.from);
     }
 
     SqlNode where = select.where;

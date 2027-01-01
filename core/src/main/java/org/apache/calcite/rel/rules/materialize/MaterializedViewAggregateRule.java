@@ -51,6 +51,7 @@ import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.fun.SqlMinMaxAggFunction;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilder.AggCall;
 import org.apache.calcite.util.ImmutableBitSet;
@@ -66,8 +67,8 @@ import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -407,8 +408,12 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
       }
       for (int i = 0; i < queryAggregate.getAggCallList().size(); i++) {
         if (references.get(queryAggregate.getGroupCount() + i)) {
-          for (int inputIdx : queryAggregate.getAggCallList().get(i).getArgList()) {
+          final AggregateCall aggCall = queryAggregate.getAggCallList().get(i);
+          for (int inputIdx : aggCall.getArgList()) {
             indexes.set(inputIdx);
+          }
+          if (aggCall.filterArg >= 0) {
+            indexes.set(aggCall.filterArg);
           }
         }
       }
@@ -420,6 +425,9 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
       for (AggregateCall queryAggCall : queryAggregate.getAggCallList()) {
         for (int inputIdx : queryAggCall.getArgList()) {
           indexes.set(inputIdx);
+        }
+        if (queryAggCall.filterArg >= 0) {
+          indexes.set(queryAggCall.filterArg);
         }
       }
       references = null;
@@ -478,7 +486,8 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
         continue;
       }
       final AggregateCall queryAggCall = ord.e;
-      if (queryAggCall.filterArg >= 0) {
+      if (queryAggCall.distinctKeys != null
+          || queryAggCall.hasCollation()) {
         // Not supported currently
         return null;
       }
@@ -486,13 +495,26 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
       for (int aggCallIdx : queryAggCall.getArgList()) {
         queryAggCallIndexes.add(m.get(aggCallIdx).iterator().next());
       }
+      // The view column already holds the aggregate over the filtered rows,
+      // so a filtered call can only be answered by a view call with the same
+      // filter, and rolling it up needs no filter
+      final Collection<Integer> queryFilterIndexes = queryAggCall.filterArg >= 0
+          ? m.get(queryAggCall.filterArg)
+          : ImmutableList.of();
       for (int j = 0; j < viewAggregate.getAggCallList().size(); j++) {
         AggregateCall viewAggCall = viewAggregate.getAggCallList().get(j);
         if (queryAggCall.getAggregation().getKind() != viewAggCall.getAggregation().getKind()
             || queryAggCall.isDistinct() != viewAggCall.isDistinct()
             || queryAggCall.getArgList().size() != viewAggCall.getArgList().size()
-            || queryAggCall.getType() != viewAggCall.getType()
-            || viewAggCall.filterArg >= 0) {
+            || !SqlTypeUtil.equalSansNullability(rexBuilder.getTypeFactory(),
+                queryAggCall.getType(), viewAggCall.getType())
+            // A NOT NULL view call can answer a nullable query call, but a
+            // nullable view call can hold NULLs a NOT NULL one cannot
+            || viewAggCall.getType().isNullable() && !queryAggCall.getType().isNullable()
+            || (queryAggCall.filterArg >= 0) != (viewAggCall.filterArg >= 0)
+            || viewAggCall.filterArg >= 0
+                && !queryFilterIndexes.contains(viewAggCall.filterArg)
+            || viewAggCall.distinctKeys != null) {
           // Continue
           continue;
         }

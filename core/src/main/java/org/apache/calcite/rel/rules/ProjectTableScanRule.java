@@ -36,6 +36,7 @@ import org.apache.calcite.util.mapping.Mappings;
 import com.google.common.collect.ImmutableList;
 
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -86,6 +87,12 @@ public class ProjectTableScanRule
     return table.unwrap(ProjectableFilterableTable.class) != null;
   }
 
+  @Override public boolean matches(RelOptRuleCall call) {
+    final Project project = call.rel(0);
+    // This rule does not preserve correlation variables; see guideline 6 in RelRule
+    return project.getVariablesSet().isEmpty();
+  }
+
   @Override public void onMatch(RelOptRuleCall call) {
     if (call.rels.length == 2) {
       // the ordinary variant
@@ -107,7 +114,7 @@ public class ProjectTableScanRule
     requireNonNull(table.unwrap(ProjectableFilterableTable.class));
 
     final List<Integer> selectedColumns = new ArrayList<>();
-    final RexVisitorImpl<Void> visitor = new RexVisitorImpl<Void>(true) {
+    final RexVisitorImpl<@Nullable Void> visitor = new RexVisitorImpl<@Nullable Void>(true) {
       @Override public Void visitInputRef(RexInputRef inputRef) {
         if (!selectedColumns.contains(inputRef.getIndex())) {
           selectedColumns.add(inputRef.getIndex());

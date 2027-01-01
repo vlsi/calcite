@@ -48,8 +48,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -187,7 +187,8 @@ public final class AggregateExpandDistinctAggregatesRule
     // call arguments.
     final List<AggregateCall> nonDistinctAggCallsOfIgnoredOptionality =
         nonDistinctAggCalls.stream().filter(aggCall ->
-            aggCall.getAggregation().getDistinctOptionality() == Optionality.IGNORED)
+            aggCall.getAggregation().getDistinctOptionality() == Optionality.IGNORED
+                && aggCall.distinctKeys == null)
             .collect(Collectors.toList());
     // Different with distinctCallArgLists, this list also contains args that come from
     // agg call which can ignore the distinct constraint.
@@ -279,7 +280,7 @@ public final class AggregateExpandDistinctAggregatesRule
       doRewrite(relBuilder, aggregate, n++, argList.left, argList.right, refs);
     }
     // It is assumed doRewrite above replaces nulls in refs
-    @SuppressWarnings("assignment.type.incompatible")
+    @SuppressWarnings("NullAway")
     List<RexInputRef> nonNullRefs = refs;
     relBuilder.project(nonNullRefs, fieldNames);
     call.transformTo(relBuilder.build());
@@ -310,6 +311,9 @@ public final class AggregateExpandDistinctAggregatesRule
     // In this case, we are assuming that there is a single distinct function.
     // So make sure that argLists is of size one.
     checkArgument(argLists.size() == 1);
+    if (aggregate.getAggCallList().stream().anyMatch(c -> c.distinctKeys != null)) {
+      return null;
+    }
 
     // Check if any DISTINCT aggregate has ORDER BY columns not in GROUP BY or args.
     // If so, we cannot safely apply this optimization because it would violate DISTINCT
@@ -706,7 +710,7 @@ public final class AggregateExpandDistinctAggregatesRule
               AggregateCall.create(aggCall.getParserPosition(),
                   SqlStdOperatorTable.MIN, false, aggCall.isApproximate(),
                   aggCall.ignoreNulls(), aggCall.rexList, args, newFilterArg,
-                  aggCall.distinctKeys, remappedCollation, aggregate.hasEmptyGroup(),
+                  null, remappedCollation, aggregate.hasEmptyGroup(),
                   relBuilder.peek(), null, upperAggName);
           upperAggCalls.add(newCall);
           ordinals.add(topGroupCount + upperAggCalls.size() - 1);
@@ -729,7 +733,7 @@ public final class AggregateExpandDistinctAggregatesRule
               AggregateCall.create(aggCall.getParserPosition(), aggCall.getAggregation(), false,
                   aggCall.isApproximate(), aggCall.ignoreNulls(),
                   aggCall.rexList, newArgList, newFilterArg,
-                  aggCall.distinctKeys, remappedCollation,
+                  null, remappedCollation,
                   aggregate.hasEmptyGroup(), relBuilder.peek(), null, upperAggName);
           upperAggCalls.add(newCall);
           ordinals.add(topGroupCount + upperAggCalls.size() - 1);
@@ -990,6 +994,17 @@ public final class AggregateExpandDistinctAggregatesRule
     return relBuilder;
   }
 
+  /** Returns the ordinal of a filter column in the output of
+   * {@link #createSelectDistinct}, or -1 if there is no filter. */
+  private static int remapFilterArg(int filterArg,
+      Map<Integer, Integer> sourceOf) {
+    if (filterArg < 0) {
+      return -1;
+    }
+    return requireNonNull(sourceOf.get(filterArg),
+        () -> "sourceOf.get(" + filterArg + ")");
+  }
+
   /**
    * Converts all distinct aggregate calls to a given set of arguments.
    *
@@ -1103,7 +1118,8 @@ public final class AggregateExpandDistinctAggregatesRule
       final AggregateCall newAggCall =
           AggregateCall.create(aggCall.getParserPosition(), aggCall.getAggregation(), false,
               aggCall.isApproximate(), aggCall.ignoreNulls(), aggCall.rexList,
-              newArgs, -1, aggCall.distinctKeys, remapCollation(aggCall.collation, sourceOf),
+              newArgs, remapFilterArg(filterArg, sourceOf), null,
+              remapCollation(aggCall.collation, sourceOf),
               aggCall.getType(), aggCall.getName());
       assert refs.get(i) == null;
       if (leftFields == null) {
@@ -1172,7 +1188,8 @@ public final class AggregateExpandDistinctAggregatesRule
       // rewrite COUNT(DISTINCT sal) and SUM(DISTINCT sal) but ignore
       // COUNT(DISTINCT gender) or SUM(sal).
       if (!aggCall.isDistinct()
-          && aggCall.getAggregation().getDistinctOptionality() != Optionality.IGNORED) {
+          && (aggCall.getAggregation().getDistinctOptionality() != Optionality.IGNORED
+              || aggCall.distinctKeys != null)) {
         continue;
       }
       if (!aggCall.getArgList().equals(argList)) {
@@ -1191,8 +1208,9 @@ public final class AggregateExpandDistinctAggregatesRule
       final AggregateCall newAggCall =
           AggregateCall.create(aggCall.getParserPosition(), aggCall.getAggregation(), false,
               aggCall.isApproximate(), aggCall.ignoreNulls(),
-              aggCall.rexList, newArgs, -1,
-              aggCall.distinctKeys, remapCollation(aggCall.collation, sourceOf),
+              aggCall.rexList, newArgs,
+              remapFilterArg(aggCall.filterArg, sourceOf),
+              null, remapCollation(aggCall.collation, sourceOf),
               aggCall.getType(), aggCall.getName());
       newAggCalls.set(i, newAggCall);
     }
@@ -1225,6 +1243,25 @@ public final class AggregateExpandDistinctAggregatesRule
    * <p>The <code>sourceOf</code> map is populated with the source of each
    * column; in this case sourceOf.get(0) = 0, and sourceOf.get(1) = 2.
    *
+   * <p>If {@code filterArg} is not -1, the filter column is also projected,
+   * and the caller applies the filter to the distinct rows. For example,
+   * given
+   *
+   * <blockquote>
+   * <pre>select f0, count(distinct f1) filter (where f2)
+   * from t group by f0</pre>
+   * </blockquote>
+   *
+   * <p>returns
+   *
+   * <blockquote>
+   * <pre>select distinct f0, f1, f2 from t</pre>
+   * </blockquote>
+   *
+   * <p>and the caller computes {@code count(f1) filter (where f2)} on these
+   * rows. The values of {@code f1} do not change, thus the type of each
+   * aggregate call does not change.
+   *
    * @param relBuilder Relational expression builder
    * @param aggregate Aggregate relational expression
    * @param argList   Ordinals of columns to make distinct
@@ -1246,33 +1283,15 @@ public final class AggregateExpandDistinctAggregatesRule
       RexInputRef.add2(projects, i, childFields);
     }
     for (Integer arg : argList) {
-      if (filterArg >= 0) {
-        // Implement
-        //   agg(DISTINCT arg) FILTER $f
-        // by generating
-        //   SELECT DISTINCT ... CASE WHEN $f THEN arg ELSE NULL END AS arg
-        // and then applying
-        //   agg(arg)
-        // as usual.
-        //
-        // It works except for (rare) agg functions that need to see null
-        // values.
-        final RexBuilder rexBuilder = aggregate.getCluster().getRexBuilder();
-        final RexInputRef filterRef = RexInputRef.of(filterArg, childFields);
-        final Pair<RexNode, String> argRef = RexInputRef.of2(arg, childFields);
-        RexNode condition =
-            rexBuilder.makeCall(SqlStdOperatorTable.CASE, filterRef,
-                argRef.left,
-                rexBuilder.makeNullLiteral(argRef.left.getType()));
-        sourceOf.put(arg, projects.size());
-        projects.add(condition, "i$" + argRef.right);
-        continue;
-      }
       if (sourceOf.get(arg) != null) {
         continue;
       }
       sourceOf.put(arg, projects.size());
       RexInputRef.add2(projects, arg, childFields);
+    }
+    if (filterArg >= 0 && sourceOf.get(filterArg) == null) {
+      sourceOf.put(filterArg, projects.size());
+      RexInputRef.add2(projects, filterArg, childFields);
     }
 
     // Also project ORDER BY columns from WITHIN GROUP for DISTINCT agg calls.

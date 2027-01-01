@@ -22,6 +22,7 @@ import org.apache.calcite.jdbc.CalciteConnection;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Linq4j;
 import org.apache.calcite.linq4j.tree.Primitive;
+import org.apache.calcite.linq4j.tree.Types;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.ScannableTable;
@@ -36,8 +37,11 @@ import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.calcite.util.Smalls;
 import org.apache.calcite.util.TestUtil;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import com.google.common.collect.ImmutableList;
+
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -46,6 +50,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -122,6 +127,41 @@ class TableFunctionTest {
       ResultSet resultSet = connection.createStatement().executeQuery(sql);
       assertThat(CalciteAssert.toString(resultSet),
           equalTo("N=4; C=abcd\n"));
+    }
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-7845">[CALCITE-7845]
+   * Fix UDF/UDTF overload resolution with generic parameter types</a>. */
+  @Test void testTableFunctionOverloadedWithObject() {
+    final ImmutableList<Class<?>> types =
+        ImmutableList.of(Object.class, String.class, Timestamp.class);
+    for (List<Class<?>> order : ImmutableList.of(types, types.reverse())) {
+      final CalciteAssert.AssertThat with = CalciteAssert.that().with(connection -> {
+        final SchemaPlus schema = connection.unwrap(CalciteConnection.class).getRootSchema()
+            .add("s", new AbstractSchema());
+        for (Class<?> type : order) {
+          schema.add(
+              "F", TableFunctionImpl.create(
+              Types.lookupMethod(Smalls.GenericOverloadFunction.class,
+                  "table", String.class, type)));
+        }
+        return connection;
+      });
+      with.query("select count(*) from table(\"s\".f('x', 'text'))").returnsValue("1");
+      with.query("select count(*) from table(\"s\".f('x', localtimestamp))")
+          .returnsValue("2");
+      with.query("select count(*) from table(\"s\".f('x', true))").returnsValue("3");
+      with.query("select count(*) from table(\"s\".f('x', cast(null as timestamp)))")
+          .returnsValue("2");
+      with.query("select count(*) from table(\"s\".f(\n"
+          + "\"value\" => localtimestamp, \"label\" => 'x'))")
+          .returnsValue("2");
+      with.query("select count(*) from table(\"s\".f('x', cast(? as timestamp)))")
+          .consumesPreparedStatement(
+              p -> p.setTimestamp(1,
+              Timestamp.valueOf("2024-01-02 03:04:05")))
+          .returnsValue("2");
     }
   }
 
@@ -463,6 +503,7 @@ class TableFunctionTest {
   /** Tests a query with a table function in the FROM clause.
    *
    * @see Smalls#multiplicationTable */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction() {
     final String q = "select *\n"
         + "from table(\"s\".\"multiplication\"(2, 3, 100))\n";
@@ -473,6 +514,7 @@ class TableFunctionTest {
             "row_name=row 2; c1=103; c2=106");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithScalarQueryLiteralAndColumnArguments() {
     final String sql = "select d.n as outer_value,\n"
         + "  f.\"scalar_value\" as scalar_value,\n"
@@ -487,6 +529,7 @@ class TableFunctionTest {
             "OUTER_VALUE=200; SCALAR_VALUE=10; LITERAL_VALUE=20; COLUMN_VALUE=200");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithScalarQueriesAndColumnArguments() {
     final String sql = "select d.n as outer_value,\n"
         + "  f.\"scalar_value\" as scalar_value,\n"
@@ -501,6 +544,7 @@ class TableFunctionTest {
             "OUTER_VALUE=200; SCALAR_VALUE=10; LITERAL_VALUE=20; COLUMN_VALUE=200");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithScalarQueryAndLiteralArguments() {
     final String sql = "select f.\"scalar_value\" as scalar_value,\n"
         + "  f.\"literal_value\" as literal_value\n"
@@ -510,6 +554,7 @@ class TableFunctionTest {
         .returnsUnordered("SCALAR_VALUE=10; LITERAL_VALUE=20");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithEmptyScalarQuery() {
     final String sql = "select f.\"scalar_value\" as scalar_value,\n"
         + "  f.\"literal_value\" as literal_value\n"
@@ -519,6 +564,7 @@ class TableFunctionTest {
         .returnsUnordered("SCALAR_VALUE=null; LITERAL_VALUE=20");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithMultiRowScalarQuery() {
     final String sql = "select *\n"
         + "from table(\"s\".\"scalar_query_arguments_without_column\"(\n"
@@ -527,6 +573,7 @@ class TableFunctionTest {
         .throws_("more than one value in agg SINGLE_VALUE");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithCorrelatedScalarQueryAndLiteralArguments() {
     final String sql = "select d.n as outer_value,\n"
         + "  f.\"scalar_value\" as scalar_value,\n"
@@ -540,6 +587,7 @@ class TableFunctionTest {
             "OUTER_VALUE=200; SCALAR_VALUE=201; LITERAL_VALUE=20");
   }
 
+  @Tag("modelClassLoading")
   @Test void
       testTableFunctionWithCorrelatedScalarQueryLiteralAndColumnArguments() {
     final String sql = "select d.n as outer_value,\n"
@@ -555,6 +603,7 @@ class TableFunctionTest {
             "OUTER_VALUE=200; SCALAR_VALUE=201; LITERAL_VALUE=20; COLUMN_VALUE=200");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithScalarQueryExpressionLiteralAndColumnArguments() {
     final String sql = "select d.n as outer_value,\n"
         + "  f.\"scalar_value\" as scalar_value,\n"
@@ -569,6 +618,7 @@ class TableFunctionTest {
             "OUTER_VALUE=200; SCALAR_VALUE=10; LITERAL_VALUE=20; COLUMN_VALUE=200");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithScalarQueryExpressionAndLiteralArguments() {
     final String sql = "select f.\"scalar_value\" as scalar_value,\n"
         + "  f.\"literal_value\" as literal_value\n"
@@ -578,6 +628,7 @@ class TableFunctionTest {
         .returnsUnordered("SCALAR_VALUE=10; LITERAL_VALUE=20");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithRowScalarQueryLiteralAndColumnArguments() {
     final String sql = "select d.n as outer_value,\n"
         + "  f.\"row_value_0\" as row_value_0,\n"
@@ -595,6 +646,7 @@ class TableFunctionTest {
                 + "LITERAL_VALUE=20; COLUMN_VALUE=200");
   }
 
+  @Tag("modelClassLoading")
   @Test void testTableFunctionWithRowScalarQueryAndLiteralArguments() {
     final String sql = "select f.\"row_value_0\" as row_value_0,\n"
         + "  f.\"row_value_1\" as row_value_1,\n"
@@ -611,6 +663,7 @@ class TableFunctionTest {
    * clause but getting the case wrong.
    *
    * @see Smalls#multiplicationTable */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction2() {
     final String q = "select c1\n"
         + "from table(\"s\".\"multiplication\"(2, 3, 100))\n"
@@ -623,6 +676,7 @@ class TableFunctionTest {
    * referencing columns in the WHERE clause.
    *
    * @see Smalls#multiplicationTable */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction3() {
     final String q = "select \"c1\"\n"
         + "from table(\"s\".\"multiplication\"(2, 3, 100))\n"
@@ -632,6 +686,7 @@ class TableFunctionTest {
 
   /** As {@link #testUserDefinedTableFunction3()}, but provides a character
    * literal argument for an integer parameter. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction4() {
     final String q = "select \"c1\"\n"
         + "from table(\"s\".\"multiplication\"('2', 3, 100))\n"
@@ -639,6 +694,7 @@ class TableFunctionTest {
     with().query(q).returnsUnordered("c1=103");
   }
 
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction5() {
     final String q = "select *\n"
         + "from table(\"s\".\"multiplication\"(3, 100))\n"
@@ -648,6 +704,7 @@ class TableFunctionTest {
     with().query(q).throws_(e);
   }
 
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction6() {
     final String q = "select *\n"
         + "from table(\"s\".\"fibonacci\"())";
@@ -667,6 +724,7 @@ class TableFunctionTest {
         });
   }
 
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction7() {
     final String q = "select *\n"
         + "from table(\"s\".\"fibonacci2\"(20))\n"
@@ -674,6 +732,7 @@ class TableFunctionTest {
     with().query(q).returnsUnordered("N=13", "N=8");
   }
 
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction8() {
     final String q = "select count(*) as c\n"
         + "from table(\"s\".\"fibonacci2\"(20))";
@@ -684,6 +743,7 @@ class TableFunctionTest {
    * <a href="https://issues.apache.org/jira/browse/CALCITE-3364">[CALCITE-3364]
    * Can't group table function result due to a type cast error if table function
    * returns a row with a single value</a>. */
+  @Tag("modelClassLoading")
   @Test void testUserDefinedTableFunction9() {
     final String q = "select \"N\" + 1 as c\n"
         + "from table(\"s\".\"fibonacci2\"(3))\n"
@@ -693,6 +753,7 @@ class TableFunctionTest {
         "C=4");
   }
 
+  @Tag("modelClassLoading")
   @Test void testCrossApply() {
     final String q1 = "select *\n"
         + "from (values 2, 5) as t (c)\n"
@@ -719,6 +780,7 @@ class TableFunctionTest {
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-2004">[CALCITE-2004]
    * Wrong plan generated for left outer apply with table function</a>. */
+  @Tag("modelClassLoading")
   @Test void testLeftOuterApply() {
     final String sql = "select *\n"
         + "from (values 4) as t (c)\n"
@@ -728,6 +790,41 @@ class TableFunctionTest {
             SqlConformanceEnum.LENIENT)
         .query(sql)
         .returnsUnordered("C=4; N=null");
+  }
+
+  /** Test case for
+   * <a href="https://issues.apache.org/jira/browse/CALCITE-4611">[CALCITE-4611]
+   * Ambiguous column exception occurred when a table function has same column
+   * name in its input and output column list</a>.
+   *
+   * <p>The argument {@code n} refers to the left item's column N; it must not
+   * be resolved against the table function's own output columns, which are
+   * also named N via the alias. */
+  @Test void testLateralTableFunctionWithSameColumnNameInInputAndOutput()
+      throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:calcite:")) {
+      CalciteConnection calciteConnection =
+          connection.unwrap(CalciteConnection.class);
+      SchemaPlus rootSchema = calciteConnection.getRootSchema();
+      SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
+      final TableFunction table =
+          TableFunctionImpl.create(Smalls.GENERATE_STRINGS_METHOD);
+      schema.add("GenerateStrings", table);
+
+      final String sql = "select t.*\n"
+          + "from (values 5, 3) as d(n),\n"
+          + "  lateral table(\"s\".\"GenerateStrings\"(n)) as t(n, c)";
+      ResultSet resultSet = connection.createStatement().executeQuery(sql);
+      final String expected = "N=0; C=\n"
+          + "N=1; C=a\n"
+          + "N=2; C=ab\n"
+          + "N=3; C=abc\n"
+          + "N=4; C=abcd\n"
+          + "N=0; C=\n"
+          + "N=1; C=a\n"
+          + "N=2; C=ab\n";
+      assertThat(CalciteAssert.toString(resultSet), equalTo(expected));
+    }
   }
 
   /** Test case for

@@ -23,6 +23,7 @@ import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlOperatorBinding;
 import org.apache.calcite.sql.SqlSplittableAggFunction;
 import org.apache.calcite.sql.SqlSyntax;
 import org.apache.calcite.sql.type.OperandTypes;
@@ -35,7 +36,7 @@ import org.apache.calcite.util.Optionality;
 
 import com.google.common.collect.ImmutableList;
 
-import org.checkerframework.checker.nullness.qual.Nullable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 
@@ -66,6 +67,11 @@ public class SqlCountAggFunction extends SqlAggFunction {
     return SqlSyntax.FUNCTION_STAR;
   }
 
+  @Override public boolean isOrderIndependent(SqlOperatorBinding call) {
+    // APPROX_COUNT_DISTINCT also uses this class and has kind COUNT.
+    return this == SqlStdOperatorTable.COUNT;
+  }
+
   @SuppressWarnings("deprecation")
   @Override public List<RelDataType> getParameterTypes(RelDataTypeFactory typeFactory) {
     return ImmutableList.of(
@@ -91,7 +97,7 @@ public class SqlCountAggFunction extends SqlAggFunction {
     return super.deriveType(validator, scope, call);
   }
 
-  @Override public <T extends Object> @Nullable T unwrap(Class<T> clazz) {
+  @Override public <T> @Nullable T unwrap(Class<T> clazz) {
     if (clazz.isInstance(SqlSplittableAggFunction.CountSplitter.INSTANCE)) {
       return clazz.cast(SqlSplittableAggFunction.CountSplitter.INSTANCE);
     }
