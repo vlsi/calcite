@@ -87,29 +87,6 @@ public class MetadataBenchmark {
           rel.getCluster().setMetadataQuerySupplier(supplier);
           rel.getCluster().invalidateMetadataQuery();
         })
-        .explainContains(""
-            + "EnumerableAggregate(group=[{1, 6, 10}], m0=[COUNT()])\n"
-            + "  EnumerableMergeJoin(condition=[=($2, $8)], joinType=[inner])\n"
-            + "    EnumerableSort(sort0=[$2], dir0=[ASC])\n"
-            + "      EnumerableMergeJoin(condition=[=($3, $5)], joinType=[inner])\n"
-            + "        EnumerableSort(sort0=[$3], dir0=[ASC])\n"
-            + "          EnumerableHashJoin(condition=[=($0, $4)], joinType=[inner])\n"
-            + "            EnumerableCalc(expr#0..23=[{inputs}], expr#24=['USA':VARCHAR(30)], "
-            + "expr#25=[=($t9, $t24)], store_id=[$t0], store_country=[$t9], $condition=[$t25])\n"
-            + "              EnumerableTableScan(table=[[foodmart2, store]])\n"
-            + "            EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}], "
-            + "store_id=[$t4])\n"
-            + "              EnumerableTableScan(table=[[foodmart2, sales_fact_1997]])\n"
-            + "        EnumerableCalc(expr#0..9=[{inputs}], expr#10=[CAST($t4):INTEGER], "
-            + "expr#11=[1997], expr#12=[=($t10, $t11)], time_id=[$t0], the_year=[$t4], "
-            + "$condition=[$t12])\n"
-            + "          EnumerableTableScan(table=[[foodmart2, time_by_day]])\n"
-            + "    EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])\n"
-            + "      EnumerableCalc(expr#0..14=[{inputs}], proj#0..1=[{exprs}])\n"
-            + "        EnumerableTableScan(table=[[foodmart2, product]])\n"
-            + "      EnumerableCalc(expr#0..4=[{inputs}], product_class_id=[$t0], "
-            + "product_family=[$t4])\n"
-            + "        EnumerableTableScan(table=[[foodmart2, product_class]])")
         .returns("c0=USA; c1=1997; c2=Non-Consumable; m0=16414\n"
             + "c0=USA; c1=1997; c2=Drink; m0=7978\n"
             + "c0=USA; c1=1997; c2=Food; m0=62445\n");

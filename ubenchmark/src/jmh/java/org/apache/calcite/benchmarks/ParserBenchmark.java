@@ -112,7 +112,6 @@ public class ParserBenchmark {
     Options opt = new OptionsBuilder()
         .include(ParserBenchmark.class.getSimpleName())
         .addProfiler(GCProfiler.class)
-        .addProfiler(FlightRecorderProfiler.class)
         .detectJvmArgs()
         .build();
 

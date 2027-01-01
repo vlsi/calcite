@@ -175,7 +175,7 @@ public class RelNodeConversionBenchmark {
     int columnLength;
     SqlNode sqlNode;
 
-    @Setup(Level.Iteration)
+    @Setup(Level.Invocation)
     public void setUp() {
       super.setup(length, columnLength);
       try {
@@ -186,7 +186,10 @@ public class RelNodeConversionBenchmark {
     }
 
     public RelNode convertToRel() throws Exception {
-      return p.rel(sqlNode).project();
+      RelNode rel = p.rel(sqlNode).project();
+      p.close();
+      p.reset();
+      return rel;
     }
   }
 
@@ -199,7 +202,6 @@ public class RelNodeConversionBenchmark {
     Options opt = new OptionsBuilder()
         .include(RelNodeConversionBenchmark.class.getSimpleName())
         .addProfiler(GCProfiler.class)
-        .addProfiler(FlightRecorderProfiler.class)
         .detectJvmArgs()
         .build();
 
