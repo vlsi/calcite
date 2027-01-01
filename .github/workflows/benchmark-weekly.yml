@@ -1,0 +1,221 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to you under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Weekly longitudinal benchmark suite and NullAway/ErrorProne compile-time
+# tracking workflow. Runs every Sunday at 03:00 UTC on main, or on demand.
+
+name: Weekly Benchmarks & Compile Time
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  _JAVA_OPTIONS: '-XX:GCTimeLimit=90 -XX:GCHeapFreeLimit=35'
+  GUAVA_MAX: '33.4.8-jre'
+
+jobs:
+  jmh-weekly:
+    name: 'Weekly JMH Benchmark Suite'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      # Gradle 8.14 runs on JDK 21 while javac compiles with JDK 25 (matching main.yml).
+      - name: 'Set up JDK 25 for compilation and JDK 21 for Gradle/runtime'
+        uses: actions/setup-java@v6
+        with:
+          java-version: |
+            25
+            21
+          distribution: 'zulu'
+
+      - uses: burrunan/gradle-cache-action@v3
+        name: 'Run :ubenchmark:jmhWeekly'
+        with:
+          job-id: benchmark-weekly
+          remote-build-cache-proxy-enabled: false
+          arguments: --no-daemon :ubenchmark:jmhWeekly
+          properties: |
+            org.gradle.java.installations.auto-download=false
+
+      - name: 'Summarize weekly JMH results'
+        run: |
+          set -euo pipefail
+          node .github/scripts/compare-jmh.mjs \
+            --summary ubenchmark/build/results/jmh/weekly-results.json \
+            --title "Weekly JMH Benchmark Suite (${GITHUB_SHA:0:9})" \
+            --markdown-out /tmp/weekly-summary.md
+          cat /tmp/weekly-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 'Upload weekly JMH results'
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jmh-weekly-results
+          path: |
+            ubenchmark/build/results/jmh/weekly-results.json
+            /tmp/weekly-summary.md
+          if-no-files-found: warn
+          retention-days: 90
+
+  compile-time-nullaway:
+    name: 'Compile Time (Plain javac vs ErrorProne + NullAway)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: 'Set up JDK 25 for compilation and JDK 21 for Gradle/runtime'
+        uses: actions/setup-java@v6
+        with:
+          java-version: |
+            25
+            21
+          distribution: 'zulu'
+
+      # Warm dependencies, javacc/fmpp generation, and upstream modules so the
+      # measured `:core:compileJava --rerun` runs isolate Java compilation only.
+      - uses: burrunan/gradle-cache-action@v3
+        name: 'Warm dependencies and upstream tasks'
+        with:
+          job-id: compile-time-nullaway
+          remote-build-cache-proxy-enabled: false
+          arguments: --no-daemon -Pguava.version=${{ env.GUAVA_MAX }} -PenableErrorprone :core:compileJava
+          properties: |
+            org.gradle.java.installations.auto-download=false
+
+      - name: 'Measure clean :core:compileJava wall time (plain vs ErrorProne + NullAway)'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/compile-metrics
+
+          measure_compile() {
+            local key="$1"
+            shift
+            local start_ns end_ns elapsed_ms
+            start_ns="$(date +%s%N)"
+            "$@"
+            end_ns="$(date +%s%N)"
+            elapsed_ms="$(( (end_ns - start_ns) / 1000000 ))"
+            echo "${key}_ms=${elapsed_ms}" >> /tmp/compile-metrics/metrics.env
+          }
+
+          # Run two interleaved pairs using `--rerun` on `:core:compileJava` alone.
+          # Pre-compile `:linq4j:compileJava` with the exact same flags before each
+          # sample so `:annotations` and `:linq4j` are UP-TO-DATE when switching
+          # between plain javac and ErrorProne + NullAway.
+          for sample in 1 2; do
+            ./gradlew :linq4j:compileJava --no-build-cache --no-daemon \
+              -Pguava.version="$GUAVA_MAX" \
+              -Porg.gradle.java.installations.auto-download=false
+            measure_compile "plain_${sample}" \
+              ./gradlew :core:compileJava --rerun --no-build-cache --no-daemon \
+              -Pguava.version="$GUAVA_MAX" \
+              -Porg.gradle.java.installations.auto-download=false
+
+            ./gradlew :linq4j:compileJava --no-build-cache --no-daemon \
+              -PenableErrorprone \
+              -Pguava.version="$GUAVA_MAX" \
+              -Porg.gradle.java.installations.auto-download=false
+            measure_compile "errorprone_${sample}" \
+              ./gradlew :core:compileJava --rerun --no-build-cache --no-daemon \
+              -PenableErrorprone \
+              -Pguava.version="$GUAVA_MAX" \
+              -Porg.gradle.java.installations.auto-download=false
+          done
+
+          # shellcheck source=/dev/null
+          source /tmp/compile-metrics/metrics.env
+
+          PLAIN_1_MS="$plain_1_ms" \
+          PLAIN_2_MS="$plain_2_ms" \
+          EP_1_MS="$errorprone_1_ms" \
+          EP_2_MS="$errorprone_2_ms" \
+          node -e '
+            const fs = require("node:fs");
+            const plainSamples = [Number(process.env.PLAIN_1_MS), Number(process.env.PLAIN_2_MS)];
+            const epSamples = [Number(process.env.EP_1_MS), Number(process.env.EP_2_MS)];
+            const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+            const plainAvgMs = Math.round(avg(plainSamples));
+            const epAvgMs = Math.round(avg(epSamples));
+            const wallDeltaMs = epAvgMs - plainAvgMs;
+            const overheadPct = plainAvgMs > 0 ? (wallDeltaMs / plainAvgMs) * 100 : 0;
+
+            const fmtSigned = (val, digits, suffix) =>
+              `${val >= 0 ? "+" : ""}${val.toFixed(digits)}${suffix}`;
+
+            const record = {
+              timestamp: new Date().toISOString(),
+              commit: process.env.GITHUB_SHA,
+              guavaVersion: process.env.GUAVA_MAX,
+              task: ":core:compileJava --rerun --no-build-cache --no-daemon",
+              plainJavac: {
+                samplesMs: plainSamples,
+                meanWallMs: plainAvgMs,
+                meanWallSeconds: Number((plainAvgMs / 1000).toFixed(2)),
+              },
+              errorProneNullAway: {
+                samplesMs: epSamples,
+                meanWallMs: epAvgMs,
+                meanWallSeconds: Number((epAvgMs / 1000).toFixed(2)),
+              },
+              overhead: {
+                wallDeltaMs,
+                wallDeltaSeconds: Number((wallDeltaMs / 1000).toFixed(2)),
+                wallOverheadPct: Number(overheadPct.toFixed(1)),
+              },
+            };
+
+            fs.writeFileSync("/tmp/compile-metrics/compile-time-nullaway.json",
+              JSON.stringify(record, null, 2) + "\n", "utf8");
+
+            const md = [
+              "## `:core:compileJava` Compile Time (Plain `javac` vs Error Prone + NullAway)",
+              "",
+              `Commit: \`${(process.env.GITHUB_SHA || "").slice(0, 9)}\` · Guava \`${process.env.GUAVA_MAX}\` · 2 interleaved \`--rerun --no-build-cache --no-daemon\` samples`,
+              "",
+              "| Mode | Sample 1 (s) | Sample 2 (s) | Mean Wall Time (s) |",
+              "| --- | ---: | ---: | ---: |",
+              `| Plain \`javac\` | ${(plainSamples[0] / 1000).toFixed(2)} | ${(plainSamples[1] / 1000).toFixed(2)} | ${record.plainJavac.meanWallSeconds.toFixed(2)} |`,
+              `| Error Prone + NullAway | ${(epSamples[0] / 1000).toFixed(2)} | ${(epSamples[1] / 1000).toFixed(2)} | ${record.errorProneNullAway.meanWallSeconds.toFixed(2)} |`,
+              `| **Overhead** | ${fmtSigned((epSamples[0] - plainSamples[0]) / 1000, 2, "s")} | ${fmtSigned((epSamples[1] - plainSamples[1]) / 1000, 2, "s")} | **${fmtSigned(record.overhead.wallDeltaSeconds, 2, "s")} (${fmtSigned(record.overhead.wallOverheadPct, 1, "%")})** |`,
+              "",
+            ].join("\n");
+
+            fs.writeFileSync("/tmp/compile-metrics/compile-time-summary.md", md, "utf8");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md, "utf8");
+            process.stdout.write(md);
+          '
+
+      - name: 'Upload compile-time metrics artifact'
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-time-nullaway-metrics
+          path: |
+            /tmp/compile-metrics/compile-time-nullaway.json
+            /tmp/compile-metrics/compile-time-summary.md
+          if-no-files-found: warn
+          retention-days: 90

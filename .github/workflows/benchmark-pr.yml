@@ -1,0 +1,306 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to you under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Paired A/B JMH benchmark workflow for pull requests.
+# Triggered when the `benchmark` label is applied to a PR, or manually via
+# workflow_dispatch. Both base (merge-base) and head jars are built and run
+# back-to-back on the same runner so allocation (gc.alloc.rate.norm) and
+# wall-clock deltas are directly comparable.
+
+name: PR Benchmark (Paired A/B)
+
+on:
+  pull_request:
+    types: [labeled]
+    branches:
+      - '*'
+  workflow_dispatch:
+    inputs:
+      includes:
+        description: 'Optional JMH include regex(es), comma-separated (defaults to curated PR suite)'
+        required: false
+        default: ''
+      base_ref:
+        description: 'Optional git base ref to compare against (defaults to PR merge-base or origin/main)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  _JAVA_OPTIONS: '-XX:GCTimeLimit=90 -XX:GCHeapFreeLimit=35'
+
+jobs:
+  benchmark-ab:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark'
+    name: 'Paired A/B JMH Benchmark'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Job-level concurrency ensures unrelated label events on the same PR do not
+    # cancel an in-flight benchmark run.
+    concurrency:
+      group: benchmark-pr-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Gradle 8.14 runs on JDK 21 while javac compiles with JDK 25 (matching main.yml).
+      - name: 'Set up JDK 25 for compilation and JDK 21 for Gradle/runtime'
+        uses: actions/setup-java@v6
+        with:
+          java-version: |
+            25
+            21
+          distribution: 'zulu'
+
+      - name: 'Resolve base and head revisions'
+        id: refs
+        env:
+          INPUT_BASE_REF: ${{ github.event.inputs.base_ref }}
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ -n "$INPUT_BASE_REF" ]; then
+            git fetch --no-tags origin "$INPUT_BASE_REF" || true
+            BASE_SHA="$(git rev-parse --verify "origin/$INPUT_BASE_REF" 2>/dev/null || git rev-parse --verify "$INPUT_BASE_REF")"
+            BASE_LABEL="$INPUT_BASE_REF (${BASE_SHA:0:9})"
+          elif [ -n "$PR_BASE_REF" ]; then
+            git fetch --no-tags origin "$PR_BASE_REF"
+            BASE_SHA="$(git merge-base "origin/$PR_BASE_REF" HEAD)"
+            BASE_LABEL="merge-base origin/$PR_BASE_REF (${BASE_SHA:0:9})"
+          else
+            git fetch --no-tags origin main
+            BASE_SHA="$(git merge-base origin/main HEAD)"
+            if [ "$BASE_SHA" = "$HEAD_SHA" ]; then
+              BASE_SHA="$(git rev-parse HEAD~1)"
+              BASE_LABEL="HEAD~1 (${BASE_SHA:0:9})"
+            else
+              BASE_LABEL="merge-base origin/main (${BASE_SHA:0:9})"
+            fi
+          fi
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_label=${HEAD_SHA:0:9}" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "base_label=$BASE_LABEL" >> "$GITHUB_OUTPUT"
+          cp .github/scripts/compare-jmh.mjs /tmp/compare-jmh.mjs
+
+      - uses: burrunan/gradle-cache-action@v3
+        name: 'Build head :ubenchmark:jmhJar'
+        with:
+          job-id: benchmark-pr
+          remote-build-cache-proxy-enabled: false
+          arguments: --no-daemon :ubenchmark:jmhJar
+          properties: |
+            org.gradle.java.installations.auto-download=false
+
+      - name: 'Stage head JMH jar and checkout base'
+        env:
+          BASE_SHA: ${{ steps.refs.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          HEAD_JARS=(ubenchmark/build/libs/*-jmh.jar)
+          cp "${HEAD_JARS[0]}" /tmp/head-jmh.jar
+          # Clear libs before building base so version bumps do not leave stale jars.
+          rm -rf ubenchmark/build/libs
+          git checkout --force "$BASE_SHA"
+
+      - uses: burrunan/gradle-cache-action@v3
+        name: 'Build base :ubenchmark:jmhJar'
+        with:
+          job-id: benchmark-pr
+          remote-build-cache-proxy-enabled: false
+          arguments: --no-daemon :ubenchmark:jmhJar
+          properties: |
+            org.gradle.java.installations.auto-download=false
+
+      - name: 'Stage base JMH jar and restore head'
+        env:
+          HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          BASE_JARS=(ubenchmark/build/libs/*-jmh.jar)
+          cp "${BASE_JARS[0]}" /tmp/base-jmh.jar
+          git checkout --force "$HEAD_SHA"
+
+      - name: 'Run paired A/B JMH benchmarks'
+        id: run_jmh
+        env:
+          INPUT_INCLUDES: ${{ github.event.inputs.includes }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/jmh-results
+
+          COMMON_JMH_ARGS=(
+            -f 1
+            -wi 3 -w 1s
+            -i 5 -r 1s
+            -prof gc
+            -rf json
+            -p length=1000
+            -p comments=true
+            -p stackDepth=0
+            -p parser=core,babel
+            -p columnLength=100
+            -p query=FILTER_PROJECT,JOIN5,MIXED_DEEP
+            -p ruleCollections=5
+            -p rulesPerCollection=10
+            -p firingPercent=50
+            -p unionNum=100
+            -p matchOrder=ARBITRARY
+            -p setOp=UNION
+            -p nodeCount=100
+            -p duplicatePercent=50
+            -p topN=500
+            -p queries=10
+            -p joins=1
+            -p whereClauseDisjunctions=10
+            -p cacheSize=100
+          )
+
+          INCLUDES=()
+          if [ -n "$INPUT_INCLUDES" ]; then
+            IFS=',' read -r -a RAW_INCLUDES <<< "$INPUT_INCLUDES"
+            for item in "${RAW_INCLUDES[@]}"; do
+              trimmed="${item#"${item%%[![:space:]]*}"}"
+              trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+              if [ -n "$trimmed" ]; then
+                INCLUDES+=("$trimmed")
+              fi
+            done
+          else
+            INCLUDES=(
+              'ParserBenchmark\.(parseCached|parseNonCached)'
+              'ParserInstantiationBenchmark\.instantiateParser'
+              'RelNodeConversionBenchmark\.convertToRel'
+              'HepQueryVarietyBenchmark\.plan'
+              'LargePlanBenchmark\.testLargeUnionPlan'
+              'SetOpDigestBenchmark\.dedupOnInsert'
+              'TypeDigestBenchmark\.testEquals'
+              'CodeGenerationBenchmark\.getBindableWithCache'
+              'StatementTest\.(prepareBindExecute|bindExecute)'
+              'DefaultDirectedGraphBenchmark\.(getInwardEdgesBenchmark|removeAllVertices50Benchmark)'
+            )
+          fi
+
+          # Tolerate base-jar missing/failing benchmarks (e.g. head-only benchmarks
+          # or bugs fixed by this PR) so head still runs and results are compared.
+          BASE_LIST_OUT="$("$JAVA_HOME/bin/java" -jar /tmp/base-jmh.jar -l "${INCLUDES[@]}" 2>&1 || true)"
+          BASE_MATCHES="$(printf '%s\n' "$BASE_LIST_OUT" | grep -v '^Benchmarks:' | grep -c '\.' || true)"
+          BASE_NOTE=""
+
+          if [ "$BASE_MATCHES" -eq 0 ]; then
+            echo "No matching benchmarks in base jar; recording empty baseline []."
+            echo '[]' > /tmp/jmh-results/base.json
+            BASE_NOTE="Base jar had no benchmarks matching the requested include pattern(s); head results are listed as added."
+          else
+            echo "Running base JMH jar ($BASE_MATCHES matching benchmark(s), -foe false)..."
+            if ! "$JAVA_HOME/bin/java" -jar /tmp/base-jmh.jar \
+              "${COMMON_JMH_ARGS[@]}" \
+              -foe false \
+              -rff /tmp/jmh-results/base.json \
+              "${INCLUDES[@]}"; then
+              echo "::warning::Base JMH run exited non-zero; continuing with head run."
+              BASE_NOTE="Base JMH run encountered errors on one or more benchmarks; partial baseline results were compared where available."
+            fi
+            if [ ! -s /tmp/jmh-results/base.json ]; then
+              echo '[]' > /tmp/jmh-results/base.json
+            fi
+          fi
+          echo "base_note=$BASE_NOTE" >> "$GITHUB_OUTPUT"
+
+          echo "Running head JMH jar (-foe true)..."
+          "$JAVA_HOME/bin/java" -jar /tmp/head-jmh.jar \
+            "${COMMON_JMH_ARGS[@]}" \
+            -foe true \
+            -rff /tmp/jmh-results/head.json \
+            "${INCLUDES[@]}"
+
+      - name: 'Compare JMH results and write step summary'
+        env:
+          BASE_LABEL: ${{ steps.refs.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.refs.outputs.head_label }}
+          BASE_NOTE: ${{ steps.run_jmh.outputs.base_note }}
+        run: |
+          set -euo pipefail
+          node /tmp/compare-jmh.mjs \
+            /tmp/jmh-results/base.json \
+            /tmp/jmh-results/head.json \
+            --base-ref "$BASE_LABEL" \
+            --head-ref "$HEAD_LABEL" \
+            --markdown-out /tmp/jmh-results/report.md
+          if [ -n "$BASE_NOTE" ]; then
+            printf '\n> **Note:** %s\n' "$BASE_NOTE" >> /tmp/jmh-results/report.md
+          fi
+          cat /tmp/jmh-results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 'Upload benchmark artifacts'
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-pr-results
+          path: |
+            /tmp/jmh-results/base.json
+            /tmp/jmh-results/head.json
+            /tmp/jmh-results/report.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 'Post or update sticky PR comment'
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const marker = '<!-- calcite-benchmark-pr -->';
+            const report = fs.readFileSync('/tmp/jmh-results/report.md', 'utf8');
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `${marker}\n${report}\n_Workflow run: [details & JSON artifacts](${runUrl})_\n`;
+
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                per_page: 100,
+              });
+              const existing = comments.find(
+                c => c.user?.type === 'Bot' && c.body && c.body.includes(marker)
+              );
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  body,
+                });
+              }
+            } catch (err) {
+              core.notice(
+                `Could not post PR comment (expected for fork PRs with read-only token): ${err.message}. ` +
+                'Results are available in the job summary and uploaded artifacts.'
+              );
+            }
