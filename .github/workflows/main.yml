@@ -193,6 +193,8 @@ jobs:
           arguments: --scan --no-parallel --no-daemon -Pguava.version=${{ env.GUAVA_MAX }} -PenableErrorprone classes jmhClasses
           properties: |
             org.gradle.java.installations.auto-download=false
+      - name: 'Benchmark smoke check'
+        run: ./gradlew --no-parallel --no-daemon -Porg.gradle.java.installations.auto-download=false -Pguava.version=${{ env.GUAVA_MAX }} -PenableErrorprone :ubenchmark:jmhSmoke
 
   linux-druid:
     name: 'Druid Tests'

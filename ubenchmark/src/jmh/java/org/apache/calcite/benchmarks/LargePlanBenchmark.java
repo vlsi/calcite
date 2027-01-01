@@ -72,7 +72,7 @@ import static java.util.Objects.requireNonNull;
  */
 
 @Fork(value = 1, jvmArgsPrepend = {"-Xss200m",
-    "-Dcalcite.disable.generate.type.digest.string=true"})
+    "-Dcalcite.disable.generate.rel.data.type.digest.string=true"})
 @Measurement(iterations = 1, time = 1, timeUnit = TimeUnit.SECONDS)
 @Warmup(iterations = 1, time = 1, timeUnit = TimeUnit.SECONDS)
 @BenchmarkMode(Mode.AverageTime)

@@ -47,7 +47,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Benchmark for {@link RelDataType} digest generation and comparison.
  */
-@Fork(value = 1, jvmArgsPrepend = "-Dcalcite.disable.generate.type.digest.string=true")
+@Fork(value = 1, jvmArgsPrepend = "-Dcalcite.disable.generate.rel.data.type.digest.string=true")
 @Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @Warmup(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
 @BenchmarkMode(Mode.AverageTime)

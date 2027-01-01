@@ -54,7 +54,7 @@ import java.util.concurrent.TimeUnit;
  * Queries are converted to {@link RelNode} once per trial, so only planning is measured.
  */
 @Fork(value = 1, jvmArgsPrepend = {"-Xss200m",
-    "-Dcalcite.disable.generate.type.digest.string=true"})
+    "-Dcalcite.disable.generate.rel.data.type.digest.string=true"})
 @Measurement(iterations = 10, time = 1, timeUnit = TimeUnit.SECONDS)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @BenchmarkMode(Mode.AverageTime)
