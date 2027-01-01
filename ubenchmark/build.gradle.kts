@@ -129,13 +129,13 @@ registerJmhSuite(
         "unionNum" to "10",
         "matchOrder" to "ARBITRARY",
         "setOp" to "UNION",
-        "nodeCount" to "10",
+        "nodeCount" to "100",
+        "smallNodeCount" to "10",
         "duplicatePercent" to "50",
         "topN" to "50",
         "queries" to "1",
         "joins" to "1",
         "whereClauseDisjunctions" to "1",
-        "cacheSize" to "10",
         "query" to "FILTER_PROJECT",
         "ruleCollections" to "1",
         "rulesPerCollection" to "1",
@@ -144,7 +144,10 @@ registerJmhSuite(
         "comments" to "true",
         "columnLength" to "10",
         "stackDepth" to "0",
-        "parser" to "core,babel"
+        "parser" to "core,babel",
+        "mode" to "JANINO_WARM,JANINO_FRESH,PROXYING_REUSED_MQ,PROXYING_FRESH",
+        "removePercent" to "50",
+        "rowCount" to "10"
     ),
     runnerJvmArgs = listOf(
         "-Xmx2g",
@@ -163,11 +166,12 @@ registerJmhSuite(
         "RelNodeConversionBenchmark\\.convertToRel",
         "HepQueryVarietyBenchmark\\.plan",
         "LargePlanBenchmark\\.testLargeUnionPlan",
-        "SetOpDigestBenchmark\\.dedupOnInsert",
-        "TypeDigestBenchmark\\.testEquals",
-        "CodeGenerationBenchmark\\.getBindableWithCache",
+        "MetadataBenchmark\\.(getRowCount|getPredicates|getUniqueKeys|getColumnOrigins|getSelectivity)",
+        "SetOpDigestBenchmark\\.dedupOnInsert$",
+        "TypeDigestBenchmark\\.testEquals$",
+        "CodeGenerationBenchmark\\.(implementRoot|getBindableCacheHit)",
         "StatementTest\\.(prepareBindExecute|bindExecute)",
-        "DefaultDirectedGraphBenchmark\\.(getInwardEdgesBenchmark|removeAllVertices50Benchmark)"
+        "DefaultDirectedGraphBenchmark\\.(getInwardEdgesBenchmark|removeAllVertices)"
     ),
     jmhArgs = listOf(
         "-f", "1",
@@ -195,7 +199,9 @@ registerJmhSuite(
         "queries" to "10",
         "joins" to "1",
         "whereClauseDisjunctions" to "10",
-        "cacheSize" to "100"
+        "mode" to "JANINO_FRESH",
+        "removePercent" to "50",
+        "rowCount" to "1000"
     ),
     resultsFilePath = "results/jmh/pr-results.json"
 )
@@ -223,13 +229,16 @@ registerJmhSuite(
         "unionNum" to "100,1000",
         "matchOrder" to "ARBITRARY",
         "setOp" to "UNION,INTERSECT",
-        "nodeCount" to "10,100,1000",
+        "nodeCount" to "100,1000",
+        "smallNodeCount" to "10",
         "duplicatePercent" to "0,100",
         "topN" to "50,500,5000",
-        "queries" to "1,100",
+        "queries" to "1,10",
         "joins" to "1,10",
         "whereClauseDisjunctions" to "10",
-        "cacheSize" to "100"
+        "mode" to "JANINO_WARM,JANINO_FRESH,PROXYING_REUSED_MQ,PROXYING_FRESH",
+        "removePercent" to "10,50,100",
+        "rowCount" to "10,1000"
     ),
     resultsFilePath = "results/jmh/weekly-results.json"
 )
@@ -239,7 +248,6 @@ registerJmhSuite(
 // or by building and executing the jar directly:
 // ./gradlew :ubenchmark:jmhJar && java -jar ubenchmark/build/libs/calcite-ubenchmark-...-jmh.jar JMH_OPTIONS
 
-// Avoid intermittent parallel build failure when jmhRunBytecodeGenerator reads Jandex output
 tasks.matching { it.name == "jmhRunBytecodeGenerator" }.configureEach {
     mustRunAfter(tasks.matching { it.name == "processJmhJandexIndex" })
 }

@@ -20,17 +20,21 @@ import org.apache.calcite.util.graph.DefaultDirectedGraph;
 import org.apache.calcite.util.graph.DefaultEdge;
 import org.apache.calcite.util.graph.DirectedGraph;
 
-import com.google.common.collect.Lists;
-
 import org.jspecify.annotations.Nullable;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
 import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OperationsPerInvocation;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.Threads;
+import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.RunnerException;
 import org.openjdk.jmh.runner.options.Options;
@@ -43,11 +47,34 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Benchmarks for {@link org.apache.calcite.util.graph.DefaultDirectedGraph}.
+ *
+ * <p>Read-only benchmarks share a graph built once per trial, while mutating
+ * benchmarks operate on a 12-layer binary tree (4,095 vertices, 4,094 edges)
+ * in batch per invocation so setup cost does not distort sub-microsecond
+ * operations. {@link #addVertexBenchmark}, {@link #addEdgeBenchmark}, and
+ * {@link #removeEdgeBenchmark} use {@link OperationsPerInvocation} so reported
+ * scores are normalized per vertex/edge.
+ *
+ * <p>Note: {@link #addEdgeBenchmark}, {@link #removeEdgeBenchmark}, and
+ * {@link #removeAllVertices} rebuild the graph in
+ * {@code @Setup(Level.Invocation)}. When running with JMH's {@code -prof gc},
+ * allocations from {@code Level.Invocation} setup are included in
+ * {@code gc.alloc.rate.norm}.
  */
+@Fork(1)
+@Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
+@Threads(1)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
 public class DefaultDirectedGraphBenchmark {
 
+  static final int NUM_LAYERS = 12;
+  static final int NUM_NODES = (1 << NUM_LAYERS) - 1;
+  static final int NUM_EDGES = NUM_NODES - 1;
+
   /** Node in the graph. */
-  private static class Node {
+  private static final class Node {
     final int id;
 
     private Node(int id) {
@@ -65,94 +92,141 @@ public class DefaultDirectedGraphBenchmark {
     }
   }
 
+  /** Precomputed binary tree topology (vertices and parent-child edge arrays). */
+  private static final class TreeTopology {
+    final List<Node> nodes;
+    final Node[] edgeSources;
+    final Node[] edgeTargets;
+
+    TreeTopology(int layers) {
+      int totalNodes = (1 << layers) - 1;
+      nodes = new ArrayList<>(totalNodes);
+      edgeSources = new Node[totalNodes - 1];
+      edgeTargets = new Node[totalNodes - 1];
+
+      for (int id = 1; id <= totalNodes; id++) {
+        nodes.add(new Node(id));
+      }
+      int edgeIdx = 0;
+      for (int i = 0; i < (totalNodes - 1) / 2; i++) {
+        Node parent = nodes.get(i);
+        edgeSources[edgeIdx] = parent;
+        edgeTargets[edgeIdx] = nodes.get(2 * i + 1);
+        edgeIdx++;
+        edgeSources[edgeIdx] = parent;
+        edgeTargets[edgeIdx] = nodes.get(2 * i + 2);
+        edgeIdx++;
+      }
+    }
+
+    DirectedGraph<Node, DefaultEdge> buildVerticesOnlyGraph() {
+      DirectedGraph<Node, DefaultEdge> graph = DefaultDirectedGraph.create();
+      for (Node node : nodes) {
+        graph.addVertex(node);
+      }
+      return graph;
+    }
+
+    DirectedGraph<Node, DefaultEdge> buildFullGraph() {
+      DirectedGraph<Node, DefaultEdge> graph = buildVerticesOnlyGraph();
+      for (int i = 0; i < edgeSources.length; i++) {
+        graph.addEdge(edgeSources[i], edgeTargets[i]);
+      }
+      return graph;
+    }
+  }
+
   /**
-   * State object for the benchmarks.
+   * Read-only graph state initialized once per trial for lookup benchmarks.
    */
-  @State(Scope.Benchmark)
-  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
-  public static class GraphState {
-
-    static final int NUM_LAYERS = 8;
-
+  @State(Scope.Thread)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup
+  public static class ReadOnlyGraphState {
+    TreeTopology topology;
     DirectedGraph<Node, DefaultEdge> graph;
 
-    List<Node> nodes;
+    @Setup(Level.Trial)
+    public void setUp() {
+      topology = new TreeTopology(NUM_LAYERS);
+      graph = topology.buildFullGraph();
+    }
+  }
 
-    List<Node> tenNodes;
-    List<Node> twentyNodes;
-    List<Node> thirtyNodes;
-    List<Node> fortyNodes;
-    List<Node> fiftyNodes;
-    List<Node> sixtyNodes;
-    List<Node> seventyNodes;
-    List<Node> eightyNodes;
-    List<Node> ninetyNodes;
+  /**
+   * State with all vertices present and no edges, reset per invocation for
+   * batched {@code addEdge} benchmarking.
+   */
+  @State(Scope.Thread)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup
+  public static class EmptyEdgesGraphState {
+    TreeTopology topology;
+    DirectedGraph<Node, DefaultEdge> graph;
+
+    @Setup(Level.Trial)
+    public void setUpTrial() {
+      topology = new TreeTopology(NUM_LAYERS);
+    }
 
     @Setup(Level.Invocation)
-    public void setUp() {
-      nodes = new ArrayList<>();
+    public void setUpInvocation() {
+      graph = topology.buildVerticesOnlyGraph();
+    }
+  }
 
-      // create a binary tree
-      graph = DefaultDirectedGraph.create();
+  /**
+   * Mutable full-graph state reset per invocation for batched
+   * {@code removeEdge} benchmarking.
+   */
+  @State(Scope.Thread)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup
+  public static class MutableGraphState {
+    TreeTopology topology;
+    DirectedGraph<Node, DefaultEdge> graph;
 
-      // create nodes
-      int curId = 1;
-      Node root = new Node(curId++);
-      nodes.add(root);
-      graph.addVertex(root);
-      List<Node> prevLayerNodes = Lists.newArrayList(root);
+    @Setup(Level.Trial)
+    public void setUpTrial() {
+      topology = new TreeTopology(NUM_LAYERS);
+    }
 
-      for (int i = 1; i < NUM_LAYERS; i++) {
-        List<Node> curLayerNodes = new ArrayList<>();
-        for (Node node : prevLayerNodes) {
-          Node leftChild = new Node(curId++);
-          Node rightChild = new Node(curId++);
+    @Setup(Level.Invocation)
+    public void setUpInvocation() {
+      graph = topology.buildFullGraph();
+    }
+  }
 
-          curLayerNodes.add(leftChild);
-          curLayerNodes.add(rightChild);
+  /**
+   * Mutable graph state parameterized by {@link #removePercent} for
+   * {@code removeAllVertices} benchmarking.
+   */
+  @State(Scope.Thread)
+  @SuppressWarnings("NullAway.Init") // JMH sets the fields via @Setup and @Param
+  public static class RemoveVerticesGraphState {
+    @Param({"10", "50", "100"})
+    int removePercent;
 
-          nodes.add(leftChild);
-          nodes.add(rightChild);
+    TreeTopology topology;
+    List<Node> nodesToRemove;
+    DirectedGraph<Node, DefaultEdge> graph;
 
-          graph.addVertex(leftChild);
-          graph.addVertex(rightChild);
+    @Setup(Level.Trial)
+    public void setUpTrial() {
+      topology = new TreeTopology(NUM_LAYERS);
+      int count = topology.nodes.size() * removePercent / 100;
+      nodesToRemove = new ArrayList<>(topology.nodes.subList(0, count));
+    }
 
-          graph.addEdge(node, leftChild);
-          graph.addEdge(node, rightChild);
-        }
-        prevLayerNodes = curLayerNodes;
-      }
-
-      int tenNodeCount = (int) (nodes.size() * 0.1);
-      int twentyNodeCount = (int) (nodes.size() * 0.2);
-      int thirtyNodeCount = (int) (nodes.size() * 0.3);
-      int fortyNodeCount = (int) (nodes.size() * 0.4);
-      int fiftyNodeCount = (int) (nodes.size() * 0.5);
-      int sixtyNodeCount = (int) (nodes.size() * 0.6);
-      int seventyNodeCount = (int) (nodes.size() * 0.7);
-      int eightyNodeCount = (int) (nodes.size() * 0.8);
-      int ninetyNodeCount = (int) (nodes.size() * 0.9);
-      tenNodes = nodes.subList(0, tenNodeCount);
-      twentyNodes = nodes.subList(0, twentyNodeCount);
-      thirtyNodes = nodes.subList(0, thirtyNodeCount);
-      fortyNodes = nodes.subList(0, fortyNodeCount);
-      fiftyNodes = nodes.subList(0, fiftyNodeCount);
-      sixtyNodes = nodes.subList(0, sixtyNodeCount);
-      seventyNodes = nodes.subList(0, seventyNodeCount);
-      eightyNodes = nodes.subList(0, eightyNodeCount);
-      ninetyNodes = nodes.subList(0, ninetyNodeCount);
+    @Setup(Level.Invocation)
+    public void setUpInvocation() {
+      graph = topology.buildFullGraph();
     }
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public int getInwardEdgesBenchmark(GraphState state) {
+  public int getInwardEdgesBenchmark(ReadOnlyGraphState state) {
     int sum = 0;
     int curId = 1;
-    for (int i = 0; i < GraphState.NUM_LAYERS; i++) {
-      // get the first node in each layer
-      Node curNode = state.nodes.get(curId - 1);
+    for (int i = 0; i < NUM_LAYERS; i++) {
+      Node curNode = state.topology.nodes.get(curId - 1);
       sum += state.graph.getInwardEdges(curNode).size();
       curId *= 2;
     }
@@ -160,14 +234,11 @@ public class DefaultDirectedGraphBenchmark {
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public int getOutwardEdgesBenchmark(GraphState state) {
+  public int getOutwardEdgesBenchmark(ReadOnlyGraphState state) {
     int sum = 0;
     int curId = 1;
-    for (int i = 0; i < GraphState.NUM_LAYERS; i++) {
-      // get the first node in each layer
-      Node curNode = state.nodes.get(curId - 1);
+    for (int i = 0; i < NUM_LAYERS; i++) {
+      Node curNode = state.topology.nodes.get(curId - 1);
       sum += state.graph.getOutwardEdges(curNode).size();
       curId *= 2;
     }
@@ -175,101 +246,58 @@ public class DefaultDirectedGraphBenchmark {
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public boolean addVertexBenchmark(GraphState state) {
-    return state.graph.addVertex(new Node(100));
+  public @Nullable DefaultEdge getEdgeBenchmark(ReadOnlyGraphState state) {
+    return state.graph.getEdge(state.topology.nodes.get(0),
+        state.topology.nodes.get(1));
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public @Nullable DefaultEdge addEdgeBenchmark(GraphState state) {
-    return state.graph.addEdge(state.nodes.get(0), state.nodes.get(5));
+  @OperationsPerInvocation(NUM_NODES)
+  public int addVertexBenchmark(ReadOnlyGraphState state) {
+    DirectedGraph<Node, DefaultEdge> graph = DefaultDirectedGraph.create();
+    int added = 0;
+    for (Node node : state.topology.nodes) {
+      if (graph.addVertex(node)) {
+        added++;
+      }
+    }
+    return added;
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public @Nullable DefaultEdge getEdgeBenchmark(GraphState state) {
-    return state.graph.getEdge(state.nodes.get(0), state.nodes.get(1));
+  @OperationsPerInvocation(NUM_EDGES)
+  public int addEdgeBenchmark(EmptyEdgesGraphState state) {
+    Node[] sources = state.topology.edgeSources;
+    Node[] targets = state.topology.edgeTargets;
+    DirectedGraph<Node, DefaultEdge> graph = state.graph;
+    int added = 0;
+    for (int i = 0; i < sources.length; i++) {
+      if (graph.addEdge(sources[i], targets[i]) != null) {
+        added++;
+      }
+    }
+    return added;
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public boolean removeEdgeBenchmark(GraphState state) {
-    return state.graph.removeEdge(state.nodes.get(0), state.nodes.get(1));
+  @OperationsPerInvocation(NUM_EDGES)
+  public int removeEdgeBenchmark(MutableGraphState state) {
+    Node[] sources = state.topology.edgeSources;
+    Node[] targets = state.topology.edgeTargets;
+    DirectedGraph<Node, DefaultEdge> graph = state.graph;
+    int removed = 0;
+    for (int i = 0; i < sources.length; i++) {
+      if (graph.removeEdge(sources[i], targets[i])) {
+        removed++;
+      }
+    }
+    return removed;
   }
 
   @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices10Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.tenNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices20Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.twentyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices30Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.thirtyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices40Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.fortyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices50Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.fiftyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices60Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.sixtyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices70Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.seventyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices80Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.eightyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices90Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.ninetyNodes);
-  }
-
-  @Benchmark
-  @BenchmarkMode(Mode.AverageTime)
-  @OutputTimeUnit(TimeUnit.MICROSECONDS)
-  public void removeAllVertices100Benchmark(GraphState state) {
-    state.graph.removeAllVertices(state.nodes);
+  public int removeAllVertices(RemoveVerticesGraphState state) {
+    state.graph.removeAllVertices(state.nodesToRemove);
+    return state.graph.vertexSet().size();
   }
 
   public static void main(String[] args) throws RunnerException {
